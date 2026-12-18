@@ -140,6 +140,7 @@ class DiagnosticsEngine(
         val dnsOk: Boolean = false,
         val latencyMs: Long = 0L,
         val exitColo: String? = null,
+        val exitCountryCode: String? = null,
         val speedKbps: Int = 0
     ) {
         val isFullyWorking: Boolean get() = httpsOk && telegramOk
@@ -178,12 +179,70 @@ class DiagnosticsEngine(
                     telegramOk = telegramOk,
                     warpActive = trace.warpActive,
                     latencyMs = trace.latencyMs,
-                    exitColo = trace.exitColo
+                    exitColo = trace.exitColo,
+                    exitCountryCode = trace.exitCountryCode
                 )
             }
         } finally {
             runCatching { client.connectionPool.evictAll() }
         }
+    }
+
+    /**
+     * Neutral liveness probe for live tunnel verification in RU mobile networks: checks lightweight
+     * `generate_204` endpoints (4-5 s per probe, at most 9 s total), without using Telegram as a
+     * hard kill trigger. Returns `httpsOk = true` when at least one neutral HTTPS endpoint
+     * responds through the tunnel.
+     */
+    suspend fun verifyTunnelConnectivity(): TunnelTrafficCheckResult = withContext(Dispatchers.IO) {
+        for ((url, timeoutSec) in NEUTRAL_CONNECTIVITY_PROBES) {
+            val client = clientFactory().newBuilder()
+                .connectTimeout(timeoutSec, TimeUnit.SECONDS)
+                .readTimeout(timeoutSec, TimeUnit.SECONDS)
+                .callTimeout(timeoutSec, TimeUnit.SECONDS)
+                .retryOnConnectionFailure(false)
+                .build()
+            try {
+                val (ok, latencyMs) = probeNeutralHttps(client, url)
+                if (ok) {
+                    return@withContext TunnelTrafficCheckResult(
+                        httpsOk = true,
+                        telegramOk = false,
+                        warpActive = false,
+                        latencyMs = latencyMs,
+                        exitColo = null,
+                        exitCountryCode = null
+                    )
+                }
+            } finally {
+                runCatching { client.connectionPool.evictAll() }
+            }
+        }
+        TunnelTrafficCheckResult(
+            httpsOk = false,
+            telegramOk = false,
+            warpActive = false,
+            latencyMs = 0L,
+            exitColo = null,
+            exitCountryCode = null
+        )
+    }
+
+    private fun probeNeutralHttps(client: OkHttpClient, url: String): Pair<Boolean, Long> {
+        val start = System.currentTimeMillis()
+        return runCatching {
+            val req = Request.Builder()
+                .url(url)
+                .header("Cache-Control", "no-cache")
+                .header("Connection", "close")
+                .get()
+                .build()
+            client.newCall(req).execute().use { resp ->
+                val ok = resp.code in 200..399
+                val elapsed = (System.currentTimeMillis() - start).coerceAtLeast(1L)
+                ok to elapsed
+            }
+        }.getOrDefault(false to 0L)
     }
 
     /**
@@ -233,6 +292,7 @@ class DiagnosticsEngine(
                         dnsOk = payload.dnsOk,
                         latencyMs = trace.latencyMs,
                         exitColo = trace.exitColo,
+                        exitCountryCode = trace.exitCountryCode,
                         speedKbps = payload.speedKbps
                     )
                 }
@@ -258,7 +318,8 @@ class DiagnosticsEngine(
         val httpsOk: Boolean,
         val warpActive: Boolean,
         val latencyMs: Long,
-        val exitColo: String?
+        val exitColo: String?,
+        val exitCountryCode: String?
     )
 
     private fun probeCloudflareHttpsDetailed(client: OkHttpClient): DetailedTraceProbe {
@@ -272,12 +333,13 @@ class DiagnosticsEngine(
                 .build()
             client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) {
-                    return@runCatching DetailedTraceProbe(false, false, 0L, null)
+                    return@runCatching DetailedTraceProbe(false, false, 0L, null, null)
                 }
                 val body = resp.body?.string().orEmpty()
                 val latency = (System.currentTimeMillis() - start).coerceAtLeast(1L)
                 var warpLine: String? = null
                 var colo: String? = null
+                var loc: String? = null
                 for (line in body.lineSequence()) {
                     val idx = line.indexOf('=')
                     if (idx <= 0) continue
@@ -286,16 +348,18 @@ class DiagnosticsEngine(
                     when (key) {
                         "warp" -> warpLine = value.lowercase(Locale.US)
                         "colo" -> colo = value.takeIf { it.isNotBlank() }
+                        "loc" -> loc = value.uppercase(Locale.US).takeIf { it.isNotBlank() }
                     }
                 }
                 DetailedTraceProbe(
                     httpsOk = true,
                     warpActive = warpLine == "on" || warpLine == "plus",
                     latencyMs = latency,
-                    exitColo = colo
+                    exitColo = colo,
+                    exitCountryCode = loc
                 )
             }
-        }.getOrDefault(DetailedTraceProbe(false, false, 0L, null))
+        }.getOrDefault(DetailedTraceProbe(false, false, 0L, null, null))
     }
 
     private data class PayloadProbeResult(
@@ -639,6 +703,10 @@ class DiagnosticsEngine(
         private const val TELEGRAM_PROBE_TIMEOUT_MS = 3000
         private const val TRAFFIC_CHECK_TIMEOUT_SEC = 3L
         private const val TRAFFIC_CHECK_CALL_TIMEOUT_SEC = 4L
+        internal val NEUTRAL_CONNECTIVITY_PROBES = listOf(
+            "https://connectivitycheck.gstatic.com/generate_204" to 5L,
+            "https://cp.cloudflare.com/generate_204" to 4L
+        )
         private const val DETAILED_READ_TIMEOUT_SEC = 4L
         private const val DETAILED_CALL_TIMEOUT_SEC = 5L
         private const val PAYLOAD_PROBE_URL = "https://speed.cloudflare.com/__down?bytes=131072"
@@ -752,30 +820,143 @@ class DiagnosticsEngine(
             }
         }
 
+        fun countryCodeToFlagEmoji(code: String?): String {
+            val upper = code?.trim()?.uppercase(Locale.US).orEmpty()
+            if (upper.length != 2 || upper == "XX" || upper == "T1") return ""
+            val first = upper[0]
+            val second = upper[1]
+            if (first !in 'A'..'Z' || second !in 'A'..'Z') return ""
+            val firstCp = 0x1F1E6 + (first - 'A')
+            val secondCp = 0x1F1E6 + (second - 'A')
+            return String(Character.toChars(firstCp)) + String(Character.toChars(secondCp))
+        }
+
         fun formatCountry(code: String?): String {
             val upper = code?.trim()?.uppercase(Locale.US).orEmpty()
             if (upper.isBlank()) return "Страна неизвестна"
-            return COUNTRY_NAMES[upper] ?: upper
+            val flag = countryCodeToFlagEmoji(upper)
+            val name = COUNTRY_NAMES_PLAIN[upper] ?: return if (flag.isNotEmpty()) "$flag $upper" else upper
+            return if (flag.isNotEmpty()) "$flag $name ($upper)" else "$name ($upper)"
         }
 
-        private val COUNTRY_NAMES = mapOf(
-            "FI" to "\uD83C\uDDEB\uD83C\uDDEE Финляндия (FI)",
-            "DE" to "\uD83C\uDDE9\uD83C\uDDEA Германия (DE)",
-            "NL" to "\uD83C\uDDF3\uD83C\uDDF1 Нидерланды (NL)",
-            "PL" to "\uD83C\uDDF5\uD83C\uDDF1 Польша (PL)",
-            "SE" to "\uD83C\uDDF8\uD83C\uDDEA Швеция (SE)",
-            "GB" to "\uD83C\uDDEC\uD83C\uDDE7 Великобритания (GB)",
-            "US" to "\uD83C\uDDFA\uD83C\uDDF8 США (US)",
-            "FR" to "\uD83C\uDDEB\uD83C\uDDF7 Франция (FR)",
-            "EE" to "\uD83C\uDDEA\uD83C\uDDEA Эстония (EE)",
-            "LV" to "\uD83C\uDDF1\uD83C\uDDFB Латвия (LV)",
-            "LT" to "\uD83C\uDDF1\uD83C\uDDF9 Литва (LT)",
-            "NO" to "\uD83C\uDDF3\uD83C\uDDF4 Норвегия (NO)",
-            "CH" to "\uD83C\uDDE8\uD83C\uDDED Швейцария (CH)",
-            "AT" to "\uD83C\uDDE6\uD83C\uDDF9 Австрия (AT)",
-            "TR" to "\uD83C\uDDF9\uD83C\uDDF7 Турция (TR)",
-            "KZ" to "\uD83C\uDDF0\uD83C\uDDFF Казахстан (KZ)",
-            "RU" to "\uD83C\uDDF7\uD83C\uDDFA Россия (RU)"
+        fun formatExitBadge(code: String?, colo: String? = null): String {
+            val upper = code?.trim()?.uppercase(Locale.US).orEmpty()
+            if (upper.isBlank()) return ""
+            val flag = countryCodeToFlagEmoji(upper)
+            val name = COUNTRY_NAMES_PLAIN[upper] ?: upper
+            val base = if (flag.isNotEmpty()) "$flag $name" else name
+            val cleanColo = colo?.trim()?.uppercase(Locale.US).orEmpty()
+            return if (cleanColo.isNotEmpty()) "$base • $cleanColo" else base
+        }
+
+        /**
+         * Maps a Cloudflare colo (edge airport) code to the ISO country of that datacenter,
+         * e.g. `AMS` -> `NL`, `ARN` -> `SE`, `DME`/`SVO`/`LED` -> `RU`.
+         */
+        fun coloCountry(colo: String?): String? =
+            CLOUDFLARE_COLO_COUNTRIES[colo?.trim()?.uppercase(Locale.US)]
+
+        /**
+         * Resolves the real exit country: WARP exits through Cloudflare, so the colo is more
+         * trustworthy ([preferColo] = true); for Proton/other providers the `loc` returned by
+         * the trace is used first, with the colo country as a fallback.
+         */
+        fun resolveExitCountry(loc: String?, colo: String?, preferColo: Boolean): String? {
+            val normalizedLoc = loc?.trim()?.uppercase(Locale.US)
+                ?.takeIf { it.length == 2 && it != "XX" && it != "T1" }
+            val coloCountryCode = coloCountry(colo)
+            return if (preferColo) {
+                coloCountryCode ?: normalizedLoc
+            } else {
+                normalizedLoc ?: coloCountryCode
+            }
+        }
+
+        private val CLOUDFLARE_COLO_COUNTRIES = mapOf(
+            // Europe
+            "AMS" to "NL",
+            "FRA" to "DE",
+            "HEL" to "FI",
+            "ARN" to "SE",
+            "WAW" to "PL",
+            "LHR" to "GB",
+            "CDG" to "FR",
+            "ZRH" to "CH",
+            "VIE" to "AT",
+            "PRG" to "CZ",
+            "BUD" to "HU",
+            "SOF" to "BG",
+            "OTP" to "RO",
+            "CPH" to "DK",
+            "OSL" to "NO",
+            "BRU" to "BE",
+            "MAD" to "ES",
+            "MXP" to "IT",
+            "LIS" to "PT",
+            "TLL" to "EE",
+            "RIX" to "LV",
+            "VNO" to "LT",
+            "IST" to "TR",
+            // Russia
+            "DME" to "RU",
+            "SVO" to "RU",
+            "LED" to "RU",
+            // Americas
+            "EWR" to "US",
+            "IAD" to "US",
+            "ORD" to "US",
+            "LAX" to "US",
+            "SJC" to "US",
+            "MIA" to "US",
+            "YYZ" to "CA",
+            "GRU" to "BR",
+            "MEX" to "MX",
+            // Asia-Pacific
+            "NRT" to "JP",
+            "SIN" to "SG",
+            "BOM" to "IN",
+            "HKG" to "HK",
+            "ICN" to "KR",
+            "SYD" to "AU"
+        )
+
+        private val COUNTRY_NAMES_PLAIN = mapOf(
+            "FI" to "Финляндия",
+            "DE" to "Германия",
+            "NL" to "Нидерланды",
+            "PL" to "Польша",
+            "SE" to "Швеция",
+            "GB" to "Великобритания",
+            "US" to "США",
+            "FR" to "Франция",
+            "EE" to "Эстония",
+            "LV" to "Латвия",
+            "LT" to "Литва",
+            "NO" to "Норвегия",
+            "CH" to "Швейцария",
+            "AT" to "Австрия",
+            "RO" to "Румыния",
+            "CZ" to "Чехия",
+            "DK" to "Дания",
+            "BE" to "Бельгия",
+            "HU" to "Венгрия",
+            "BG" to "Болгария",
+            "SK" to "Словакия",
+            "IT" to "Италия",
+            "ES" to "Испания",
+            "CA" to "Канада",
+            "MX" to "Мексика",
+            "JP" to "Япония",
+            "SG" to "Сингапур",
+            "IN" to "Индия",
+            "HK" to "Гонконг",
+            "KR" to "Южная Корея",
+            "AU" to "Австралия",
+            "BR" to "Бразилия",
+            "PT" to "Португалия",
+            "TR" to "Турция",
+            "KZ" to "Казахстан",
+            "RU" to "Россия"
         )
 
         private val ipv4FirstDns = Dns { hostname ->

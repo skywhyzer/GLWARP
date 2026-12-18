@@ -23,13 +23,13 @@ import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Key
+import androidx.compose.material.icons.rounded.NetworkCheck
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -37,6 +37,7 @@ import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -52,6 +53,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.glwarp.app.model.ConfigHealthCheckProgress
+import com.glwarp.app.model.ConfigHealthStatus
 import com.glwarp.app.model.GeneratedConfig
 import com.glwarp.app.model.VpnProvider
 import com.glwarp.app.model.WarpKeySource
@@ -83,6 +86,11 @@ fun HistoryScreen(
     onDeleteItem: (String) -> Unit,
     onClearAll: () -> Unit,
     onShowHelp: (HelpTopic) -> Unit,
+    configHealth: Map<String, ConfigHealthStatus> = emptyMap(),
+    healthProgress: ConfigHealthCheckProgress = ConfigHealthCheckProgress(),
+    onCheckConfigHealth: (GeneratedConfig) -> Unit = {},
+    onCheckAllConfigsHealth: () -> Unit = {},
+    onCancelConfigHealthChecks: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val dateFormatter = remember {
@@ -154,32 +162,87 @@ fun HistoryScreen(
             )
         }
 
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            Text(
-                text = "Сохранённые профили: ${history.size}",
-                style = MaterialTheme.typography.titleSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "Сохранённые профили: ${history.size}",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f)
+                )
 
-            if (history.isNotEmpty()) {
-                TextButton(
-                    onClick = { showClearAllDialog = true },
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.DeleteSweep,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Очистить")
+                if (healthProgress.running) {
+                    TextButton(
+                        onClick = onCancelConfigHealthChecks,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                    ) {
+                        Text("Отмена")
+                    }
+                } else {
+                    TextButton(
+                        onClick = onCheckAllConfigsHealth,
+                        enabled = history.isNotEmpty(),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.NetworkCheck,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Проверить все")
+                    }
                 }
+
+                if (history.isNotEmpty()) {
+                    TextButton(
+                        onClick = { showClearAllDialog = true },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.DeleteSweep,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Очистить")
+                    }
+                }
+            }
+
+            if (healthProgress.running) {
+                if (healthProgress.total > 0) {
+                    LinearProgressIndicator(
+                        progress = {
+                            (healthProgress.checked.toFloat() / healthProgress.total.toFloat())
+                                .coerceIn(0f, 1f)
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                } else {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                }
+                Text(
+                    text = buildString {
+                        append("Проверено ${healthProgress.checked} из ${healthProgress.total}")
+                        healthProgress.currentConfigName
+                            ?.takeIf { it.isNotBlank() }
+                            ?.let { append(" • $it") }
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
         }
 
@@ -280,8 +343,10 @@ fun HistoryScreen(
                         isActive = isActive,
                         isSelected = isSelected,
                         vpnButtonEnabled = !isVpnTransitioning,
+                        health = configHealth[config.id],
                         onOpen = { onOpenItem(config) },
                         onConnectClick = { onConnectClick(config) },
+                        onCheckHealth = { onCheckConfigHealth(config) },
                         onShare = { onShareItem(config) },
                         onCopy = { onCopyItem(config) },
                         onDelete = { pendingDeleteConfig = config }
@@ -436,8 +501,10 @@ private fun HistoryItemCard(
     isActive: Boolean,
     isSelected: Boolean,
     vpnButtonEnabled: Boolean,
+    health: ConfigHealthStatus?,
     onOpen: () -> Unit,
     onConnectClick: () -> Unit,
+    onCheckHealth: () -> Unit,
     onShare: () -> Unit,
     onCopy: () -> Unit,
     onDelete: () -> Unit
@@ -581,6 +648,14 @@ private fun HistoryItemCard(
                 )
             }
 
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                ConfigHealthBadge(status = health)
+                ConfigHealthCountryChip(status = health)
+            }
+
             if (config.summary.isNotBlank()) {
                 Text(
                     text = config.summary,
@@ -627,6 +702,12 @@ private fun HistoryItemCard(
                 }
 
                 Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = onCheckHealth) {
+                        Icon(
+                            imageVector = Icons.Rounded.NetworkCheck,
+                            contentDescription = "Проверить профиль"
+                        )
+                    }
                     IconButton(onClick = onShare) {
                         Icon(
                             imageVector = Icons.Rounded.Share,

@@ -255,7 +255,7 @@ class ProtonConfigGeneratorTest {
         assertTrue(enhanced.content.contains("RejectAfterTime = 165-195"))
         assertTrue(enhanced.content.contains("KeepaliveTimeout = 8-15"))
         assertTrue(enhanced.content.contains("MaxHandshakeAttempts = 18-24"))
-        assertTrue(enhanced.content.contains("DisableCookies = 1"))
+        assertFalse(enhanced.content.contains("DisableCookies"))
         assertFalse(enhanced.content.contains("HeaderProtectionKey"))
         assertFalse(enhanced.content.contains("RandomTrailers"))
 
@@ -272,7 +272,7 @@ class ProtonConfigGeneratorTest {
         )
         assertTrue(custom.content.contains("ContentPaddingAddition = 32-80"))
         assertTrue(custom.content.contains("RekeyAfterTime = 100"))
-        assertTrue(custom.content.contains("DisableCookies = 1"))
+        assertFalse(custom.content.contains("DisableCookies"))
     }
 
     @Test
@@ -404,6 +404,76 @@ class ProtonConfigGeneratorTest {
         assertTrue(nonNullUri.contains("i2="))
         assertTrue(nonNullUri.contains("i3="))
         assertTrue(nonNullUri.contains("persistent_keepalive_interval=25"))
+    }
+
+    @Test
+    fun `generateProton heavy junk preset preserves Jc Jmin Jmax MTU and I1`() {
+        val result = generator.generateProton(
+            variant = 2,
+            settings = GeneratorSettings(junkPreset = JunkPreset.HEAVY),
+            wgPrivateKeyBase64 = wgKey,
+            server = server,
+            port = 500
+        )
+
+        val lines = result.content.lines()
+        assertTrue(lines.contains("Jc = 120"))
+        assertTrue(lines.contains("Jmin = 25"))
+        assertTrue(lines.contains("Jmax = 1000"))
+        assertTrue(lines.contains("MTU = 1280"))
+        assertTrue(lines.contains("Endpoint = ${server.entryIp}:500"))
+        assertTrue(lines.any { it.startsWith("I1 = <b 0x") })
+        assertTrue(lines.contains("ContentPaddingAddition = 16-64"))
+        assertTrue(lines.contains("RekeyAfterTime = 110-140"))
+        assertTrue(lines.contains("KeepaliveTimeout = 8-14"))
+        assertNotNull(result.usedSniDomain)
+        assertTrue(result.usedSniDomain in ConfigGenerator.neutralRuDomains)
+
+        val parsed = Config.parse(BufferedReader(StringReader(result.content)))
+        assertEquals(120, parsed.`interface`.junkPacketCount.orElse(null))
+        assertEquals(25, parsed.`interface`.junkPacketMinSize.orElse(null))
+        assertEquals(1000, parsed.`interface`.junkPacketMaxSize.orElse(null))
+        assertEquals(1280, parsed.`interface`.mtu.orElse(null))
+        assertEquals(500, parsed.peers[0].endpoint.orElse(null)?.port)
+    }
+
+    @Test
+    fun `generateProton uses remembered SNI and prefers RU SNI for QUIC masks`() {
+        val remembered = generator.generateProton(
+            variant = 2,
+            settings = GeneratorSettings(),
+            wgPrivateKeyBase64 = wgKey,
+            server = server,
+            endpointMemory = com.glwarp.app.model.EndpointMemorySnapshot(preferredSni = "ivi.ru")
+        )
+        assertEquals("ivi.ru", remembered.usedSniDomain)
+        val i1Line = remembered.content.lines().first { it.startsWith("I1 = ") }
+        assertEquals("ivi.ru", QuicMaskGenerator.extractSniFromI1(i1Line))
+
+        val fresh = generator.generateProton(
+            variant = 4,
+            settings = GeneratorSettings(),
+            wgPrivateKeyBase64 = wgKey,
+            server = server
+        )
+        assertNotNull(fresh.usedSniDomain)
+        assertTrue(fresh.usedSniDomain in ConfigGenerator.neutralRuDomains)
+        assertFalse(fresh.usedSniDomain in ConfigGenerator.priorityCloudflareDomains)
+    }
+
+    @Test
+    fun `generateProton uses RU SNI even with OTHER network bucket`() {
+        val mobileMemory = com.glwarp.app.model.EndpointMemorySnapshot(
+            networkBucket = com.glwarp.app.model.NetworkBucket.MOBILE
+        )
+        val config = generator.generateProton(
+            variant = 2,
+            settings = GeneratorSettings(),
+            wgPrivateKeyBase64 = wgKey,
+            server = server,
+            endpointMemory = mobileMemory
+        )
+        assertTrue(config.usedSniDomain in ConfigGenerator.neutralRuDomains)
     }
 
     @Test

@@ -3,14 +3,24 @@ package com.glwarp.app.vpn
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.VpnService
+import android.util.Log
 import androidx.core.content.ContextCompat
+import com.glwarp.app.core.DiagnosticsEngine
 import com.glwarp.app.core.NetworkBucketResolver
+import com.glwarp.app.core.QuicMaskGenerator
 import com.glwarp.app.data.EndpointStatsRepository
 import com.glwarp.app.model.AppSplitMode
 import com.glwarp.app.model.GeneratedConfig
 import com.glwarp.app.model.NetworkBucket
+import com.glwarp.app.model.TunnelVerificationState
 import com.glwarp.app.model.VpnConnectionState
+import com.glwarp.app.model.VpnProvider
 import com.glwarp.app.model.VpnStatus
 import com.glwarp.app.model.VpnTrafficStats
 import com.glwarp.app.model.resolveSniDomain
@@ -52,14 +62,58 @@ class GlwarpVpnManager private constructor(private val appContext: Context) {
     private val _vpnTrafficStats = MutableStateFlow(VpnTrafficStats())
     val vpnTrafficStats: StateFlow<VpnTrafficStats> = _vpnTrafficStats.asStateFlow()
 
+    private data class ActiveSession(
+        // Root profile the user originally connected to. Never overwritten by failover.
+        val rootOriginalConfig: GeneratedConfig,
+        val rootOriginalFinalConfigText: String,
+        // Base of the profile currently being tried (changes only when failing over).
+        val originalConfig: GeneratedConfig,
+        val originalFinalConfigText: String,
+        val originalPort: Int?,
+        val config: GeneratedConfig,
+        val finalConfigText: String,
+        val parsedConfig: Config,
+        val endpoint: String,
+        val displayLabel: String,
+        val strippedAwg3Keys: Boolean,
+        val connectedSinceMillis: Long,
+        val appSplitMode: AppSplitMode,
+        val validPackages: Set<String>,
+        val fallbackConfigs: List<GeneratedConfig>,
+        val fallbackIndex: Int = 0,
+        val serverAttempt: Int = 0,
+        val recoveryStepText: String? = null,
+        @Volatile var autoRecoveryEnabled: Boolean
+    )
+
     @Volatile
     private var statsJob: Job? = null
+
+    @Volatile
+    private var verificationJob: Job? = null
+
+    @Volatile
+    private var networkDebounceJob: Job? = null
+
+    @Volatile
+    private var activeSession: ActiveSession? = null
+
+    @Volatile
+    private var registeredNetworkCallback: ConnectivityManager.NetworkCallback? = null
 
     @Volatile
     private var sessionGeneration: Long = 0L
 
     @Volatile
     private var ignoringExpectedDown: Boolean = false
+
+    private val connectivityManager: ConnectivityManager? by lazy {
+        appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+    }
+
+    private val diagnosticsEngine: DiagnosticsEngine by lazy {
+        DiagnosticsEngine(appContext)
+    }
 
     private val goBackend: GoBackend by lazy {
         GoBackend(appContext)
@@ -85,6 +139,18 @@ class GlwarpVpnManager private constructor(private val appContext: Context) {
         job?.cancelAndJoin()
     }
 
+    private fun stopNetworkMonitoring() {
+        verificationJob?.cancel()
+        verificationJob = null
+        networkDebounceJob?.cancel()
+        networkDebounceJob = null
+        val cb = registeredNetworkCallback
+        registeredNetworkCallback = null
+        if (cb != null) {
+            runCatching { connectivityManager?.unregisterNetworkCallback(cb) }
+        }
+    }
+
     private fun tearDownTunnelUnlocked() {
         ignoringExpectedDown = true
         try {
@@ -102,6 +168,8 @@ class GlwarpVpnManager private constructor(private val appContext: Context) {
             ) {
                 val nextGen = ++sessionGeneration
                 stopStatsPolling()
+                stopNetworkMonitoring()
+                activeSession = null
                 stopTunnelService()
                 _vpnTrafficStats.value = VpnTrafficStats(sessionId = nextGen)
                 _vpnStatus.value = VpnStatus(state = VpnConnectionState.DISCONNECTED)
@@ -111,10 +179,60 @@ class GlwarpVpnManager private constructor(private val appContext: Context) {
 
     fun prepareVpnIntent(context: Context): Intent? = VpnService.prepare(context)
 
+    fun enableAutoRecoveryForActiveSession() {
+        setAutoRecoveryEnabled(true)
+    }
+
+    /**
+     * Turns auto-recovery for the live session on or off without reconnecting.
+     * Disabling also stops network-change monitoring so no recovery is triggered anymore.
+     */
+    fun setAutoRecoveryEnabled(enabled: Boolean) {
+        val session = activeSession ?: return
+        if (!enabled) {
+            session.autoRecoveryEnabled = false
+            networkDebounceJob?.cancel()
+            networkDebounceJob = null
+            val cb = registeredNetworkCallback
+            registeredNetworkCallback = null
+            if (cb != null) {
+                runCatching { connectivityManager?.unregisterNetworkCallback(cb) }
+            }
+            return
+        }
+        if (session.autoRecoveryEnabled) return
+        session.autoRecoveryEnabled = true
+        val gen = sessionGeneration
+        if (_vpnStatus.value.state == VpnConnectionState.CONNECTED) {
+            if (registeredNetworkCallback == null) {
+                registerUnderlyingNetworkCallback(gen)
+            }
+            launchTunnelVerification(gen)
+        }
+    }
+
+    /** Root profile the user originally connected to, even after automatic failover. */
+    fun activeRootOriginalConfig(): GeneratedConfig? = activeSession?.rootOriginalConfig
+
+    /** Hides the "switched to fallback" notice while keeping the current tunnel running. */
+    fun dismissFallbackNotice() {
+        _vpnStatus.update {
+            it.copy(
+                fallbackFromConfigId = null,
+                fallbackFromConfigName = null,
+                fallbackReason = null,
+                recoveryStepText = null
+            )
+        }
+    }
+
     suspend fun connect(
         config: GeneratedConfig,
         appSplitMode: AppSplitMode = AppSplitMode.ALL,
-        splitAppPackages: Set<String> = emptySet()
+        splitAppPackages: Set<String> = emptySet(),
+        enableAutoRecovery: Boolean = true,
+        fallbackConfigs: List<GeneratedConfig> = emptyList(),
+        verifyAfterConnect: Boolean = true
     ): Result<Unit> = withContext(Dispatchers.IO) {
         mutex.withLock {
             if (!config.target.supportsBuiltInVpn) {
@@ -144,11 +262,15 @@ class GlwarpVpnManager private constructor(private val appContext: Context) {
 
             try {
                 val sanitized = AwgConfigSanitizer.sanitizeForAwg2Backend(config.content)
-                val finalConfigText = AwgConfigSanitizer.applyAppSplitTunneling(
+                val prepared = prepareTunnelConfigText(
                     rawConfig = sanitized.sanitizedConfig,
-                    mode = appSplitMode,
+                    provider = config.provider,
+                    label = config.fileName,
+                    appSplitMode = appSplitMode,
                     packages = validPackages
                 )
+                val finalConfigText = prepared.text
+                val strippedAwg3Keys = sanitized.strippedAwg3Keys || prepared.strippedAwg3Keys
                 val parsedConfig = Config.parse(
                     BufferedReader(StringReader(finalConfigText))
                 )
@@ -157,6 +279,8 @@ class GlwarpVpnManager private constructor(private val appContext: Context) {
 
                 val myGeneration = ++sessionGeneration
                 stopStatsPolling()
+                stopNetworkMonitoring()
+                activeSession = null
                 tearDownTunnelUnlocked()
 
                 _vpnTrafficStats.value = VpnTrafficStats(sessionId = myGeneration)
@@ -164,7 +288,7 @@ class GlwarpVpnManager private constructor(private val appContext: Context) {
                     state = VpnConnectionState.CONNECTING,
                     activeConfig = config,
                     endpoint = endpoint,
-                    strippedAwg3Notice = sanitized.strippedAwg3Keys
+                    strippedAwg3Notice = strippedAwg3Keys
                 )
 
                 startTunnelService(
@@ -180,21 +304,58 @@ class GlwarpVpnManager private constructor(private val appContext: Context) {
                 }
 
                 val connectedAt = System.currentTimeMillis()
+                val cappedFallbacks = fallbackConfigs
+                    .filter {
+                        it.target.supportsBuiltInVpn &&
+                            it.id != config.id &&
+                            it.provider == config.provider
+                    }
+                    .take(MAX_FALLBACK_PROFILES)
+                val session = ActiveSession(
+                    rootOriginalConfig = config,
+                    rootOriginalFinalConfigText = finalConfigText,
+                    originalConfig = config,
+                    originalFinalConfigText = finalConfigText,
+                    originalPort = AwgConfigSanitizer.extractEndpointPort(finalConfigText),
+                    config = config,
+                    finalConfigText = finalConfigText,
+                    parsedConfig = parsedConfig,
+                    endpoint = endpoint,
+                    displayLabel = displayLabel,
+                    strippedAwg3Keys = strippedAwg3Keys,
+                    connectedSinceMillis = connectedAt,
+                    appSplitMode = appSplitMode,
+                    validPackages = validPackages,
+                    fallbackConfigs = cappedFallbacks,
+                    fallbackIndex = 0,
+                    serverAttempt = 0,
+                    autoRecoveryEnabled = enableAutoRecovery
+                )
+                activeSession = session
                 _vpnStatus.value = VpnStatus(
                     state = VpnConnectionState.CONNECTED,
                     activeConfig = config,
                     endpoint = endpoint,
                     connectedSinceMillis = connectedAt,
-                    strippedAwg3Notice = sanitized.strippedAwg3Keys
+                    strippedAwg3Notice = strippedAwg3Keys,
+                    verificationState = TunnelVerificationState.CHECKING
                 )
 
-                updateTunnelServiceNotification(
+                GlwarpTunnelService.updateNotificationIfRunning(
+                    context = appContext,
                     title = "GLWARP VPN • $displayLabel",
-                    subtitle = "Подключено"
+                    subtitle = "Проверка канала..."
                 )
 
                 val networkBucket = NetworkBucketResolver.currentBucket(appContext)
                 val resolvedSni = config.resolveSniDomain()
+
+                if (enableAutoRecovery) {
+                    registerUnderlyingNetworkCallback(myGeneration)
+                }
+                if (verifyAfterConnect) {
+                    launchTunnelVerification(myGeneration)
+                }
 
                 startStatsPolling(
                     endpoint = endpoint,
@@ -202,12 +363,19 @@ class GlwarpVpnManager private constructor(private val appContext: Context) {
                     networkBucket = networkBucket,
                     displayLabel = displayLabel,
                     connectStartedAtMillis = connectedAt,
-                    generation = myGeneration
+                    generation = myGeneration,
+                    maxRecoveries = maxRecoveriesFor(session),
+                    initialConsecutiveRecoveries = 0,
+                    initialLastRecoveryMillis = 0L,
+                    handshakeStallTimeoutMs = handshakeStallTimeoutMsFor(session),
+                    rxStallTimeoutMs = rxStallTimeoutMsFor(session)
                 )
                 Result.success(Unit)
             } catch (e: CancellationException) {
                 val nextGen = ++sessionGeneration
                 stopStatsPolling()
+                stopNetworkMonitoring()
+                activeSession = null
                 tearDownTunnelUnlocked()
                 stopTunnelService()
                 _vpnTrafficStats.value = VpnTrafficStats(sessionId = nextGen)
@@ -216,6 +384,8 @@ class GlwarpVpnManager private constructor(private val appContext: Context) {
             } catch (e: Exception) {
                 val nextGen = ++sessionGeneration
                 stopStatsPolling()
+                stopNetworkMonitoring()
+                activeSession = null
                 tearDownTunnelUnlocked()
                 stopTunnelService()
                 _vpnTrafficStats.value = VpnTrafficStats(sessionId = nextGen)
@@ -244,6 +414,8 @@ class GlwarpVpnManager private constructor(private val appContext: Context) {
             mutex.withLock {
                 val nextGen = ++sessionGeneration
                 stopStatsPolling()
+                stopNetworkMonitoring()
+                activeSession = null
                 _vpnStatus.update {
                     it.copy(
                         state = VpnConnectionState.DISCONNECTING,
@@ -264,13 +436,586 @@ class GlwarpVpnManager private constructor(private val appContext: Context) {
         }
     }
 
+    private data class PreparedTunnelConfig(
+        val text: String,
+        val strippedAwg3Keys: Boolean
+    )
+
+    /**
+     * Applies only the user's split-tunneling choice. Every AWG/AWG 3.1 parameter, obfuscation
+     * key, I1/SNI and MTU stays exactly as generated/imported for both WARP and Proton profiles:
+     * Proton's standard WireGuard server ignores junk/timers, while ТСПУ in RU needs them intact.
+     */
+    private fun prepareTunnelConfigText(
+        rawConfig: String,
+        provider: VpnProvider,
+        label: String,
+        appSplitMode: AppSplitMode,
+        packages: Set<String>
+    ): PreparedTunnelConfig {
+        val prepared = AwgConfigSanitizer.prepareTunnelConfigForProvider(
+            rawConfig = rawConfig,
+            provider = provider,
+            appSplitMode = appSplitMode,
+            packages = packages
+        )
+        if (prepared.strippedAwg3Keys) {
+            Log.i(TAG, "Profile $label (${AwgConfigSanitizer.extractEndpoint(rawConfig)}): AWG 3.1 keys sanitized")
+        }
+        return PreparedTunnelConfig(
+            text = prepared.sanitizedConfig,
+            strippedAwg3Keys = prepared.strippedAwg3Keys
+        )
+    }
+
+    private fun buildUnderlyingSignature(network: Network, linkProperties: LinkProperties?): String {
+        val iface = linkProperties?.interfaceName.orEmpty()
+        val addrs = linkProperties?.linkAddresses
+            ?.mapNotNull { it.address }
+            ?.filter { !it.isLinkLocalAddress && !it.isLoopbackAddress }
+            ?.mapNotNull { it.hostAddress }
+            ?.sorted()
+            ?.joinToString(",")
+            .orEmpty()
+        return "${network.networkHandle}|$iface|$addrs"
+    }
+
+    private fun hasUnderlyingInternetNetwork(): Boolean {
+        val cm = connectivityManager ?: return true
+        return runCatching {
+            cm.allNetworks.any { network ->
+                val caps = cm.getNetworkCapabilities(network) ?: return@any false
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            }
+        }.getOrDefault(true)
+    }
+
+    private fun registerUnderlyingNetworkCallback(generation: Long) {
+        stopNetworkMonitoring()
+        val cm = connectivityManager ?: return
+        val request = NetworkRequest.Builder()
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            .build()
+
+        var baselineSignature: String? = null
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                handleUnderlyingUpdate(network, runCatching { cm.getLinkProperties(network) }.getOrNull())
+            }
+
+            override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                handleUnderlyingUpdate(network, linkProperties)
+            }
+
+            private fun handleUnderlyingUpdate(network: Network, linkProperties: LinkProperties?) {
+                if (sessionGeneration != generation) return
+                val session = activeSession ?: return
+                if (!session.autoRecoveryEnabled) return
+                val sig = buildUnderlyingSignature(network, linkProperties)
+                if (baselineSignature == null) {
+                    baselineSignature = sig
+                    return
+                }
+                if (sig == baselineSignature) return
+                baselineSignature = sig
+                Log.i(TAG, "Underlying network changed ($sig); scheduling tunnel refresh")
+                networkDebounceJob?.cancel()
+                networkDebounceJob = scope.launch {
+                    delay(NETWORK_CHANGE_DEBOUNCE_MS)
+                    if (sessionGeneration == generation && activeSession?.autoRecoveryEnabled == true) {
+                        recoverActiveTunnel(
+                            expectedGeneration = generation,
+                            reason = "Смена сети",
+                            nextConsecutiveRecoveries = 0,
+                            lastRecoveryMillis = System.currentTimeMillis()
+                        )
+                    }
+                }
+            }
+        }
+        runCatching {
+            cm.registerNetworkCallback(request, callback)
+            registeredNetworkCallback = callback
+        }.onFailure { err ->
+            Log.w(TAG, "Failed to register underlying network callback: ${err.message}")
+        }
+    }
+
+    private suspend fun recoverActiveTunnel(
+        expectedGeneration: Long,
+        reason: String,
+        nextConsecutiveRecoveries: Int,
+        lastRecoveryMillis: Long
+    ) {
+        mutex.withLock {
+            if (sessionGeneration != expectedGeneration) return
+            val session = activeSession ?: return
+            if (!session.autoRecoveryEnabled) return
+            if (_vpnStatus.value.state != VpnConnectionState.CONNECTED) return
+
+            Log.i(TAG, "Auto-recovering VPN tunnel ($reason, attempt=$nextConsecutiveRecoveries)")
+            val isProton = session.originalConfig.provider == VpnProvider.PROTON_VPN
+            if (isProton && reason != "Смена сети") {
+                val backoffMs = (
+                    PROTON_RECOVERY_BACKOFF_BASE_MS * nextConsecutiveRecoveries.coerceAtLeast(1)
+                ).coerceAtMost(PROTON_RECOVERY_BACKOFF_MAX_MS)
+                Log.i(TAG, "Proton recovery backoff ${backoffMs}ms before reconnect ($reason)")
+                delay(backoffMs)
+                if (sessionGeneration != expectedGeneration ||
+                    activeSession !== session ||
+                    !session.autoRecoveryEnabled
+                ) {
+                    return
+                }
+            }
+            updateVerificationState(expectedGeneration, TunnelVerificationState.RECOVERING)
+            runCatching {
+                GlwarpTunnelService.updateNotificationIfRunning(
+                    context = appContext,
+                    title = "GLWARP VPN • ${session.displayLabel}",
+                    subtitle = "Переподключение ($reason)..."
+                )
+            }
+
+            val myGeneration = ++sessionGeneration
+            stopStatsPolling()
+            stopNetworkMonitoring()
+            tearDownTunnelUnlocked()
+
+            val effectiveSession = if (reason == "Смена сети") {
+                session.copy(recoveryStepText = "Переподключение после смены сети")
+            } else {
+                buildRotatedRecoverySession(session, nextConsecutiveRecoveries)
+            }
+            activeSession = effectiveSession
+
+            try {
+                goBackend.setState(tunnel, Tunnel.State.UP, effectiveSession.parsedConfig)
+                val actualState = runCatching { goBackend.getState(tunnel) }.getOrNull()
+                if (actualState != Tunnel.State.UP) {
+                    throw IllegalStateException("Туннель был остановлен системой при переподключении")
+                }
+
+                val refreshedAt = System.currentTimeMillis()
+                val fallbackRoot = effectiveSession.rootOriginalConfig
+                val isOffRoot = effectiveSession.originalConfig.id != fallbackRoot.id
+                _vpnStatus.update { current ->
+                    current.copy(
+                        activeConfig = effectiveSession.config,
+                        endpoint = effectiveSession.endpoint,
+                        strippedAwg3Notice = effectiveSession.strippedAwg3Keys,
+                        verificationState = TunnelVerificationState.CHECKING,
+                        exitCountryCode = null,
+                        exitColo = null,
+                        recoveryStepText = effectiveSession.recoveryStepText,
+                        fallbackFromConfigId = if (isOffRoot) fallbackRoot.id else current.fallbackFromConfigId,
+                        fallbackFromConfigName = if (isOffRoot) fallbackRoot.fileName else current.fallbackFromConfigName,
+                        fallbackReason = if (isOffRoot) reason else current.fallbackReason
+                    )
+                }
+                _vpnTrafficStats.value = VpnTrafficStats(
+                    sessionId = myGeneration,
+                    verificationState = TunnelVerificationState.CHECKING
+                )
+                runCatching {
+                    GlwarpTunnelService.updateNotificationIfRunning(
+                        context = appContext,
+                        title = "GLWARP VPN • ${effectiveSession.displayLabel}",
+                        subtitle = "Проверка канала..."
+                    )
+                }
+
+                registerUnderlyingNetworkCallback(myGeneration)
+                launchTunnelVerification(myGeneration)
+                val networkBucket = NetworkBucketResolver.currentBucket(appContext)
+                val resolvedSni = effectiveSession.config.resolveSniDomain()
+
+                startStatsPolling(
+                    endpoint = effectiveSession.endpoint,
+                    resolvedSni = resolvedSni,
+                    networkBucket = networkBucket,
+                    displayLabel = effectiveSession.displayLabel,
+                    connectStartedAtMillis = refreshedAt,
+                    generation = myGeneration,
+                    maxRecoveries = maxRecoveriesFor(effectiveSession),
+                    initialConsecutiveRecoveries = nextConsecutiveRecoveries,
+                    initialLastRecoveryMillis = lastRecoveryMillis,
+                    handshakeStallTimeoutMs = handshakeStallTimeoutMsFor(effectiveSession),
+                    rxStallTimeoutMs = rxStallTimeoutMsFor(effectiveSession)
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Auto-recovery failed: ${e.message}")
+                val nextGen = ++sessionGeneration
+                stopStatsPolling()
+                stopNetworkMonitoring()
+                activeSession = null
+                tearDownTunnelUnlocked()
+                stopTunnelService()
+                _vpnTrafficStats.value = VpnTrafficStats(sessionId = nextGen)
+                val readableError = e.localizedMessage?.takeIf { it.isNotBlank() }
+                    ?: e.javaClass.simpleName
+                _vpnStatus.value = VpnStatus(
+                    state = VpnConnectionState.ERROR,
+                    activeConfig = session.config,
+                    endpoint = session.endpoint,
+                    errorMessage = readableError
+                )
+            }
+        }
+    }
+
+    private fun maxRecoveriesFor(session: ActiveSession): Int =
+        maxRecoveriesForProvider(
+            provider = session.originalConfig.provider,
+            fallbackCount = session.fallbackConfigs.size
+        )
+
+    private fun currentAttemptFor(session: ActiveSession): Int =
+        session.fallbackIndex * (SAME_SERVER_MAX_ROTATIONS + 1) + session.serverAttempt
+
+    /**
+     * Proton endpoints are often plain WireGuard servers behind a slow entry IP, so they get a
+     * longer first-handshake budget. WARP is owned by Cloudflare and answers quickly.
+     */
+    private fun handshakeStallTimeoutMsFor(session: ActiveSession?): Long =
+        handshakeStallTimeoutMsForProvider(
+            session?.originalConfig?.provider ?: VpnProvider.CLOUDFLARE_WARP
+        )
+
+    private fun rxStallTimeoutMsFor(session: ActiveSession?): Long =
+        rxStallTimeoutMsForProvider(
+            session?.originalConfig?.provider ?: VpnProvider.CLOUDFLARE_WARP
+        )
+
+    private fun updateVerificationState(
+        generation: Long,
+        state: TunnelVerificationState,
+        latencyMs: Long? = null,
+        exitCountryCode: String? = null,
+        exitColo: String? = null
+    ) {
+        if (sessionGeneration != generation) return
+        val cleanCountry = exitCountryCode?.trim()?.takeIf { it.isNotBlank() }
+        val cleanColo = exitColo?.trim()?.takeIf { it.isNotBlank() }
+        _vpnStatus.update { current ->
+            if (current.state != VpnConnectionState.CONNECTED || sessionGeneration != generation) {
+                current
+            } else if (state == TunnelVerificationState.CHECKING || state == TunnelVerificationState.RECOVERING) {
+                current.copy(
+                    verificationState = state,
+                    exitCountryCode = null,
+                    exitColo = null
+                )
+            } else {
+                current.copy(
+                    verificationState = state,
+                    exitCountryCode = cleanCountry ?: current.exitCountryCode,
+                    exitColo = cleanColo ?: current.exitColo,
+                    recoveryStepText = if (state == TunnelVerificationState.VERIFIED) {
+                        null
+                    } else {
+                        current.recoveryStepText
+                    }
+                )
+            }
+        }
+        _vpnTrafficStats.update { current ->
+            if (current.sessionId != generation) {
+                current
+            } else {
+                current.copy(
+                    verificationState = state,
+                    verifiedLatencyMs = latencyMs ?: current.verifiedLatencyMs
+                )
+            }
+        }
+    }
+
+    private fun buildRotatedRecoverySession(
+        session: ActiveSession,
+        attempt: Int
+    ): ActiveSession {
+        val isProton = session.originalConfig.provider == VpnProvider.PROTON_VPN
+        val nextServerAttempt = session.serverAttempt + 1
+        val maxSameServerAttempts = if (isProton) PROTON_MAX_SAME_SERVER_RETRIES else 1
+
+        if (nextServerAttempt > maxSameServerAttempts && session.fallbackIndex < session.fallbackConfigs.size) {
+            val bucket = NetworkBucketResolver.currentBucket(appContext)
+            if (session.endpoint.isNotBlank()) {
+                endpointStatsRepo.recordFailure(session.endpoint, bucket)
+            }
+            var idx = session.fallbackIndex
+            while (idx < session.fallbackConfigs.size) {
+                val fallback = session.fallbackConfigs[idx]
+                idx++
+                if (fallback.provider != session.originalConfig.provider) continue
+                val sanitized = AwgConfigSanitizer.sanitizeForAwg2Backend(fallback.content)
+                val prepared = prepareTunnelConfigText(
+                    rawConfig = sanitized.sanitizedConfig,
+                    provider = fallback.provider,
+                    label = fallback.fileName,
+                    appSplitMode = session.appSplitMode,
+                    packages = session.validPackages
+                )
+                val finalText = prepared.text
+                val parsed = runCatching {
+                    Config.parse(BufferedReader(StringReader(finalText)))
+                }.getOrNull() ?: continue
+                val newEndpoint = AwgConfigSanitizer.extractEndpoint(fallback.content)
+                val newLabel = newEndpoint.ifBlank { fallback.fileName }
+                Log.i(TAG, "Failing over from ${session.endpoint} to fallback profile ${fallback.fileName} ($newLabel)")
+                return session.copy(
+                    originalConfig = fallback,
+                    originalFinalConfigText = finalText,
+                    originalPort = AwgConfigSanitizer.extractEndpointPort(finalText),
+                    config = fallback,
+                    finalConfigText = finalText,
+                    parsedConfig = parsed,
+                    endpoint = newEndpoint,
+                    displayLabel = newLabel,
+                    strippedAwg3Keys = sanitized.strippedAwg3Keys || prepared.strippedAwg3Keys,
+                    fallbackIndex = idx,
+                    serverAttempt = 0,
+                    recoveryStepText = "Резервный профиль: $newLabel"
+                )
+            }
+        }
+        if (nextServerAttempt > maxSameServerAttempts) {
+            return session
+        }
+
+        if (isProton) {
+            val bucket = NetworkBucketResolver.currentBucket(appContext)
+            val currentSni = session.config.resolveSniDomain()
+            val recentlyFailed = runCatching {
+                endpointStatsRepo.snapshot(bucket).recentlyFailedSni
+            }.getOrDefault(emptySet())
+            val currentLocalPort = AwgConfigSanitizer.extractListenPort(session.finalConfigText)
+            val mutation = buildProtonRecoveryMutation(
+                baseConfigText = session.originalFinalConfigText,
+                currentSni = currentSni,
+                attempt = nextServerAttempt,
+                currentLocalPort = currentLocalPort,
+                recentlyFailedSni = recentlyFailed
+            )
+            val reparsed = runCatching {
+                Config.parse(BufferedReader(StringReader(mutation.configText)))
+            }.getOrNull() ?: return session
+            val updatedConfig = session.originalConfig.copy(
+                content = mutation.configText,
+                usedSniDomain = mutation.sni
+            )
+            val newEndpoint = AwgConfigSanitizer.extractEndpoint(mutation.configText)
+                .ifBlank { session.endpoint }
+            val stepText = "Попытка $nextServerAttempt/$maxSameServerAttempts: SNI ${mutation.sni}, локальный порт ${mutation.localPort}"
+            Log.i(
+                TAG,
+                "Proton recovery keeps endpoint ${session.endpoint}: SNI=$currentSni -> ${mutation.sni}, " +
+                    "localPort=${mutation.localPort} (attempt=$attempt)"
+            )
+            return session.copy(
+                config = updatedConfig,
+                finalConfigText = mutation.configText,
+                parsedConfig = reparsed,
+                endpoint = newEndpoint,
+                displayLabel = newEndpoint.ifBlank { session.displayLabel },
+                serverAttempt = nextServerAttempt,
+                recoveryStepText = stepText
+            )
+        }
+
+        val sni = RECOVERY_SNI_DOMAINS[(nextServerAttempt - 1).coerceAtLeast(0) % RECOVERY_SNI_DOMAINS.size]
+        val freshI1 = QuicMaskGenerator.generateI1Line(sni)
+        var mutatedText = AwgConfigSanitizer.replaceI1Line(session.originalFinalConfigText, freshI1)
+        val reparsed = runCatching {
+            Config.parse(BufferedReader(StringReader(mutatedText)))
+        }.getOrNull() ?: return session
+        val updatedConfig = session.originalConfig.copy(
+            content = mutatedText,
+            usedSniDomain = sni
+        )
+        val newEndpoint = AwgConfigSanitizer.extractEndpoint(mutatedText).ifBlank { session.endpoint }
+        val stepText = "Попытка $nextServerAttempt/$maxSameServerAttempts: SNI $sni"
+        Log.i(TAG, "Rotating WARP recovery config: SNI=$sni (attempt=$attempt)")
+        return session.copy(
+            config = updatedConfig,
+            finalConfigText = mutatedText,
+            parsedConfig = reparsed,
+            endpoint = newEndpoint,
+            displayLabel = newEndpoint.ifBlank { session.displayLabel },
+            serverAttempt = nextServerAttempt,
+            recoveryStepText = stepText
+        )
+    }
+
+    private fun launchTunnelVerification(generation: Long) {
+        verificationJob?.cancel()
+        verificationJob = scope.launch {
+            delay(VERIFICATION_SETTLE_DELAY_MS)
+            if (!isActive || sessionGeneration != generation) return@launch
+            val sessionAtStart = activeSession
+            val provider = sessionAtStart?.originalConfig?.provider ?: VpnProvider.CLOUDFLARE_WARP
+            // In INCLUDE split-tunnel mode the app itself is not routed through the VPN, so an
+            // in-app HTTPS probe would bypass the tunnel. Trust handshake/RX evidence instead.
+            val probeInsideVpn = canProbeTunnelFromApp(
+                sessionAtStart?.appSplitMode ?: AppSplitMode.ALL
+            )
+
+            var result = if (probeInsideVpn) {
+                runCatching { diagnosticsEngine.verifyTunnelConnectivity() }.getOrNull()
+            } else {
+                null
+            }
+            if (!isActive || sessionGeneration != generation) return@launch
+            val earlyStats = _vpnTrafficStats.value
+            if (probeInsideVpn &&
+                result?.httpsOk != true &&
+                !shouldTrustTunnelTraffic(earlyStats.lastHandshakeMillis, earlyStats.rxBytes)
+            ) {
+                delay(VERIFICATION_RETRY_DELAY_MS)
+                if (!isActive || sessionGeneration != generation) return@launch
+                result = runCatching { diagnosticsEngine.verifyTunnelConnectivity() }.getOrNull()
+                if (!isActive || sessionGeneration != generation) return@launch
+            }
+
+            var stats = _vpnTrafficStats.value
+            if (result?.httpsOk != true) {
+                val waitMs = if (probeInsideVpn) {
+                    VERIFICATION_TRAFFIC_EVIDENCE_WAIT_MS
+                } else {
+                    INCLUDE_MODE_HANDSHAKE_WAIT_MS
+                }
+                val evidenceDeadline = System.currentTimeMillis() + waitMs
+                while (isActive &&
+                    sessionGeneration == generation &&
+                    System.currentTimeMillis() < evidenceDeadline
+                ) {
+                    stats = _vpnTrafficStats.value
+                    if (shouldTrustTunnelTraffic(stats.lastHandshakeMillis, stats.rxBytes)) break
+                    if (!probeInsideVpn && stats.lastHandshakeMillis > 0L) break
+                    delay(HANDSHAKE_POLL_STEP_MS)
+                }
+                stats = _vpnTrafficStats.value
+            }
+
+            val verifiedByProbe = result?.httpsOk == true
+            val verifiedByTraffic = shouldTrustTunnelTraffic(stats.lastHandshakeMillis, stats.rxBytes) ||
+                (!probeInsideVpn && stats.lastHandshakeMillis > 0L)
+            val preferColo = provider == VpnProvider.CLOUDFLARE_WARP
+            if (verifiedByProbe || verifiedByTraffic) {
+                val session = activeSession
+                val latencyMs = result?.latencyMs?.takeIf { it > 0L }
+                    ?: (System.currentTimeMillis() -
+                        (session?.connectedSinceMillis ?: System.currentTimeMillis())).coerceAtLeast(1L)
+                updateVerificationState(
+                    generation = generation,
+                    state = TunnelVerificationState.VERIFIED,
+                    latencyMs = latencyMs,
+                    exitCountryCode = DiagnosticsEngine.resolveExitCountry(
+                        loc = result?.exitCountryCode,
+                        colo = result?.exitColo,
+                        preferColo = preferColo
+                    ),
+                    exitColo = result?.exitColo
+                )
+                if (session != null && session.endpoint.isNotBlank()) {
+                    val bucket = NetworkBucketResolver.currentBucket(appContext)
+                    endpointStatsRepo.recordSuccess(session.endpoint, latencyMs, bucket)
+                    session.config.resolveSniDomain()?.takeIf { it.isNotBlank() }?.let { sni ->
+                        endpointStatsRepo.recordSuccessfulSni(sni, bucket)
+                    }
+                    runCatching {
+                        GlwarpTunnelService.updateNotificationIfRunning(
+                            context = appContext,
+                            title = "GLWARP VPN • ${session.displayLabel}",
+                            subtitle = "Подключено • $latencyMs мс"
+                        )
+                    }
+                }
+                return@launch
+            }
+
+            updateVerificationState(
+                generation = generation,
+                state = TunnelVerificationState.NO_TRAFFIC,
+                latencyMs = result?.latencyMs,
+                exitCountryCode = DiagnosticsEngine.resolveExitCountry(
+                    loc = result?.exitCountryCode,
+                    colo = result?.exitColo,
+                    preferColo = preferColo
+                ),
+                exitColo = result?.exitColo
+            )
+
+            val session = activeSession
+            val currentAttempt = session?.let { currentAttemptFor(it) } ?: 0
+            val maxRecoveries = session?.let { maxRecoveriesFor(it) } ?: 0
+            val shouldRecover = session != null &&
+                shouldTriggerVerificationRecovery(
+                    provider = session.originalConfig.provider,
+                    verificationSucceeded = false,
+                    lastHandshakeMillis = stats.lastHandshakeMillis,
+                    rxBytes = stats.rxBytes,
+                    autoRecovery = session.autoRecoveryEnabled,
+                    networkAvailable = hasUnderlyingInternetNetwork(),
+                    currentAttempt = currentAttempt,
+                    maxRecoveries = maxRecoveries
+                )
+            if (session != null) {
+                val bucket = NetworkBucketResolver.currentBucket(appContext)
+                if (stats.lastHandshakeMillis <= 0L) {
+                    if (session.endpoint.isNotBlank()) {
+                        endpointStatsRepo.recordFailure(session.endpoint, bucket)
+                    }
+                } else {
+                    session.config.resolveSniDomain()?.takeIf { it.isNotBlank() }?.let { sni ->
+                        endpointStatsRepo.recordFailedSni(sni, bucket)
+                    }
+                }
+            }
+            if (shouldRecover) {
+                val recoverableSession = session ?: return@launch
+                val reason = if (stats.lastHandshakeMillis <= 0L) {
+                    "Нет Handshake"
+                } else {
+                    "Трафик не проходит (SNI/ТСПУ)"
+                }
+                Log.w(
+                    TAG,
+                    "Tunnel verification failed for ${recoverableSession.endpoint} " +
+                        "(handshake=${stats.lastHandshakeMillis > 0L}, rx=${stats.rxBytes}); " +
+                        "triggering recovery #${currentAttempt + 1}"
+                )
+                // Launch outside the verification job: recovery cancels verification as part of
+                // its own reconnect cycle, which would otherwise cancel this call mid-flight.
+                scope.launch {
+                    recoverActiveTunnel(
+                        expectedGeneration = generation,
+                        reason = reason,
+                        nextConsecutiveRecoveries = currentAttempt + 1,
+                        lastRecoveryMillis = System.currentTimeMillis()
+                    )
+                }
+            }
+        }
+    }
+
     private fun startStatsPolling(
         endpoint: String,
         resolvedSni: String?,
         networkBucket: NetworkBucket,
         displayLabel: String,
         connectStartedAtMillis: Long,
-        generation: Long
+        generation: Long,
+        maxRecoveries: Int = TunnelHealthTracker.DEFAULT_MAX_CONSECUTIVE_RECOVERIES,
+        initialConsecutiveRecoveries: Int = 0,
+        initialLastRecoveryMillis: Long = 0L,
+        handshakeStallTimeoutMs: Long = TunnelHealthTracker.DEFAULT_HANDSHAKE_STALL_TIMEOUT_MS,
+        rxStallTimeoutMs: Long = TunnelHealthTracker.DEFAULT_RX_STALL_TIMEOUT_MS
     ) {
         statsJob?.cancel()
         statsJob = scope.launch {
@@ -278,6 +1023,14 @@ class GlwarpVpnManager private constructor(private val appContext: Context) {
             var lastSubtitle = ""
             var handshakeSeen = false
             var trafficVerified = false
+            val healthTracker = TunnelHealthTracker(
+                connectStartedAtMillis = connectStartedAtMillis,
+                handshakeStallTimeoutMs = handshakeStallTimeoutMs,
+                rxStallTimeoutMs = rxStallTimeoutMs,
+                maxConsecutiveRecoveries = maxRecoveries,
+                initialConsecutiveRecoveries = initialConsecutiveRecoveries,
+                initialLastRecoveryMillis = initialLastRecoveryMillis
+            )
             while (isActive && sessionGeneration == generation) {
                 delay(if (trafficVerified) STATS_POLL_INTERVAL_MS else HANDSHAKE_POLL_INTERVAL_MS)
                 if (!isActive ||
@@ -302,6 +1055,11 @@ class GlwarpVpnManager private constructor(private val appContext: Context) {
 
                 if (!handshakeSeen && latestHandshake > 0L) {
                     handshakeSeen = true
+                    if (_vpnTrafficStats.value.verificationState == TunnelVerificationState.NO_TRAFFIC &&
+                        verificationJob?.isActive != true
+                    ) {
+                        launchTunnelVerification(generation)
+                    }
                 }
 
                 if (!trafficVerified && latestHandshake > 0L && rx >= VERIFIED_RX_BYTES_THRESHOLD) {
@@ -310,9 +1068,7 @@ class GlwarpVpnManager private constructor(private val appContext: Context) {
                     if (endpoint.isNotBlank()) {
                         endpointStatsRepo.recordSuccess(endpoint, latencyMs, networkBucket)
                     }
-                    resolvedSni?.takeIf { it.isNotBlank() }?.let { sni ->
-                        endpointStatsRepo.recordSuccessfulSni(sni, networkBucket)
-                    }
+                    // SNI is remembered only after verification succeeds (see launchTunnelVerification).
                 }
 
                 _vpnTrafficStats.update { current ->
@@ -324,7 +1080,7 @@ class GlwarpVpnManager private constructor(private val appContext: Context) {
                     ) {
                         current
                     } else {
-                        VpnTrafficStats(
+                        current.copy(
                             rxBytes = rx,
                             txBytes = tx,
                             lastHandshakeMillis = nextHandshake,
@@ -334,6 +1090,33 @@ class GlwarpVpnManager private constructor(private val appContext: Context) {
                 }
 
                 val now = System.currentTimeMillis()
+                if (activeSession?.autoRecoveryEnabled == true) {
+                    val decision = healthTracker.onTick(
+                        nowMillis = now,
+                        rxBytes = rx,
+                        txBytes = tx,
+                        latestHandshakeMillis = latestHandshake,
+                        hasUnderlyingNetwork = hasUnderlyingInternetNetwork()
+                    )
+                    if (decision != TunnelHealthDecision.HEALTHY) {
+                        val reason = when (decision) {
+                            TunnelHealthDecision.RECOVER_HANDSHAKE_TIMEOUT -> "Нет Handshake"
+                            TunnelHealthDecision.RECOVER_RX_STALL -> "Зависание канала"
+                            TunnelHealthDecision.HEALTHY -> ""
+                        }
+                        val nextAttempt = healthTracker.consecutiveRecoveries
+                        scope.launch {
+                            recoverActiveTunnel(
+                                expectedGeneration = generation,
+                                reason = reason,
+                                nextConsecutiveRecoveries = nextAttempt,
+                                lastRecoveryMillis = now
+                            )
+                        }
+                        break
+                    }
+                }
+
                 val subtitle = "↓ ${formatBytes(rx)}  ↑ ${formatBytes(tx)}"
                 if (now - lastNotificationUpdateMillis >= NOTIFICATION_UPDATE_INTERVAL_MS &&
                     subtitle != lastSubtitle
@@ -405,10 +1188,156 @@ class GlwarpVpnManager private constructor(private val appContext: Context) {
     }
 
     companion object {
+        private const val TAG = "GlwarpVpnManager"
         private const val HANDSHAKE_POLL_INTERVAL_MS = 1000L
         private const val STATS_POLL_INTERVAL_MS = 2000L
         private const val NOTIFICATION_UPDATE_INTERVAL_MS = 5000L
-        private const val VERIFIED_RX_BYTES_THRESHOLD = 2048L
+        internal const val VERIFIED_RX_BYTES_THRESHOLD = 2048L
+        private const val NETWORK_CHANGE_DEBOUNCE_MS = 800L
+        private const val VERIFICATION_SETTLE_DELAY_MS = 400L
+        private const val HANDSHAKE_POLL_STEP_MS = 200L
+        private const val VERIFICATION_RETRY_DELAY_MS = 1_500L
+        private const val VERIFICATION_TRAFFIC_EVIDENCE_WAIT_MS = 3_000L
+        private const val INCLUDE_MODE_HANDSHAKE_WAIT_MS = 12_000L
+        private const val PROTON_HANDSHAKE_STALL_TIMEOUT_MS = 12_000L
+        private const val PROTON_RX_STALL_TIMEOUT_MS = 30_000L
+        private const val PROTON_RECOVERY_BACKOFF_BASE_MS = 2_000L
+        private const val PROTON_RECOVERY_BACKOFF_MAX_MS = 6_000L
+        internal const val SAME_SERVER_MAX_ROTATIONS = 2
+        internal const val PROTON_MAX_SAME_SERVER_RETRIES = 2
+        internal const val MAX_FALLBACK_PROFILES = 3
+        private val RECOVERY_SNI_DOMAINS = listOf(
+            "ivi.ru",
+            "kopilkaurokov.ru",
+            "gosuslugi.ru",
+            "max.ru",
+            "2gis.ru",
+            "is74.ru",
+            "yandex.ru",
+            "vk.com"
+        )
+        internal val PROTON_RECOVERY_SNI_DOMAINS = listOf(
+            "ivi.ru",
+            "kopilkaurokov.ru",
+            "gosuslugi.ru",
+            "max.ru",
+            "2gis.ru",
+            "is74.ru",
+            "yandex.ru",
+            "vk.com",
+            "dnevnik.ru",
+            "sberbank.ru"
+        )
+
+        internal data class ProtonRecoveryMutation(
+            val configText: String,
+            val sni: String,
+            val localPort: Int
+        )
+
+        internal fun shouldTrustTunnelTraffic(
+            lastHandshakeMillis: Long,
+            rxBytes: Long,
+            rxThreshold: Long = VERIFIED_RX_BYTES_THRESHOLD
+        ): Boolean = lastHandshakeMillis > 0L && rxBytes >= rxThreshold
+
+        /**
+         * In INCLUDE split-tunnel mode only explicitly included packages are routed through the
+         * VPN, while com.glwarp.app is filtered out of the split list. An in-app probe would
+         * therefore leave via the underlying operator network (ТСПУ), so use handshake/RX stats.
+         */
+        internal fun canProbeTunnelFromApp(appSplitMode: AppSplitMode): Boolean =
+            appSplitMode != AppSplitMode.INCLUDE
+
+        @Suppress("UNUSED_PARAMETER")
+        internal fun shouldTriggerVerificationRecovery(
+            provider: VpnProvider,
+            verificationSucceeded: Boolean,
+            lastHandshakeMillis: Long,
+            rxBytes: Long,
+            autoRecovery: Boolean,
+            networkAvailable: Boolean,
+            currentAttempt: Int,
+            maxRecoveries: Int
+        ): Boolean {
+            if (verificationSucceeded) return false
+            if (!autoRecovery || !networkAvailable) return false
+            if (currentAttempt >= maxRecoveries) return false
+            if (shouldTrustTunnelTraffic(lastHandshakeMillis, rxBytes)) return false
+            return true
+        }
+
+        internal fun maxRecoveriesForProvider(provider: VpnProvider, fallbackCount: Int): Int =
+            when (provider) {
+                VpnProvider.PROTON_VPN -> PROTON_MAX_SAME_SERVER_RETRIES + fallbackCount
+                VpnProvider.CLOUDFLARE_WARP -> SAME_SERVER_MAX_ROTATIONS + fallbackCount
+            }
+
+        internal fun handshakeStallTimeoutMsForProvider(provider: VpnProvider): Long =
+            if (provider == VpnProvider.PROTON_VPN) {
+                PROTON_HANDSHAKE_STALL_TIMEOUT_MS
+            } else {
+                TunnelHealthTracker.DEFAULT_HANDSHAKE_STALL_TIMEOUT_MS
+            }
+
+        internal fun rxStallTimeoutMsForProvider(provider: VpnProvider): Long =
+            if (provider == VpnProvider.PROTON_VPN) {
+                PROTON_RX_STALL_TIMEOUT_MS
+            } else {
+                TunnelHealthTracker.DEFAULT_RX_STALL_TIMEOUT_MS
+            }
+
+        internal fun selectProtonRecoverySni(
+            currentSni: String?,
+            attempt: Int,
+            recentlyFailedSni: Set<String> = emptySet()
+        ): String {
+            val current = currentSni?.trim()?.lowercase(Locale.US)
+            val failed = recentlyFailedSni
+                .map { it.trim().lowercase(Locale.US) }
+                .filter { it.isNotEmpty() }
+                .toSet()
+            val candidates = PROTON_RECOVERY_SNI_DOMAINS
+                .filter { it != current && it !in failed }
+                .ifEmpty { PROTON_RECOVERY_SNI_DOMAINS.filter { it != current } }
+                .ifEmpty { PROTON_RECOVERY_SNI_DOMAINS }
+            return candidates[(attempt - 1).coerceAtLeast(0) % candidates.size]
+        }
+
+        internal fun nextProtonLocalPort(currentPort: Int?, attempt: Int): Int {
+            val normalizedAttempt = attempt.coerceAtLeast(1)
+            val base = 20_000 + ((normalizedAttempt * 7919 + (currentPort ?: 0) * 31) % 40_000)
+            return if (base == currentPort) {
+                20_000 + ((base - 20_000 + 1) % 40_000)
+            } else {
+                base
+            }
+        }
+
+        /**
+         * Proton retry mutation: keeps the configured remote Endpoint and all AWG 3.1/junk keys,
+         * rotates only I1/SNI and the local ListenPort (new 5-tuple for ТСПУ).
+         */
+        internal fun buildProtonRecoveryMutation(
+            baseConfigText: String,
+            currentSni: String?,
+            attempt: Int,
+            currentLocalPort: Int?,
+            recentlyFailedSni: Set<String> = emptySet()
+        ): ProtonRecoveryMutation {
+            val sni = selectProtonRecoverySni(currentSni, attempt, recentlyFailedSni)
+            val localPort = nextProtonLocalPort(currentLocalPort, attempt)
+            var mutatedText = AwgConfigSanitizer.replaceI1Line(
+                baseConfigText,
+                QuicMaskGenerator.generateI1Line(sni)
+            )
+            mutatedText = AwgConfigSanitizer.replaceOrAddListenPort(mutatedText, localPort)
+            return ProtonRecoveryMutation(
+                configText = mutatedText,
+                sni = sni,
+                localPort = localPort
+            )
+        }
 
         @Volatile
         private var instance: GlwarpVpnManager? = null

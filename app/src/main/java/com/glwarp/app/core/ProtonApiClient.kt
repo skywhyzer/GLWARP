@@ -5,7 +5,9 @@ import com.glwarp.app.model.ProtonDefaults
 import com.glwarp.app.model.ProtonServer
 import com.glwarp.app.model.ProtonSessionStore
 import com.glwarp.app.model.ProtonStoredCredentials
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -47,7 +49,9 @@ class ProtonApiClient(
     private val baseUrl: String = BASE_URL,
     private val keyGenerator: ProtonKeyGenerator = ProtonKeyGenerator(),
     private val sessionStore: ProtonSessionStore = InMemoryProtonSessionStore(),
-    private val clock: () -> Long = { System.currentTimeMillis() }
+    private val clock: () -> Long = { System.currentTimeMillis() },
+    private val maxRetryAttempts: Int = DEFAULT_MAX_RETRY_ATTEMPTS,
+    private val retryDelayMillis: (Int) -> Long = { attempt -> 500L * attempt }
 ) {
 
     private val mutex = Mutex()
@@ -68,14 +72,14 @@ class ProtonApiClient(
     suspend fun resetSession() {
         withContext(Dispatchers.IO) {
             mutex.withLock {
-                sessionStore.update { ProtonStoredCredentials() }
+                clearSessionOnly()
             }
         }
     }
 
     suspend fun createSession(): ProtonStoredCredentials = withContext(Dispatchers.IO) {
         mutex.withLock {
-            createSessionLocked()
+            createSessionLocked(null)
         }
     }
 
@@ -91,7 +95,7 @@ class ProtonApiClient(
     ): List<ProtonServer> = withContext(Dispatchers.IO) {
         mutex.withLock {
             if (forceNewSession) {
-                sessionStore.update { ProtonStoredCredentials() }
+                clearSessionOnly()
                 onProgress?.invoke("Создание новой сессии Proton VPN…")
             }
             val session = ensureSessionLocked(
@@ -100,7 +104,7 @@ class ProtonApiClient(
             onProgress?.invoke("Загрузка списка серверов Proton VPN…")
             val payload = JSONObject().put("session", parseStoredSessionValue(session.sessionJson))
             val json = parseResponse(
-                executePost("/api/proton/servers", payload.toString())
+                executePostWithRetry("/api/proton/servers", payload.toString(), onProgress)
             )
             val servers = json.optJSONArray("servers")
                 ?: throw IOException("Некорректный ответ API Proton VPN: отсутствует список серверов")
@@ -132,10 +136,9 @@ class ProtonApiClient(
     ): String = withContext(Dispatchers.IO) {
         mutex.withLock {
             val cached = sessionStore.current()
-            if (cached.wgPrivateKeyBase64.isNotBlank() &&
-                cached.certificateRegistered &&
-                cached.hasActiveSession(clock())
-            ) {
+            // Persistent certificate/key: reuse offline even if the API session TTL elapsed,
+            // otherwise saved Proton profiles would get a new PrivateKey on every session reset.
+            if (cached.wgPrivateKeyBase64.isNotBlank() && cached.certificateRegistered) {
                 return@withLock cached.wgPrivateKeyBase64
             }
             val session = ensureSessionLocked(onProgress)
@@ -146,7 +149,14 @@ class ProtonApiClient(
                 .put("session", parseStoredSessionValue(session.sessionJson))
                 .put("clientPublicKey", material.publicKeyPem)
                 .put("persistent", true)
-            parseResponse(executePost("/api/proton/certificate", payload.toString()))
+            val response = executePostWithRetry(
+                "/api/proton/certificate",
+                payload.toString(),
+                onProgress
+            )
+            if (!isCertificateConflict(response)) {
+                parseResponse(response)
+            }
             sessionStore.update {
                 it.copy(
                     wgPrivateKeyBase64 = material.wgPrivateKeyBase64,
@@ -157,32 +167,93 @@ class ProtonApiClient(
         }
     }
 
+    private fun isCertificateConflict(response: RawHttpResponse): Boolean {
+        if (response.code == 409) return true
+        val raw = response.body.trim()
+        if (raw.isEmpty()) return false
+        val json = runCatching { JSONObject(raw) }.getOrNull()
+        if (json != null) {
+            if (json.optInt("code", 0) == 2500) return true
+            val haystack = extractErrorText(json).lowercase(Locale.US)
+            if (haystack.contains("fingerprint conflict") ||
+                haystack.contains("already registered") ||
+                haystack.contains("already exists")
+            ) {
+                return true
+            }
+        }
+        val lowerRaw = raw.lowercase(Locale.US)
+        return lowerRaw.contains("fingerprint conflict") ||
+            lowerRaw.contains("\"code\":2500") ||
+            lowerRaw.contains("\"code\": 2500")
+    }
+
     private suspend fun ensureSessionLocked(
         onProgress: ((String) -> Unit)?
     ): ProtonStoredCredentials {
         val current = sessionStore.current()
         if (current.hasActiveSession(clock())) return current
         onProgress?.invoke("Создание сессии Proton VPN…")
-        return createSessionLocked()
+        return createSessionLocked(onProgress)
     }
 
-    private suspend fun createSessionLocked(): ProtonStoredCredentials {
+    private suspend fun createSessionLocked(
+        onProgress: ((String) -> Unit)?
+    ): ProtonStoredCredentials {
         val json = parseResponse(
-            executePost("/api/proton/session", "{}")
+            executePostWithRetry("/api/proton/session", "{}", onProgress)
         )
         if (!json.has("session") || json.isNull("session")) {
             throw IOException("Некорректный ответ API Proton VPN: отсутствует поле session")
         }
         val rawSession = encodeSessionRawValue(json.get("session"))
         val now = clock()
-        val credentials = ProtonStoredCredentials(
-            sessionJson = rawSession,
-            sessionCreatedAtMillis = now,
-            sessionExpiresAtMillis = now + ProtonDefaults.SESSION_TTL_MS
-        )
-        sessionStore.update { credentials }
-        return credentials
+        sessionStore.update { current ->
+            current.copy(
+                sessionJson = rawSession,
+                sessionCreatedAtMillis = now,
+                sessionExpiresAtMillis = now + ProtonDefaults.SESSION_TTL_MS
+            )
+        }
+        return sessionStore.current()
     }
+
+    private suspend fun executePostWithRetry(
+        path: String,
+        bodyJson: String,
+        onProgress: ((String) -> Unit)? = null
+    ): RawHttpResponse {
+        val totalAttempts = maxRetryAttempts.coerceAtLeast(1)
+        var lastException: IOException? = null
+        var lastResponse: RawHttpResponse? = null
+
+        for (attempt in 1..totalAttempts) {
+            if (attempt > 1) {
+                onProgress?.invoke("Повтор запроса к Proton VPN ($attempt/$totalAttempts)…")
+                val waitMs = retryDelayMillis(attempt - 1).coerceAtLeast(0L)
+                if (waitMs > 0L) delay(waitMs)
+            }
+            try {
+                val response = executePost(path, bodyJson)
+                lastResponse = response
+                if (!isRetryableHttpCode(response.code) || attempt == totalAttempts) {
+                    return response
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: IOException) {
+                lastException = e
+                if (attempt == totalAttempts) {
+                    throw e
+                }
+            }
+        }
+        lastResponse?.let { return it }
+        throw lastException ?: IOException("Ошибка сети Proton VPN")
+    }
+
+    private fun isRetryableHttpCode(code: Int): Boolean =
+        code == 408 || code == 429 || code == 502 || code == 503 || code == 504 || code in 520..526
 
     private suspend fun executePost(path: String, bodyJson: String): RawHttpResponse {
         val url = baseUrl.trimEnd('/') + path
@@ -223,7 +294,7 @@ class ProtonApiClient(
     private fun parseResponse(response: RawHttpResponse): JSONObject {
         val code = response.code
         if (code == 401 || code == 403) {
-            clearStoredCredentials()
+            clearSessionOnly()
             throw ProtonSessionExpiredException()
         }
         val raw = response.body.trim()
@@ -245,8 +316,8 @@ class ProtonApiClient(
         if (!ok || code !in 200..299) {
             val errorText = extractErrorText(json).ifBlank { raw.take(300) }
             val haystack = errorText.lowercase(Locale.US)
-            if (haystack.contains("token") || haystack.contains("session")) {
-                clearStoredCredentials()
+            if (code != 409 && (haystack.contains("token") || haystack.contains("session"))) {
+                clearSessionOnly()
                 throw ProtonSessionExpiredException()
             }
             throw IOException(
@@ -272,8 +343,14 @@ class ProtonApiClient(
         return parts.joinToString("; ")
     }
 
-    private fun clearStoredCredentials() {
-        sessionStore.update { ProtonStoredCredentials() }
+    private fun clearSessionOnly() {
+        sessionStore.update { current ->
+            current.copy(
+                sessionJson = "",
+                sessionCreatedAtMillis = 0L,
+                sessionExpiresAtMillis = 0L
+            )
+        }
     }
 
     private fun encodeSessionRawValue(value: Any): String = when (value) {
@@ -306,6 +383,7 @@ class ProtonApiClient(
 
     companion object {
         const val BASE_URL = "https://warp-api.cfd"
+        private const val DEFAULT_MAX_RETRY_ATTEMPTS = 3
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private val ERROR_KEYS = listOf("error", "message", "detail", "reason")
 

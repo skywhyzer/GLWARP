@@ -27,6 +27,9 @@ import com.glwarp.app.model.AppSplitMode
 import com.glwarp.app.model.AppThemeMode
 import com.glwarp.app.model.AutoPortPickerState
 import com.glwarp.app.model.Awg3Mode
+import com.glwarp.app.model.ConfigHealthCheckProgress
+import com.glwarp.app.model.ConfigHealthState
+import com.glwarp.app.model.ConfigHealthStatus
 import com.glwarp.app.model.DiagnosticReport
 import com.glwarp.app.model.DnsOption
 import com.glwarp.app.model.EndpointMemorySnapshot
@@ -38,6 +41,7 @@ import com.glwarp.app.model.JunkPreset
 import com.glwarp.app.model.NetworkBucket
 import com.glwarp.app.model.ProtonDefaults
 import com.glwarp.app.model.ProtonServer
+import com.glwarp.app.model.ProtonStoredCredentials
 import com.glwarp.app.model.SavedNetworkRecipe
 import com.glwarp.app.model.ServerOption
 import com.glwarp.app.model.SettingsSection
@@ -47,6 +51,7 @@ import com.glwarp.app.model.TunerMode
 import com.glwarp.app.model.TunerPhase
 import com.glwarp.app.model.TunerUiState
 import com.glwarp.app.model.TunerWinner
+import com.glwarp.app.model.TunnelVerificationState
 import com.glwarp.app.model.VpnConnectionState
 import com.glwarp.app.model.VpnProvider
 import com.glwarp.app.model.VpnStatus
@@ -55,10 +60,12 @@ import com.glwarp.app.model.WarpCredentials
 import com.glwarp.app.model.WarpKeySource
 import com.glwarp.app.model.extractEndpoint
 import com.glwarp.app.model.resolveSniDomain
+import com.glwarp.app.vpn.AwgConfigSanitizer
 import com.glwarp.app.vpn.GlwarpVpnManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -72,12 +79,14 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.util.Locale
 
 data class GlwarpUiState(
     val settings: GeneratorSettings = GeneratorSettings(),
@@ -187,6 +196,19 @@ class GlwarpViewModel(
     private val _tunerState = MutableStateFlow(TunerUiState())
     val tunerState: StateFlow<TunerUiState> = _tunerState.asStateFlow()
 
+    private val _configHealth = MutableStateFlow<Map<String, ConfigHealthStatus>>(emptyMap())
+    val configHealth: StateFlow<Map<String, ConfigHealthStatus>> = _configHealth.asStateFlow()
+
+    private val _configHealthProgress = MutableStateFlow(ConfigHealthCheckProgress())
+    val configHealthProgress: StateFlow<ConfigHealthCheckProgress> = _configHealthProgress.asStateFlow()
+
+    private data class HealthRestoreState(
+        val checkedConfigId: String,
+        val wasConnected: Boolean,
+        val previousConfig: GeneratedConfig?,
+        val fallbackConfigs: List<GeneratedConfig>
+    )
+
     private var i1PreviewJob: Job? = null
     private var vpnActionJob: Job? = null
     private var autoPortPickerJob: Job? = null
@@ -196,6 +218,10 @@ class GlwarpViewModel(
     private var diagnosticsJob: Job? = null
     private var loadAppsJob: Job? = null
     private var protonJob: Job? = null
+    private var configHealthJob: Job? = null
+    private val configHealthQueue = ArrayDeque<GeneratedConfig>()
+    private var configHealthRestore: HealthRestoreState? = null
+    private val configHealthStatusBeforeCheck = mutableMapOf<String, ConfigHealthStatus>()
     private var pendingQuickConnect: Boolean = false
     private var pendingForceGenerateNew: Boolean = false
     private var pendingConnectConfig: GeneratedConfig? = null
@@ -400,27 +426,43 @@ class GlwarpViewModel(
         }
         if (!checkSplitTunnelReady()) return
         val bucket = NetworkBucketResolver.currentBucket(appContext)
+        val isProton = targetConfig.provider == VpnProvider.PROTON_VPN
         val statsSnapshot = vpnManager.vpnTrafficStats.value
         if (statusSnapshot.state != VpnConnectionState.DISCONNECTED &&
             (statsSnapshot.lastHandshakeMillis == 0L || statsSnapshot.rxBytes < VERIFIED_RX_BYTES_THRESHOLD)
         ) {
-            val failedEndpoint = statusSnapshot.endpoint.ifBlank {
-                targetConfig.extractEndpoint().orEmpty()
-            }
-            if (failedEndpoint.isNotBlank()) {
-                endpointStatsRepo.recordFailure(failedEndpoint, bucket)
+            if (isProton) {
+                targetConfig.resolveSniDomain()?.takeIf { it.isNotBlank() }?.let { sni ->
+                    endpointStatsRepo.recordFailedSni(sni, bucket)
+                }
+            } else {
+                val failedEndpoint = statusSnapshot.endpoint.ifBlank {
+                    targetConfig.extractEndpoint().orEmpty()
+                }
+                if (failedEndpoint.isNotBlank()) {
+                    endpointStatsRepo.recordFailure(failedEndpoint, bucket)
+                }
             }
         }
         val settingsSnapshot = settingsRepo.settings.value
-        val rerolled = runCatching {
-            configGenerator.rerollEndpoint(
+        val rerolled = if (isProton) {
+            // Proton: never replace the Proton entry IP/port with WARP candidates. Rotate the
+            // local UDP socket (ListenPort) and I1/SNI while keeping the remote endpoint intact.
+            rerollProtonSocketAndSni(
                 config = targetConfig,
-                settings = settingsSnapshot,
                 endpointMemory = endpointStatsRepo.snapshot(bucket)
             )
-        }.getOrElse { err ->
-            notifyMessage(err.localizedMessage ?: "Некорректный формат Endpoint", isError = true)
-            return
+        } else {
+            runCatching {
+                configGenerator.rerollEndpoint(
+                    config = targetConfig,
+                    settings = settingsSnapshot,
+                    endpointMemory = endpointStatsRepo.snapshot(bucket)
+                )
+            }.getOrElse { err ->
+                notifyMessage(err.localizedMessage ?: "Некорректный формат Endpoint", isError = true)
+                return
+            }
         }
         val permIntent = vpnManager.prepareVpnIntent(appContext)
         if (permIntent != null) {
@@ -433,7 +475,11 @@ class GlwarpViewModel(
         }
         settingsRepo.update { it.copy(selectedConfigId = rerolled.id) }
         val endpoint = rerolled.extractEndpoint()
-        val successMsg = if (endpoint != null) {
+        val successMsg = if (isProton) {
+            val sniLabel = rerolled.usedSniDomain ?: endpoint.orEmpty()
+            val localPort = AwgConfigSanitizer.extractListenPort(rerolled.content)
+            "SNI обновлён: $sniLabel • локальный порт $localPort"
+        } else if (endpoint != null) {
             "Порт обновлён: $endpoint"
         } else {
             "Новый порт: ${rerolled.fileName}"
@@ -461,11 +507,18 @@ class GlwarpViewModel(
         if (!currentSni.isNullOrBlank()) {
             endpointStatsRepo.recordFailedSni(currentSni, bucket)
         }
-        val rerolled = configGenerator.rerollSni(
-            config = targetConfig,
-            endpointMemory = endpointStatsRepo.snapshot(bucket),
-            excludeSni = setOfNotNull(currentSni)
-        )
+        val rerolled = if (targetConfig.provider == VpnProvider.PROTON_VPN) {
+            rerollProtonSocketAndSni(
+                config = targetConfig,
+                endpointMemory = endpointStatsRepo.snapshot(bucket)
+            )
+        } else {
+            configGenerator.rerollSni(
+                config = targetConfig,
+                endpointMemory = endpointStatsRepo.snapshot(bucket),
+                excludeSni = setOfNotNull(currentSni)
+            )
+        }
         val permIntent = vpnManager.prepareVpnIntent(appContext)
         if (permIntent != null) {
             pendingConnectConfig = rerolled
@@ -577,7 +630,7 @@ class GlwarpViewModel(
                         ?: historyRepo.history.value.firstOrNull { it.target.supportsBuiltInVpn }
 
                     val resolvedBase = if (existing != null) {
-                        existing
+                        syncProtonPrivateKey(existing)
                     } else {
                         val creds = apiClient.fetchWarpConfig()
                         _uiState.update {
@@ -599,38 +652,64 @@ class GlwarpViewModel(
                         generated
                     }
 
+                    val isProton = resolvedBase.provider == VpnProvider.PROTON_VPN
                     val currentEndpoint = resolvedBase.extractEndpoint()
-                    val endpoints = configGenerator.generateCandidateEndpoints(
-                        settings = settingsSnapshot,
-                        count = AUTO_PICK_CANDIDATE_COUNT,
-                        currentEndpoint = currentEndpoint,
-                        endpointMemory = endpointMemory
-                    )
-                    val supportsQuicSni = resolvedBase.target == GeneratorTarget.AWG_V2 ||
+                    val endpoints = if (isProton) {
+                        listOfNotNull(currentEndpoint)
+                    } else {
+                        configGenerator.generateCandidateEndpoints(
+                            settings = settingsSnapshot,
+                            count = AUTO_PICK_CANDIDATE_COUNT,
+                            currentEndpoint = currentEndpoint,
+                            endpointMemory = endpointMemory
+                        )
+                    }
+                    val supportsQuicSni = isProton ||
+                        resolvedBase.target == GeneratorTarget.AWG_V2 ||
                         resolvedBase.target == GeneratorTarget.AWG_V4 ||
                         resolvedBase.resolveSniDomain() != null
+                    val sniMemory = if (isProton) {
+                        val rememberedRuSni = endpointMemory.preferredSni
+                            ?.trim()
+                            ?.lowercase(Locale.US)
+                            ?.takeIf { it in ConfigGenerator.neutralRuDomains }
+                        endpointMemory.copy(preferredSni = rememberedRuSni)
+                    } else {
+                        endpointMemory
+                    }
                     val snis = if (supportsQuicSni) {
                         configGenerator.generateCandidateSniDomains(
                             currentSni = resolvedBase.resolveSniDomain(),
-                            endpointMemory = endpointMemory,
+                            endpointMemory = sniMemory,
                             count = AUTO_PICK_CANDIDATE_COUNT
                         )
                     } else {
                         emptyList()
                     }
 
-                    val pairs = buildList<Pair<String, String?>> {
-                        if (supportsQuicSni && currentEndpoint != null && snis.isNotEmpty()) {
-                            add(currentEndpoint to snis.first())
+                    val pairs = if (isProton) {
+                        if (currentEndpoint == null) {
+                            emptyList()
+                        } else if (snis.isNotEmpty()) {
+                            snis.take(AUTO_PICK_CANDIDATE_COUNT).map { sni -> currentEndpoint to sni }
+                        } else {
+                            listOf(currentEndpoint to null)
                         }
-                        for ((idx, ep) in endpoints.withIndex()) {
-                            if (size >= AUTO_PICK_CANDIDATE_COUNT) break
-                            val sni = if (snis.isNotEmpty()) snis[idx % snis.size] else null
-                            add(ep to sni)
+                    } else {
+                        buildList<Pair<String, String?>> {
+                            if (supportsQuicSni && currentEndpoint != null && snis.isNotEmpty()) {
+                                add(currentEndpoint to snis.first())
+                            }
+                            for ((idx, ep) in endpoints.withIndex()) {
+                                if (size >= AUTO_PICK_CANDIDATE_COUNT) break
+                                val sni = if (snis.isNotEmpty()) snis[idx % snis.size] else null
+                                add(ep to sni)
+                            }
                         }
                     }
                     resolvedBase to pairs
                 }
+                val isProtonPicker = baseConfig.provider == VpnProvider.PROTON_VPN
 
                 if (candidatePairs.isEmpty()) {
                     _autoPortPickerState.value = AutoPortPickerState()
@@ -653,22 +732,47 @@ class GlwarpViewModel(
                         currentStep = index + 1,
                         totalSteps = candidatePairs.size,
                         currentEndpoint = candidateEndpoint,
-                        statusText = "Проверка UDP $label…"
+                        statusText = if (isProtonPicker) "Проверка SNI $label…" else "Проверка UDP $label…"
                     )
 
                     val udpReady = withContext(Dispatchers.IO) { probeUdpReachability(candidateEndpoint) }
                     if (!udpReady) {
-                        endpointStatsRepo.recordFailure(candidateEndpoint, bucket)
+                        if (!isProtonPicker) {
+                            endpointStatsRepo.recordFailure(candidateEndpoint, bucket)
+                        }
                         continue
                     }
 
-                    var candidateConfig = configGenerator.replaceEndpoint(baseConfig, candidateEndpoint)
-                    if (!candidateSni.isNullOrBlank()) {
-                        candidateConfig = configGenerator.rerollSni(
-                            config = candidateConfig,
-                            endpointMemory = endpointStatsRepo.snapshot(bucket),
-                            explicitDomain = candidateSni
+                    val candidateConfig = if (isProtonPicker) {
+                        var protonCandidate = baseConfig
+                        if (!candidateSni.isNullOrBlank()) {
+                            protonCandidate = configGenerator.rerollSni(
+                                config = protonCandidate,
+                                endpointMemory = endpointStatsRepo.snapshot(bucket),
+                                explicitDomain = candidateSni
+                            )
+                        }
+                        val localPort = AwgConfigSanitizer.randomLocalListenPort(
+                            exclude = AwgConfigSanitizer.extractListenPort(protonCandidate.content)
                         )
+                        syncProtonPrivateKey(
+                            protonCandidate.copy(
+                                content = AwgConfigSanitizer.replaceOrAddListenPort(
+                                    protonCandidate.content,
+                                    localPort
+                                )
+                            )
+                        )
+                    } else {
+                        var warpCandidate = configGenerator.replaceEndpoint(baseConfig, candidateEndpoint)
+                        if (!candidateSni.isNullOrBlank()) {
+                            warpCandidate = configGenerator.rerollSni(
+                                config = warpCandidate,
+                                endpointMemory = endpointStatsRepo.snapshot(bucket),
+                                explicitDomain = candidateSni
+                            )
+                        }
+                        syncProtonPrivateKey(warpCandidate)
                     }
                     lastTriedConfig = candidateConfig
 
@@ -685,20 +789,29 @@ class GlwarpViewModel(
                         vpnManager.connect(
                             config = candidateConfig,
                             appSplitMode = settingsSnapshot.appSplitMode,
-                            splitAppPackages = settingsSnapshot.splitAppPackages
+                            splitAppPackages = settingsSnapshot.splitAppPackages,
+                            enableAutoRecovery = false,
+                            verifyAfterConnect = false
                         )
                     }
                     if (connectResult.isFailure) {
                         continue
                     }
 
-                    val handshakeStats = withTimeoutOrNull(AUTO_PICK_HANDSHAKE_TIMEOUT_MS) {
+                    val handshakeTimeoutMs = if (isProtonPicker) {
+                        AUTO_PICK_PROTON_HANDSHAKE_TIMEOUT_MS
+                    } else {
+                        AUTO_PICK_HANDSHAKE_TIMEOUT_MS
+                    }
+                    val handshakeStats = withTimeoutOrNull(handshakeTimeoutMs) {
                         vpnManager.vpnTrafficStats.first {
                             it.sessionId > preSessionId && it.lastHandshakeMillis > 0L
                         }
                     }
                     if (handshakeStats == null) {
-                        endpointStatsRepo.recordFailure(candidateEndpoint, bucket)
+                        if (!isProtonPicker) {
+                            endpointStatsRepo.recordFailure(candidateEndpoint, bucket)
+                        }
                         if (!candidateSni.isNullOrBlank()) {
                             endpointStatsRepo.recordFailedSni(candidateSni, bucket)
                         }
@@ -710,11 +823,28 @@ class GlwarpViewModel(
                         currentStep = index + 1,
                         totalSteps = candidatePairs.size,
                         currentEndpoint = candidateEndpoint,
-                        statusText = "Handshake есть — проверка интернета и Telegram…"
+                        statusText = if (isProtonPicker) {
+                            "Handshake есть — проверка нейтрального HTTPS…"
+                        } else {
+                            "Handshake есть — проверка интернета и Telegram…"
+                        }
                     )
 
-                    val traffic = diagnosticsEngine.verifyTunnelTraffic()
-                    if (traffic.isFullyWorking) {
+                    val traffic = if (isProtonPicker) {
+                        diagnosticsEngine.verifyTunnelConnectivity()
+                    } else {
+                        diagnosticsEngine.verifyTunnelTraffic()
+                    }
+                    val liveStats = vpnManager.vpnTrafficStats.value
+                    val pickerSuccess = if (isProtonPicker) {
+                        traffic.httpsOk || GlwarpVpnManager.shouldTrustTunnelTraffic(
+                            liveStats.lastHandshakeMillis,
+                            liveStats.rxBytes
+                        )
+                    } else {
+                        traffic.isFullyWorking
+                    }
+                    if (pickerSuccess) {
                         endpointStatsRepo.recordSuccess(candidateEndpoint, null, bucket)
                         if (!candidateSni.isNullOrBlank()) {
                             endpointStatsRepo.recordSuccessfulSni(candidateSni, bucket)
@@ -722,11 +852,14 @@ class GlwarpViewModel(
                         withContext(Dispatchers.IO) {
                             historyRepo.add(candidateConfig)
                         }
+                        if (settingsSnapshot.autoFailoverEnabled) {
+                            vpnManager.enableAutoRecoveryForActiveSession()
+                        }
                         settingsRepo.update { it.copy(selectedConfigId = candidateConfig.id) }
                         _autoPortPickerState.value = AutoPortPickerState(foundEndpoint = candidateEndpoint)
                         notifyMessage("Рабочая связка: $label")
                         return@launch
-                    } else if (traffic.httpsOk) {
+                    } else if (!isProtonPicker && traffic.httpsOk) {
                         if (partialFallbackConfig == null) {
                             partialFallbackConfig = candidateConfig
                         }
@@ -734,7 +867,9 @@ class GlwarpViewModel(
                             endpointStatsRepo.recordFailedSni(candidateSni, bucket)
                         }
                     } else {
-                        endpointStatsRepo.recordFailure(candidateEndpoint, bucket)
+                        if (!isProtonPicker) {
+                            endpointStatsRepo.recordFailure(candidateEndpoint, bucket)
+                        }
                         if (!candidateSni.isNullOrBlank()) {
                             endpointStatsRepo.recordFailedSni(candidateSni, bucket)
                         }
@@ -745,9 +880,10 @@ class GlwarpViewModel(
                     if (lastTriedConfig?.id != partialFallbackConfig.id) {
                         withContext(Dispatchers.IO) {
                             vpnManager.connect(
-                                config = partialFallbackConfig,
+                                config = syncProtonPrivateKey(partialFallbackConfig),
                                 appSplitMode = settingsSnapshot.appSplitMode,
-                                splitAppPackages = settingsSnapshot.splitAppPackages
+                                splitAppPackages = settingsSnapshot.splitAppPackages,
+                                enableAutoRecovery = settingsSnapshot.autoFailoverEnabled
                             )
                         }
                     }
@@ -908,9 +1044,10 @@ class GlwarpViewModel(
                 }
                 val result = withContext(Dispatchers.IO) {
                     vpnManager.connect(
-                        config = candidate.config,
+                        config = syncProtonPrivateKey(candidate.config),
                         appSplitMode = settingsSnapshot.appSplitMode,
-                        splitAppPackages = settingsSnapshot.splitAppPackages
+                        splitAppPackages = settingsSnapshot.splitAppPackages,
+                        enableAutoRecovery = settingsSnapshot.autoFailoverEnabled
                     )
                 }
                 result.onSuccess {
@@ -1034,9 +1171,11 @@ class GlwarpViewModel(
                         splitPackages: Set<String>
                     ): Result<Unit> = withContext(Dispatchers.IO) {
                         vpnManager.connect(
-                            config = config,
+                            config = syncProtonPrivateKey(config),
                             appSplitMode = splitMode,
-                            splitAppPackages = splitPackages
+                            splitAppPackages = splitPackages,
+                            enableAutoRecovery = false,
+                            verifyAfterConnect = false
                         )
                     }
 
@@ -1088,12 +1227,24 @@ class GlwarpViewModel(
                 when {
                     finalState.phase == TunerPhase.WHITELIST_BLOCKED ->
                         notifyMessage("Обнаружен режим белых списков (БС)", isError = true)
-                    finalState.currentProfileAlreadyWorking && finalState.workingCandidates.size <= 1 ->
+                    finalState.currentProfileAlreadyWorking && finalState.workingCandidates.size <= 1 -> {
+                        if (settingsSnapshot.autoFailoverEnabled) {
+                            vpnManager.enableAutoRecoveryForActiveSession()
+                        }
                         notifyMessage("Текущий профиль уже работает — замена не требуется")
-                    finalState.winner != null ->
+                    }
+                    finalState.winner != null -> {
+                        if (settingsSnapshot.autoFailoverEnabled) {
+                            vpnManager.enableAutoRecoveryForActiveSession()
+                        }
                         notifyMessage("Найдена рабочая связка: ${finalState.winner.recipe.name}")
-                    finalState.partialFallback != null ->
+                    }
+                    finalState.partialFallback != null -> {
+                        if (settingsSnapshot.autoFailoverEnabled) {
+                            vpnManager.enableAutoRecoveryForActiveSession()
+                        }
                         notifyMessage("Интернет работает, но Telegram не подтвердился", isError = true)
+                    }
                     finalState.phase == TunerPhase.FAILED ->
                         notifyMessage("Не удалось подобрать рабочую связку", isError = true)
                 }
@@ -1213,13 +1364,13 @@ class GlwarpViewModel(
                 if (prevCancellingTuner !== prevTuner) prevCancellingTuner?.cancelAndJoin()
                 prevAction?.cancelAndJoin()
 
-                val config = withContext(Dispatchers.IO) {
+                val (config, fallbacks) = withContext(Dispatchers.IO) {
                     historyRepo.awaitLoaded()
                     endpointStatsRepo.awaitLoaded()
                     val creds = resolveExistingCredentialsOrNull() ?: apiClient.fetchWarpConfig()
                     val bucket = NetworkBucketResolver.currentBucket(appContext)
                     val memory = endpointStatsRepo.snapshot(bucket)
-                    val generated = settingsTunerEngine.buildCandidateConfig(
+                    val generated = syncProtonPrivateKey(settingsTunerEngine.buildCandidateConfig(
                         recipe = recipe,
                         baseSettings = settingsSnapshot,
                         creds = creds,
@@ -1227,10 +1378,15 @@ class GlwarpViewModel(
                         triedEndpoints = emptySet(),
                         failedSnis = emptySet(),
                         allowPinnedEndpoint = true
-                    )
+                    ))
                     historyRepo.add(generated)
                     settingsRepo.update { it.copy(selectedConfigId = generated.id) }
-                    generated
+                    val rankedFallbacks = buildFallbackConfigs(
+                        primary = generated,
+                        history = historyRepo.history.value,
+                        memory = memory
+                    ).map(::syncProtonPrivateKey)
+                    generated to rankedFallbacks
                 }
                 _uiState.update {
                     it.copy(
@@ -1243,7 +1399,9 @@ class GlwarpViewModel(
                     vpnManager.connect(
                         config = config,
                         appSplitMode = settingsSnapshot.appSplitMode,
-                        splitAppPackages = settingsSnapshot.splitAppPackages
+                        splitAppPackages = settingsSnapshot.splitAppPackages,
+                        enableAutoRecovery = settingsSnapshot.autoFailoverEnabled,
+                        fallbackConfigs = fallbacks
                     )
                 }
                 result.onSuccess {
@@ -1340,8 +1498,11 @@ class GlwarpViewModel(
                     prevCancelling?.cancelAndJoin()
                 }
                 prevAction?.cancelAndJoin()
-                val targetConfig = withContext(Dispatchers.IO) {
+                val (targetConfig, fallbacks) = withContext(Dispatchers.IO) {
                     historyRepo.awaitLoaded()
+                    endpointStatsRepo.awaitLoaded()
+                    val bucket = NetworkBucketResolver.currentBucket(appContext)
+                    val memory = endpointStatsRepo.snapshot(bucket)
                     val currentHistory = historyRepo.history.value
                     val existing = if (!forceGenerateNew) {
                         val selectedId = settingsSnapshot.selectedConfigId
@@ -1352,27 +1513,31 @@ class GlwarpViewModel(
                         null
                     }
 
-                    if (existing != null) {
+                    val chosen = if (existing != null) {
                         if (settingsSnapshot.selectedConfigId != existing.id) {
                             settingsRepo.update { it.copy(selectedConfigId = existing.id) }
                         }
-                        existing
+                        syncProtonPrivateKey(existing)
                     } else {
                         val creds = apiClient.fetchWarpConfig()
-                        endpointStatsRepo.awaitLoaded()
-                        val bucket = NetworkBucketResolver.currentBucket(appContext)
                         val config = configGenerator.generateAmneziaWg(
                             variant = settingsSnapshot.quickConnectVariant,
                             settings = settingsSnapshot,
                             creds = creds,
                             customI1Override = customI1Override,
-                            endpointMemory = endpointStatsRepo.snapshot(bucket),
+                            endpointMemory = memory,
                             preferFreshSni = true
                         )
                         historyRepo.add(config)
                         settingsRepo.update { it.copy(selectedConfigId = config.id) }
                         config
                     }
+                    val rankedFallbacks = buildFallbackConfigs(
+                        primary = chosen,
+                        history = historyRepo.history.value,
+                        memory = memory
+                    ).map(::syncProtonPrivateKey)
+                    chosen to rankedFallbacks
                 }
                 _uiState.update {
                     it.copy(
@@ -1385,7 +1550,9 @@ class GlwarpViewModel(
                     vpnManager.connect(
                         config = targetConfig,
                         appSplitMode = settingsSnapshot.appSplitMode,
-                        splitAppPackages = settingsSnapshot.splitAppPackages
+                        splitAppPackages = settingsSnapshot.splitAppPackages,
+                        enableAutoRecovery = settingsSnapshot.autoFailoverEnabled,
+                        fallbackConfigs = fallbacks
                     )
                 }
                 result.onSuccess {
@@ -1444,13 +1611,25 @@ class GlwarpViewModel(
                 }
                 prevAction?.cancelAndJoin()
                 val result = withContext(Dispatchers.IO) {
+                    historyRepo.awaitLoaded()
+                    endpointStatsRepo.awaitLoaded()
                     if (addToHistory) {
                         historyRepo.add(config)
                     }
+                    val bucket = NetworkBucketResolver.currentBucket(appContext)
+                    val memory = endpointStatsRepo.snapshot(bucket)
+                    val effectiveConfig = syncProtonPrivateKey(config)
+                    val fallbacks = buildFallbackConfigs(
+                        primary = effectiveConfig,
+                        history = historyRepo.history.value,
+                        memory = memory
+                    ).map(::syncProtonPrivateKey)
                     vpnManager.connect(
-                        config = config,
+                        config = effectiveConfig,
                         appSplitMode = settingsSnapshot.appSplitMode,
-                        splitAppPackages = settingsSnapshot.splitAppPackages
+                        splitAppPackages = settingsSnapshot.splitAppPackages,
+                        enableAutoRecovery = settingsSnapshot.autoFailoverEnabled,
+                        fallbackConfigs = fallbacks
                     )
                 }
                 result.onSuccess {
@@ -1470,6 +1649,28 @@ class GlwarpViewModel(
                 )
             }
         }
+    }
+
+    private fun syncProtonPrivateKey(config: GeneratedConfig): GeneratedConfig =
+        applyProtonPrivateKey(config, protonApiClient.cachedCredentials())
+
+    private fun rerollProtonSocketAndSni(
+        config: GeneratedConfig,
+        endpointMemory: EndpointMemorySnapshot,
+        explicitDomain: String? = null
+    ): GeneratedConfig {
+        val currentSni = config.resolveSniDomain()
+        val rerolled = configGenerator.rerollSni(
+            config = config,
+            endpointMemory = endpointMemory,
+            excludeSni = setOfNotNull(currentSni, explicitDomain),
+            explicitDomain = explicitDomain
+        )
+        val currentLocalPort = AwgConfigSanitizer.extractListenPort(rerolled.content)
+        val localPort = AwgConfigSanitizer.randomLocalListenPort(exclude = currentLocalPort)
+        return rerolled.copy(
+            content = AwgConfigSanitizer.replaceOrAddListenPort(rerolled.content, localPort)
+        )
     }
 
     fun onGenerateClick(target: GeneratorTarget) {
@@ -1723,6 +1924,14 @@ class GlwarpViewModel(
         viewModelScope.launch {
             try {
                 val generated = withContext(Dispatchers.IO) {
+                    endpointStatsRepo.awaitLoaded()
+                    val bucket = NetworkBucketResolver.currentBucket(appContext)
+                    val rawMemory = endpointStatsRepo.snapshot(bucket)
+                    val rememberedRuSni = rawMemory.preferredSni
+                        ?.trim()
+                        ?.lowercase(Locale.US)
+                        ?.takeIf { it in ConfigGenerator.neutralRuDomains }
+                    val endpointMemory = rawMemory.copy(preferredSni = rememberedRuSni)
                     val wgKey = protonApiClient.ensureClientKeyAndCertificate { progress ->
                         _uiState.update { it.copy(generationStatusText = progress) }
                     }
@@ -1734,8 +1943,8 @@ class GlwarpViewModel(
                         server = server,
                         port = settingsSnapshot.protonPort,
                         customI1Override = customI1Override,
-                        endpointMemory = EndpointMemorySnapshot(),
-                        preferFreshSni = true
+                        endpointMemory = endpointMemory,
+                        preferFreshSni = false
                     )
                     historyRepo.add(config)
                     settingsRepo.update { it.copy(selectedConfigId = config.id) }
@@ -2169,6 +2378,390 @@ class GlwarpViewModel(
         )
     }
 
+    // ---- Config health checks -------------------------------------------------------------
+
+    fun onCheckConfigHealth(config: GeneratedConfig) {
+        if (!config.target.supportsBuiltInVpn) {
+            notifyMessage("Проверка доступна только для встроенных AWG-профилей", isError = true)
+            return
+        }
+        if (configHealthQueue.any { it.id == config.id }) return
+        configHealthQueue.addLast(config)
+        _configHealthProgress.update { it.copy(total = it.total + 1) }
+        ensureConfigHealthJob()
+    }
+
+    fun onCheckAllConfigsHealth() {
+        viewModelScope.launch {
+            historyRepo.awaitLoaded()
+            val bucket = withContext(Dispatchers.IO) {
+                NetworkBucketResolver.currentBucket(appContext)
+            }
+            val now = System.currentTimeMillis()
+            val candidates = historyRepo.history.value
+                .filter { it.target.supportsBuiltInVpn }
+                .filter { config ->
+                    val status = _configHealth.value[config.id]
+                    !(status?.state == ConfigHealthState.WORKING &&
+                        status.isFreshFor(bucket, CONFIG_HEALTH_FRESH_MS, now))
+                }
+                .filter { config -> configHealthQueue.none { it.id == config.id } }
+            if (candidates.isEmpty()) {
+                notifyMessage("Все конфиги уже проверены для текущей сети")
+                return@launch
+            }
+            candidates.forEach { configHealthQueue.addLast(it) }
+            _configHealthProgress.update { it.copy(total = it.total + candidates.size) }
+            ensureConfigHealthJob()
+        }
+    }
+
+    fun onCancelConfigHealthChecks() {
+        configHealthQueue.clear()
+        configHealthJob?.cancel()
+        val before = configHealthStatusBeforeCheck
+        _configHealth.update { statuses ->
+            statuses.mapValues { (id, status) ->
+                if (status.state == ConfigHealthState.CHECKING) {
+                    before[id] ?: status.copy(state = ConfigHealthState.UNKNOWN)
+                } else {
+                    status
+                }
+            }
+        }
+        _configHealthProgress.value = ConfigHealthCheckProgress()
+        notifyMessage("Проверка конфигов остановлена")
+    }
+
+    private fun ensureConfigHealthJob() {
+        val previous = configHealthJob
+        if (previous?.isActive == true) return
+        configHealthJob = viewModelScope.launch {
+            // A cancelled run may still be restoring the previous VPN connection.
+            previous?.join()
+            try {
+                while (isActive && configHealthQueue.isNotEmpty()) {
+                    val config = configHealthQueue.removeFirst()
+                    _configHealthProgress.update {
+                        it.copy(running = true, currentConfigName = config.fileName)
+                    }
+                    checkSingleConfigHealth(config)
+                    _configHealthProgress.update { it.copy(checked = it.checked + 1) }
+                }
+            } finally {
+                _configHealthProgress.value = ConfigHealthCheckProgress()
+            }
+        }
+    }
+
+    private suspend fun checkSingleConfigHealth(config: GeneratedConfig) {
+        val bucket = withContext(Dispatchers.IO) {
+            NetworkBucketResolver.currentBucket(appContext)
+        }
+        configHealthStatusBeforeCheck[config.id] =
+            _configHealth.value[config.id] ?: ConfigHealthStatus(configId = config.id)
+        updateConfigHealth(
+            ConfigHealthStatus(
+                configId = config.id,
+                state = ConfigHealthState.CHECKING,
+                bucket = bucket,
+                checkedAtMillis = System.currentTimeMillis()
+            )
+        )
+
+        val currentStatus = vpnManager.vpnStatus.value
+        val isActiveAndConnected = currentStatus.state == VpnConnectionState.CONNECTED &&
+            currentStatus.activeConfig?.id == config.id
+
+        val result = try {
+            if (isActiveAndConnected) {
+                verifyActiveConfigHealth(config)
+            } else {
+                connectAndVerifyConfigHealth(config)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            ConfigHealthStatus(
+                configId = config.id,
+                state = ConfigHealthState.FAILED,
+                message = shortHealthError(e)
+            )
+        } finally {
+            configHealthStatusBeforeCheck.remove(config.id)
+        }
+
+        updateConfigHealth(
+            result.copy(
+                bucket = bucket,
+                checkedAtMillis = System.currentTimeMillis()
+            )
+        )
+    }
+
+    private suspend fun verifyActiveConfigHealth(config: GeneratedConfig): ConfigHealthStatus {
+        val terminal = setOf(
+            TunnelVerificationState.VERIFIED,
+            TunnelVerificationState.TELEGRAM_UNREACHABLE,
+            TunnelVerificationState.NO_TRAFFIC
+        )
+        val settled = withTimeoutOrNull(CONFIG_HEALTH_TIMEOUT_MS) {
+            vpnManager.vpnStatus.first {
+                it.activeConfig?.id == config.id && it.verificationState in terminal
+            }
+        }
+        if (settled != null) return vpnStatusToHealth(config, settled)
+
+        // Live verification is still running: probe the active tunnel directly, no reconnect.
+        val probe = diagnosticsEngine.verifyTunnelTrafficDetailed(requireTelegram = true)
+        return trafficToHealth(config, probe)
+    }
+
+    private fun vpnStatusToHealth(config: GeneratedConfig, status: VpnStatus): ConfigHealthStatus {
+        val stats = vpnManager.vpnTrafficStats.value
+        return when (status.verificationState) {
+            TunnelVerificationState.VERIFIED -> ConfigHealthStatus(
+                configId = config.id,
+                state = ConfigHealthState.WORKING,
+                latencyMs = stats.verifiedLatencyMs,
+                countryCode = status.exitCountryCode,
+                colo = status.exitColo,
+                message = "Работает"
+            )
+            TunnelVerificationState.TELEGRAM_UNREACHABLE -> ConfigHealthStatus(
+                configId = config.id,
+                state = ConfigHealthState.PARTIAL,
+                latencyMs = stats.verifiedLatencyMs,
+                countryCode = status.exitCountryCode,
+                colo = status.exitColo,
+                message = "Telegram не отвечает"
+            )
+            else -> ConfigHealthStatus(
+                configId = config.id,
+                state = ConfigHealthState.FAILED,
+                countryCode = status.exitCountryCode,
+                colo = status.exitColo,
+                message = "Нет Handshake или трафика"
+            )
+        }
+    }
+
+    private suspend fun connectAndVerifyConfigHealth(config: GeneratedConfig): ConfigHealthStatus {
+        val settingsSnapshot = settingsRepo.settings.value
+        val before = vpnManager.vpnStatus.value
+        val previousSessionId = vpnManager.vpnTrafficStats.value.sessionId
+        val fallbacks = withContext(Dispatchers.IO) {
+            val bucket = NetworkBucketResolver.currentBucket(appContext)
+            before.activeConfig?.let { active ->
+                buildFallbackConfigs(
+                    primary = active,
+                    history = historyRepo.history.value,
+                    memory = endpointStatsRepo.snapshot(bucket)
+                ).map(::syncProtonPrivateKey)
+            }.orEmpty()
+        }
+        configHealthRestore = HealthRestoreState(
+            checkedConfigId = config.id,
+            wasConnected = before.state == VpnConnectionState.CONNECTED,
+            previousConfig = before.activeConfig,
+            fallbackConfigs = fallbacks
+        )
+        try {
+            val connectResult = withContext(Dispatchers.IO) {
+                vpnManager.connect(
+                    config = syncProtonPrivateKey(config),
+                    appSplitMode = settingsSnapshot.appSplitMode,
+                    splitAppPackages = settingsSnapshot.splitAppPackages,
+                    enableAutoRecovery = false,
+                    fallbackConfigs = emptyList(),
+                    verifyAfterConnect = false
+                )
+            }
+            if (connectResult.isFailure) {
+                return ConfigHealthStatus(
+                    configId = config.id,
+                    state = ConfigHealthState.FAILED,
+                    message = shortHealthError(connectResult.exceptionOrNull())
+                )
+            }
+
+            val probe = withTimeoutOrNull(CONFIG_HEALTH_TIMEOUT_MS) {
+                vpnManager.vpnTrafficStats.first {
+                    it.sessionId > previousSessionId && it.lastHandshakeMillis > 0L
+                }
+                diagnosticsEngine.verifyTunnelTrafficDetailed(requireTelegram = true)
+            } ?: return ConfigHealthStatus(
+                configId = config.id,
+                state = ConfigHealthState.FAILED,
+                message = "Не удалось подключиться за ${CONFIG_HEALTH_TIMEOUT_MS / 1000} с"
+            )
+            return trafficToHealth(config, probe)
+        } finally {
+            restoreConnectionAfterHealthCheck()
+        }
+    }
+
+    private suspend fun restoreConnectionAfterHealthCheck() {
+        val restore = configHealthRestore ?: return
+        configHealthRestore = null
+        // Skip restore only if the user connected a different config while the check was running.
+        // activeConfig == null or checkedConfigId means our own connect/disconnect/cancellation took effect.
+        val currentActive = vpnManager.vpnStatus.value.activeConfig
+        if (currentActive != null && currentActive.id != restore.checkedConfigId) return
+        val settingsSnapshot = settingsRepo.settings.value
+        withContext(NonCancellable + Dispatchers.IO) {
+            if (restore.wasConnected && restore.previousConfig != null) {
+                vpnManager.connect(
+                    config = syncProtonPrivateKey(restore.previousConfig),
+                    appSplitMode = settingsSnapshot.appSplitMode,
+                    splitAppPackages = settingsSnapshot.splitAppPackages,
+                    enableAutoRecovery = settingsSnapshot.autoFailoverEnabled,
+                    fallbackConfigs = restore.fallbackConfigs.map(::syncProtonPrivateKey)
+                )
+            } else {
+                vpnManager.disconnect()
+            }
+        }
+    }
+
+    private fun trafficToHealth(
+        config: GeneratedConfig,
+        result: DiagnosticsEngine.TunnelTrafficCheckResult
+    ): ConfigHealthStatus {
+        val country = DiagnosticsEngine.resolveExitCountry(
+            loc = result.exitCountryCode,
+            colo = result.exitColo,
+            preferColo = config.provider == VpnProvider.CLOUDFLARE_WARP
+        )
+        return when {
+            result.isFullyWorking -> ConfigHealthStatus(
+                configId = config.id,
+                state = ConfigHealthState.WORKING,
+                latencyMs = result.latencyMs.takeIf { it > 0L },
+                countryCode = country,
+                colo = result.exitColo,
+                message = "Работает"
+            )
+            result.httpsOk -> ConfigHealthStatus(
+                configId = config.id,
+                state = ConfigHealthState.PARTIAL,
+                latencyMs = result.latencyMs.takeIf { it > 0L },
+                countryCode = country,
+                colo = result.exitColo,
+                message = "Telegram не отвечает"
+            )
+            else -> ConfigHealthStatus(
+                configId = config.id,
+                state = ConfigHealthState.FAILED,
+                latencyMs = result.latencyMs.takeIf { it > 0L },
+                countryCode = country,
+                colo = result.exitColo,
+                message = "Нет Handshake или трафика"
+            )
+        }
+    }
+
+    private fun updateConfigHealth(status: ConfigHealthStatus) {
+        _configHealth.update { it + (status.configId to status) }
+    }
+
+    private fun shortHealthError(error: Throwable?): String = when (error) {
+        null -> "Неизвестная ошибка"
+        is java.net.SocketTimeoutException -> "Таймаут подключения"
+        is java.net.UnknownHostException -> "Ошибка DNS"
+        else -> error.localizedMessage?.takeIf { it.isNotBlank() }?.take(120)
+            ?: error.javaClass.simpleName
+    }
+
+    // ---- Transparent failover -------------------------------------------------------------
+
+    fun onRetryOriginalConfig() {
+        val status = vpnManager.vpnStatus.value
+        val root = vpnManager.activeRootOriginalConfig()
+            ?: status.fallbackFromConfigId?.let { id ->
+                _uiState.value.history.firstOrNull { it.id == id }
+            }
+        if (root == null) {
+            notifyMessage("Исходный профиль не найден", isError = true)
+            return
+        }
+        vpnManager.dismissFallbackNotice()
+        if (!checkSplitTunnelReady()) return
+        val permIntent = vpnManager.prepareVpnIntent(appContext)
+        if (permIntent != null) {
+            pendingConnectConfig = root
+            pendingQuickConnect = false
+            pendingForceGenerateNew = false
+            pendingAutoPortPicker = false
+            pendingStartTuner = false
+            pendingConnectSavedRecipe = false
+            _events.tryEmit(UiEvent.RequestVpnPermission(permIntent))
+            return
+        }
+        connectConfigInternal(
+            config = root,
+            dismissActiveResult = false,
+            addToHistory = false,
+            customSuccessMessage = "Повторное подключение: ${root.fileName}"
+        )
+    }
+
+    fun onDismissFallbackNotice() {
+        vpnManager.dismissFallbackNotice()
+    }
+
+    fun onAutoFailoverToggled(enabled: Boolean) {
+        settingsRepo.update { it.copy(autoFailoverEnabled = enabled) }
+        if (enabled) {
+            vpnManager.enableAutoRecoveryForActiveSession()
+        } else {
+            vpnManager.setAutoRecoveryEnabled(false)
+        }
+        notifyMessage(if (enabled) "Автопереключение включено" else "Автопереключение отключено")
+    }
+
+    fun onRotatePortAndReconnect() {
+        val status = vpnManager.vpnStatus.value
+        val target = status.activeConfig ?: _uiState.value.selectedAwgConfig
+        if (target == null || !target.target.supportsBuiltInVpn) {
+            notifyMessage("Сначала выберите или подключите AWG-профиль", isError = true)
+            return
+        }
+        if (!checkSplitTunnelReady()) return
+        if (target.provider == VpnProvider.PROTON_VPN) {
+            val bucket = NetworkBucketResolver.currentBucket(appContext)
+            val rerolled = rerollProtonSocketAndSni(
+                config = target,
+                endpointMemory = endpointStatsRepo.snapshot(bucket)
+            )
+            val sniLabel = rerolled.usedSniDomain ?: ""
+            val localPort = AwgConfigSanitizer.extractListenPort(rerolled.content)
+            connectConfigInternal(
+                config = rerolled,
+                dismissActiveResult = false,
+                addToHistory = false,
+                customSuccessMessage = "Локальный порт изменён на $localPort, SNI $sniLabel"
+            )
+            return
+        }
+        val candidates = WARP_ROTATION_PORTS
+        val currentPort = AwgConfigSanitizer.extractEndpointPort(target.content)
+            ?: status.endpoint.substringAfterLast(':', "").toIntOrNull()
+        val nextPort = if (currentPort != null && currentPort in candidates) {
+            candidates[(candidates.indexOf(currentPort) + 1) % candidates.size]
+        } else {
+            candidates.first()
+        }
+        connectConfigInternal(
+            config = target.copy(
+                content = AwgConfigSanitizer.replaceEndpointPort(target.content, nextPort)
+            ),
+            dismissActiveResult = false,
+            addToHistory = false,
+            customSuccessMessage = "Порт изменён на $nextPort"
+        )
+    }
+
     fun onImportConfig(
         rawInput: String,
         preferredFileName: String? = null,
@@ -2202,7 +2795,11 @@ class GlwarpViewModel(
         private const val MAX_AWG3_RANGE_LENGTH = 9
         private const val AUTO_PICK_CANDIDATE_COUNT = 6
         private const val AUTO_PICK_HANDSHAKE_TIMEOUT_MS = 5500L
+        private const val AUTO_PICK_PROTON_HANDSHAKE_TIMEOUT_MS = 9000L
         private const val VERIFIED_RX_BYTES_THRESHOLD = 2048L
+        private const val CONFIG_HEALTH_TIMEOUT_MS = 35_000L
+        private const val CONFIG_HEALTH_FRESH_MS = 10 * 60 * 1000L
+        internal val WARP_ROTATION_PORTS = listOf(500, 4500, 443, 2408, 1701, 51820)
         private val SERVER_WARNING_TARGETS = setOf(
             GeneratorTarget.AWG_V1,
             GeneratorTarget.AWG_V2,
@@ -2216,8 +2813,109 @@ class GlwarpViewModel(
             JunkPreset.LIGHT,
             JunkPreset.MINIMAL
         )
-        private val PROTON_SERVER_COMPARATOR: Comparator<ProtonServer> =
-            compareBy<ProtonServer> { it.load }.thenBy { it.name }
+        internal val PROTON_PREFERRED_EU_COUNTRIES: Set<String> = setOf(
+            "NL", "FI", "SE", "NO", "PL", "RO", "DE", "CH", "CZ", "AT",
+            "LT", "LV", "EE", "FR", "GB", "BE", "DK", "HU", "BG", "SK"
+        )
+        private const val PROTON_EU_MAX_PREFERRED_LOAD = 85
+
+        internal fun protonServerRegionTier(server: ProtonServer): Int {
+            val country = server.exitCountry.trim().uppercase()
+            return if (country in PROTON_PREFERRED_EU_COUNTRIES && server.load < PROTON_EU_MAX_PREFERRED_LOAD) {
+                0
+            } else {
+                1
+            }
+        }
+
+        internal val PROTON_SERVER_COMPARATOR: Comparator<ProtonServer> =
+            compareBy<ProtonServer> { protonServerRegionTier(it) }
+                .thenBy { it.load }
+                .thenBy { it.name }
+
+        private fun extractEndpointHost(endpoint: String): String {
+            val trimmed = endpoint.trim()
+            if (trimmed.isEmpty()) return ""
+            return if (trimmed.startsWith("[") && trimmed.contains("]")) {
+                trimmed.substring(1, trimmed.indexOf(']')).lowercase()
+            } else {
+                trimmed.substringBeforeLast(':').trim().lowercase()
+            }
+        }
+
+        internal fun buildFallbackConfigs(
+            primary: GeneratedConfig,
+            history: List<GeneratedConfig>,
+            memory: EndpointMemorySnapshot,
+            maxFallbacks: Int = GlwarpVpnManager.MAX_FALLBACK_PROFILES
+        ): List<GeneratedConfig> {
+            val primaryEndpoint = primary.extractEndpoint().orEmpty()
+            val primaryHost = extractEndpointHost(primaryEndpoint)
+            val verifiedOrder = memory.verifiedEndpoints
+                .mapIndexed { idx, ep -> ep to idx }
+                .toMap()
+
+            val uniqueByHost = LinkedHashMap<String, GeneratedConfig>()
+            val ranked = history
+                .asSequence()
+                .filter { it.target.supportsBuiltInVpn && it.id != primary.id }
+                .filter { it.provider == primary.provider }
+                .filter { candidate ->
+                    val host = extractEndpointHost(candidate.extractEndpoint().orEmpty())
+                    host.isNotBlank() && host != primaryHost
+                }
+                .sortedWith(
+                    compareBy<GeneratedConfig>(
+                        { candidate ->
+                            val ep = candidate.extractEndpoint().orEmpty()
+                            if (ep in memory.recentlyFailedEndpoints) 1 else 0
+                        },
+                        { candidate ->
+                            val ep = candidate.extractEndpoint().orEmpty()
+                            verifiedOrder[ep] ?: Int.MAX_VALUE
+                        },
+                        { candidate ->
+                            val host = extractEndpointHost(candidate.extractEndpoint().orEmpty())
+                            val matchedVerifiedHost = memory.verifiedEndpoints.indexOfFirst {
+                                extractEndpointHost(it) == host
+                            }
+                            if (matchedVerifiedHost >= 0) matchedVerifiedHost else Int.MAX_VALUE
+                        },
+                        { candidate -> -candidate.createdAtMillis }
+                    )
+                )
+
+            for (candidate in ranked) {
+                val host = extractEndpointHost(candidate.extractEndpoint().orEmpty())
+                if (host !in uniqueByHost) {
+                    uniqueByHost[host] = candidate
+                    if (uniqueByHost.size >= maxFallbacks) break
+                }
+            }
+            return uniqueByHost.values.toList()
+        }
+
+        /**
+         * Applies the latest registered persistent Proton key to a saved profile without any
+         * network call. The persistent certificate/key stays valid across companion API session
+         * recreation, so it is reused even when the 24h API session TTL has elapsed (offline-first).
+         */
+        internal fun applyProtonPrivateKey(
+            config: GeneratedConfig,
+            creds: ProtonStoredCredentials
+        ): GeneratedConfig {
+            if (config.provider != VpnProvider.PROTON_VPN) return config
+            if (!creds.certificateRegistered || creds.wgPrivateKeyBase64.isBlank()) return config
+            val updatedContent = AwgConfigSanitizer.replacePrivateKey(
+                rawConfig = config.content,
+                newPrivateKey = creds.wgPrivateKeyBase64
+            )
+            return if (updatedContent == config.content) {
+                config
+            } else {
+                config.copy(content = updatedContent)
+            }
+        }
 
         fun Factory(application: Application): ViewModelProvider.Factory =
             object : ViewModelProvider.Factory {

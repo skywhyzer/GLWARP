@@ -8,6 +8,7 @@ import com.glwarp.app.model.VpnStatus
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -119,6 +120,18 @@ class DiagnosticsEngineTest {
     }
 
     @Test
+    fun `neutral connectivity probes use non-Telegram 204 endpoints with 4-10s timeouts`() {
+        val probes = DiagnosticsEngine.NEUTRAL_CONNECTIVITY_PROBES
+        assertTrue(probes.size >= 2)
+        for ((url, timeoutSec) in probes) {
+            assertTrue(url.startsWith("https://"))
+            assertTrue(url.contains("generate_204"))
+            assertFalse(url.contains("telegram", ignoreCase = true))
+            assertTrue(timeoutSec in 4L..10L)
+        }
+    }
+
+    @Test
     fun `buildSummary prioritizes whitelistSuspected over other summary branches`() {
         val report = DiagnosticReport(
             checks = listOf(
@@ -157,5 +170,64 @@ class DiagnosticsEngineTest {
 
         assertEquals("Туннель поднят, но трафик/Telegram не проходит", title)
         assertTrue(advice.contains("Сменить SNI"))
+    }
+
+    @Test
+    fun `countryCodeToFlagEmoji and formatExitBadge handle valid and invalid codes`() {
+        assertEquals("\uD83C\uDDF3\uD83C\uDDF1", DiagnosticsEngine.countryCodeToFlagEmoji("NL"))
+        assertEquals("\uD83C\uDDFA\uD83C\uDDF8", DiagnosticsEngine.countryCodeToFlagEmoji("us"))
+        assertEquals("", DiagnosticsEngine.countryCodeToFlagEmoji("XX"))
+        assertEquals("", DiagnosticsEngine.countryCodeToFlagEmoji("T1"))
+        assertEquals("", DiagnosticsEngine.countryCodeToFlagEmoji(""))
+        assertEquals("", DiagnosticsEngine.countryCodeToFlagEmoji(null))
+        assertEquals("", DiagnosticsEngine.countryCodeToFlagEmoji("USA"))
+
+        assertEquals(
+            "\uD83C\uDDF3\uD83C\uDDF1 Нидерланды • AMS",
+            DiagnosticsEngine.formatExitBadge("nl", "ams")
+        )
+        assertEquals(
+            "\uD83C\uDDF3\uD83C\uDDF1 Нидерланды (NL)",
+            DiagnosticsEngine.formatCountry("NL")
+        )
+    }
+
+    @Test
+    fun `coloCountry maps cloudflare edge codes to their ISO country`() {
+        assertEquals("NL", DiagnosticsEngine.coloCountry("AMS"))
+        assertEquals("SE", DiagnosticsEngine.coloCountry("ARN"))
+        assertEquals("DE", DiagnosticsEngine.coloCountry("FRA"))
+        assertEquals("FI", DiagnosticsEngine.coloCountry("HEL"))
+        assertEquals("GB", DiagnosticsEngine.coloCountry("LHR"))
+        assertEquals("NL", DiagnosticsEngine.coloCountry(" ams "))
+        assertNull(DiagnosticsEngine.coloCountry("XYZ"))
+        assertNull(DiagnosticsEngine.coloCountry(""))
+        assertNull(DiagnosticsEngine.coloCountry(null))
+    }
+
+    @Test
+    fun `resolveExitCountry prefers colo for WARP and loc for Proton`() {
+        // WARP exits through Cloudflare, so the colo datacenter is more trustworthy than trace loc
+        assertEquals("SE", DiagnosticsEngine.resolveExitCountry(loc = "RU", colo = "ARN", preferColo = true))
+        // Proton reports the real exit via loc, the colo is only a fallback
+        assertEquals("NL", DiagnosticsEngine.resolveExitCountry(loc = "NL", colo = "ARN", preferColo = false))
+        // Missing colo falls back to loc even when colo is preferred
+        assertEquals("DE", DiagnosticsEngine.resolveExitCountry(loc = "DE", colo = null, preferColo = true))
+        // Missing loc falls back to colo even when loc is preferred
+        assertEquals("FI", DiagnosticsEngine.resolveExitCountry(loc = null, colo = "HEL", preferColo = false))
+        // Placeholder loc values are ignored
+        assertEquals("GB", DiagnosticsEngine.resolveExitCountry(loc = "t1", colo = "LHR", preferColo = false))
+        assertNull(DiagnosticsEngine.resolveExitCountry(loc = "XX", colo = null, preferColo = false))
+        assertNull(DiagnosticsEngine.resolveExitCountry(loc = " ", colo = "", preferColo = true))
+        assertNull(DiagnosticsEngine.resolveExitCountry(loc = null, colo = null, preferColo = true))
+    }
+
+    @Test
+    fun `formatExitBadge falls back to the raw code and keeps colo for unknown countries`() {
+        assertEquals("", DiagnosticsEngine.formatExitBadge(null, "AMS"))
+        assertEquals("", DiagnosticsEngine.formatExitBadge("  ", "AMS"))
+        assertEquals("XX • AMS", DiagnosticsEngine.formatExitBadge("XX", "AMS"))
+        assertEquals("T1 • AMS", DiagnosticsEngine.formatExitBadge("t1", "ams"))
+        assertEquals("\uD83C\uDDF3\uD83C\uDDF1 Нидерланды", DiagnosticsEngine.formatExitBadge("nl", null))
     }
 }

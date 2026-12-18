@@ -87,7 +87,8 @@ class ProtonApiClientTest {
         baseUrl = "https://proton.test",
         keyGenerator = keyGenerator,
         sessionStore = store,
-        clock = clock
+        clock = clock,
+        retryDelayMillis = { 0L }
     )
 
     private fun activeCredentials(now: Long): ProtonStoredCredentials = ProtonStoredCredentials(
@@ -266,8 +267,9 @@ class ProtonApiClientTest {
         assertEquals("\"tok-new\"", credentials.sessionJson)
         assertEquals(now, credentials.sessionCreatedAtMillis)
         assertEquals(now + ProtonDefaults.SESSION_TTL_MS, credentials.sessionExpiresAtMillis)
-        assertEquals("", credentials.wgPrivateKeyBase64)
-        assertFalse(credentials.certificateRegistered)
+        // Persistent key/certificate survive API session recreation.
+        assertEquals(initial.wgPrivateKeyBase64, credentials.wgPrivateKeyBase64)
+        assertTrue(credentials.certificateRegistered)
         assertTrue(api.hasActiveSession())
     }
 
@@ -348,12 +350,12 @@ class ProtonApiClientTest {
             assertEquals("/api/proton/servers", backend.requests[0].path)
 
             val cleared = store.current()
-            assertEquals(ProtonStoredCredentials(), cleared)
             assertEquals("", cleared.sessionJson)
-            assertEquals("", cleared.wgPrivateKeyBase64)
-            assertFalse(cleared.certificateRegistered)
             assertEquals(0L, cleared.sessionCreatedAtMillis)
             assertEquals(0L, cleared.sessionExpiresAtMillis)
+            // Session expiry must not wipe the persistent Proton key/certificate.
+            assertEquals(activeCredentials(now).wgPrivateKeyBase64, cleared.wgPrivateKeyBase64)
+            assertTrue(cleared.certificateRegistered)
             assertFalse(api.hasActiveSession())
             assertEquals(0L, api.remainingSessionMillis())
         }
@@ -396,9 +398,10 @@ class ProtonApiClientTest {
     }
 
     @Test
-    fun `resetSession clears stored credentials and remaining time`() = runTest {
+    fun `resetSession clears only session and keeps persistent key and certificate`() = runTest {
         val now = 9_000_000L
-        val store = InMemoryProtonSessionStore(activeCredentials(now))
+        val initial = activeCredentials(now)
+        val store = InMemoryProtonSessionStore(initial)
         val backend = FakeBackend()
         val api = apiClient(backend, store) { now }
 
@@ -407,9 +410,124 @@ class ProtonApiClientTest {
 
         api.resetSession()
 
-        assertEquals(ProtonStoredCredentials(), store.current())
+        val current = store.current()
+        assertEquals("", current.sessionJson)
+        assertEquals(0L, current.sessionCreatedAtMillis)
+        assertEquals(0L, current.sessionExpiresAtMillis)
+        assertEquals(initial.wgPrivateKeyBase64, current.wgPrivateKeyBase64)
+        assertTrue(current.certificateRegistered)
         assertFalse(api.hasActiveSession())
         assertEquals(0L, api.remainingSessionMillis())
         assertTrue(backend.requests.isEmpty())
+    }
+
+    @Test
+    fun `offline ensureClientKeyAndCertificate reuses persisted key even with expired session`() = runTest {
+        val now = 12_000_000L
+        val expired = ProtonStoredCredentials(
+            sessionJson = "\"tok-expired\"",
+            sessionCreatedAtMillis = now - ProtonDefaults.SESSION_TTL_MS - 10_000L,
+            sessionExpiresAtMillis = now - 1_000L,
+            wgPrivateKeyBase64 = Base64.getEncoder().encodeToString(ByteArray(32) { 9 }),
+            certificateRegistered = true
+        )
+        val store = InMemoryProtonSessionStore(expired)
+        val backend = FakeBackend()
+        val api = apiClient(backend, store) { now }
+
+        val wgKey = api.ensureClientKeyAndCertificate()
+
+        assertEquals(expired.wgPrivateKeyBase64, wgKey)
+        assertTrue(backend.requests.isEmpty())
+        assertEquals(expired, store.current())
+    }
+
+    @Test
+    fun `certificate 409 fingerprint conflict is treated as already registered and persists key`() = runTest {
+        val now = 13_000_000L
+        val seed = ByteArray(32) { (it + 3).toByte() }
+        val keyGenerator = ProtonKeyGenerator(FixedRandom(seed))
+        val store = InMemoryProtonSessionStore()
+        val backend = FakeBackend()
+        backend.enqueue(200, """{"ok":true,"session":"tok-1"}""")
+        backend.enqueue(409, """{"ok":false,"code":2500,"error":"ClientPublicKey fingerprint conflict"}""")
+        val api = apiClient(backend, store, keyGenerator) { now }
+
+        val wgKey = api.ensureClientKeyAndCertificate()
+
+        assertEquals(2, backend.requests.size)
+        assertEquals("/api/proton/certificate", backend.requests[1].path)
+        assertEquals(
+            Base64.getEncoder().encodeToString(ProtonKeyGenerator.deriveWgPrivateKey(seed)),
+            wgKey
+        )
+        val current = store.current()
+        assertEquals(wgKey, current.wgPrivateKeyBase64)
+        assertTrue(current.certificateRegistered)
+        assertTrue(current.hasActiveSession(now))
+    }
+
+    @Test
+    fun `fetchServers 409 session conflict does not clear persistent key or throw session expired`() = runTest {
+        val now = 14_000_000L
+        val initial = activeCredentials(now)
+        val store = InMemoryProtonSessionStore(initial)
+        val backend = FakeBackend()
+        backend.enqueue(409, """{"ok":false,"error":"session conflict"}""")
+        val api = apiClient(backend, store) { now }
+
+        var caught: IOException? = null
+        try {
+            api.fetchServers()
+        } catch (e: IOException) {
+            caught = e
+        }
+
+        assertNotNull(caught)
+        assertFalse(caught is ProtonSessionExpiredException)
+        assertEquals(1, backend.requests.size)
+        assertEquals(initial, store.current())
+        assertTrue(api.hasActiveSession())
+    }
+
+    @Test
+    fun `transient 502 and 503 responses are retried automatically until success`() = runTest {
+        val now = 10_000_000L
+        val backend = FakeBackend()
+        backend.enqueue(502, """{"error":"Upstream request failed"}""")
+        backend.enqueue(503, """{"error":"Service unavailable"}""")
+        backend.enqueue(200, """{"ok":true,"session":"tok-retry-ok"}""")
+        val store = InMemoryProtonSessionStore()
+        val api = apiClient(backend, store) { now }
+
+        val credentials = api.createSession()
+
+        assertEquals(3, backend.requests.size)
+        assertEquals("\"tok-retry-ok\"", credentials.sessionJson)
+        assertTrue(api.hasActiveSession())
+    }
+
+    @Test
+    fun `502 exhausted after max retries throws IOException without clearing session`() = runTest {
+        val now = 11_000_000L
+        val initial = activeCredentials(now)
+        val store = InMemoryProtonSessionStore(initial)
+        val backend = FakeBackend()
+        backend.enqueue(502, """{"error":"Upstream request failed"}""")
+        backend.enqueue(502, """{"error":"Upstream request failed"}""")
+        backend.enqueue(502, """{"error":"Upstream request failed"}""")
+        val api = apiClient(backend, store) { now }
+
+        var caught: IOException? = null
+        try {
+            api.fetchServers()
+        } catch (e: IOException) {
+            caught = e
+        }
+
+        assertNotNull(caught)
+        assertFalse(caught is ProtonSessionExpiredException)
+        assertEquals(3, backend.requests.size)
+        assertEquals(initial, store.current())
     }
 }

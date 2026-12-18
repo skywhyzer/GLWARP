@@ -5,6 +5,7 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -33,6 +34,7 @@ import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Language
@@ -69,15 +71,22 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.glwarp.app.core.DiagnosticsEngine
 import com.glwarp.app.model.AppSplitMode
 import com.glwarp.app.model.AutoPortPickerState
+import com.glwarp.app.model.ConfigHealthCheckProgress
+import com.glwarp.app.model.ConfigHealthState
+import com.glwarp.app.model.ConfigHealthStatus
 import com.glwarp.app.model.GeneratedConfig
 import com.glwarp.app.model.GeneratorSettings
 import com.glwarp.app.model.GeneratorTarget
+import com.glwarp.app.model.SettingsSection
+import com.glwarp.app.model.TunnelVerificationState
 import com.glwarp.app.model.VpnConnectionState
 import com.glwarp.app.model.VpnStatus
 import com.glwarp.app.model.VpnTrafficStats
@@ -115,6 +124,16 @@ fun ConnectScreen(
     onOpenDiagnostics: () -> Unit,
     onOpenSettingsTuner: () -> Unit = {},
     onShowHelp: (HelpTopic) -> Unit,
+    configHealth: Map<String, ConfigHealthStatus> = emptyMap(),
+    healthProgress: ConfigHealthCheckProgress = ConfigHealthCheckProgress(),
+    onCheckConfigHealth: (GeneratedConfig) -> Unit = {},
+    onCheckAllConfigsHealth: () -> Unit = {},
+    onCancelConfigHealthChecks: () -> Unit = {},
+    onRetryOriginalConfig: () -> Unit = {},
+    onDismissFallbackNotice: () -> Unit = {},
+    onOpenSettingsFor: (SettingsSection) -> Unit = {},
+    onCopyText: (String) -> Unit = {},
+    onRotatePort: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
@@ -154,12 +173,36 @@ fun ConnectScreen(
             onToggleConnect = onToggleConnect
         )
 
+        AnimatedVisibility(visible = vpnStatus.fallbackFromConfigName != null) {
+            FallbackNoticeCard(
+                fallbackFromName = vpnStatus.fallbackFromConfigName.orEmpty(),
+                fallbackReason = vpnStatus.fallbackReason,
+                activeConfigName = vpnStatus.activeConfig?.fileName,
+                onRetryOriginalConfig = onRetryOriginalConfig,
+                onDismissFallbackNotice = onDismissFallbackNotice
+            )
+        }
+
+        val recoveryStep = vpnStatus.recoveryStepText
+        if (!recoveryStep.isNullOrBlank() &&
+            (vpnStatus.verificationState == TunnelVerificationState.RECOVERING ||
+                vpnStatus.verificationState == TunnelVerificationState.CHECKING)
+        ) {
+            RecoveryStepRow(text = recoveryStep)
+        }
+
         ActiveProfileCard(
             selectedConfig = selectedConfig,
             settings = settings,
             endpointLabel = activeEndpointLabel,
+            healthStatus = selectedConfig?.let { configHealth[it.id] },
             onOpenPicker = { showProfilePicker = true },
-            onOpenGenerator = onOpenGenerator
+            onOpenGenerator = onOpenGenerator,
+            onOpenAppSplitTunnel = onOpenAppSplitTunnel,
+            onOpenSettingsFor = onOpenSettingsFor,
+            onRerollSni = onRerollSni,
+            onCopyText = onCopyText,
+            onRotatePort = onRotatePort
         )
 
         AnimatedVisibility(visible = autoPortPickerState.isRunning) {
@@ -226,6 +269,11 @@ fun ConnectScreen(
                 }
                 showProfilePicker = false
             },
+            configHealth = configHealth,
+            healthProgress = healthProgress,
+            onCheckConfigHealth = onCheckConfigHealth,
+            onCheckAllConfigsHealth = onCheckAllConfigsHealth,
+            onCancelConfigHealthChecks = onCancelConfigHealthChecks,
             onOpenGenerator = {
                 showProfilePicker = false
                 onOpenGenerator()
@@ -251,26 +299,47 @@ private fun ConnectHeroSection(
 ) {
     val isConnected = vpnStatus.state == VpnConnectionState.CONNECTED
     val isError = vpnStatus.state == VpnConnectionState.ERROR
+    val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
+    val warningAmber = if (isDark) Color(0xFFFFB74D) else Color(0xFFEF6C00)
+    val warningOnAmber = if (isDark) Color(0xFF2B1700) else Color.White
 
     val targetContainerColor = when (vpnStatus.state) {
         VpnConnectionState.DISCONNECTED -> MaterialTheme.colorScheme.surfaceContainerHigh
         VpnConnectionState.CONNECTING,
         VpnConnectionState.DISCONNECTING -> MaterialTheme.colorScheme.tertiaryContainer
-        VpnConnectionState.CONNECTED -> connectedAccent
+        VpnConnectionState.CONNECTED -> when (vpnStatus.verificationState) {
+            TunnelVerificationState.VERIFIED -> connectedAccent
+            TunnelVerificationState.CHECKING,
+            TunnelVerificationState.RECOVERING,
+            TunnelVerificationState.TELEGRAM_UNREACHABLE -> warningAmber
+            TunnelVerificationState.NO_TRAFFIC -> MaterialTheme.colorScheme.errorContainer
+        }
         VpnConnectionState.ERROR -> MaterialTheme.colorScheme.errorContainer
     }
     val targetIconColor = when (vpnStatus.state) {
         VpnConnectionState.DISCONNECTED -> MaterialTheme.colorScheme.primary
         VpnConnectionState.CONNECTING,
         VpnConnectionState.DISCONNECTING -> MaterialTheme.colorScheme.onTertiaryContainer
-        VpnConnectionState.CONNECTED -> connectedOnAccent
+        VpnConnectionState.CONNECTED -> when (vpnStatus.verificationState) {
+            TunnelVerificationState.VERIFIED -> connectedOnAccent
+            TunnelVerificationState.CHECKING,
+            TunnelVerificationState.RECOVERING,
+            TunnelVerificationState.TELEGRAM_UNREACHABLE -> warningOnAmber
+            TunnelVerificationState.NO_TRAFFIC -> MaterialTheme.colorScheme.error
+        }
         VpnConnectionState.ERROR -> MaterialTheme.colorScheme.error
     }
     val targetHaloColor = when (vpnStatus.state) {
         VpnConnectionState.DISCONNECTED -> MaterialTheme.colorScheme.primary
         VpnConnectionState.CONNECTING,
         VpnConnectionState.DISCONNECTING -> MaterialTheme.colorScheme.tertiary
-        VpnConnectionState.CONNECTED -> connectedAccent
+        VpnConnectionState.CONNECTED -> when (vpnStatus.verificationState) {
+            TunnelVerificationState.VERIFIED -> connectedAccent
+            TunnelVerificationState.CHECKING,
+            TunnelVerificationState.RECOVERING,
+            TunnelVerificationState.TELEGRAM_UNREACHABLE -> warningAmber
+            TunnelVerificationState.NO_TRAFFIC -> MaterialTheme.colorScheme.error
+        }
         VpnConnectionState.ERROR -> MaterialTheme.colorScheme.error
     }
     val targetOuterHaloSize = when (vpnStatus.state) {
@@ -310,7 +379,13 @@ private fun ConnectHeroSection(
     )
 
     val statusTitle = when (vpnStatus.state) {
-        VpnConnectionState.CONNECTED -> "Подключено"
+        VpnConnectionState.CONNECTED -> when (vpnStatus.verificationState) {
+            TunnelVerificationState.VERIFIED -> "Подключено"
+            TunnelVerificationState.CHECKING -> "Проверка канала…"
+            TunnelVerificationState.RECOVERING -> "Поиск рабочего канала…"
+            TunnelVerificationState.TELEGRAM_UNREACHABLE -> "Нет доступа к Telegram"
+            TunnelVerificationState.NO_TRAFFIC -> "Нет трафика"
+        }
         VpnConnectionState.CONNECTING -> "Подключение…"
         VpnConnectionState.DISCONNECTING -> "Отключение…"
         VpnConnectionState.ERROR -> "Ошибка подключения"
@@ -415,6 +490,24 @@ private fun ConnectHeroSection(
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis
             )
+            val exitBadge = if (isConnected && !vpnStatus.exitCountryCode.isNullOrBlank()) {
+                DiagnosticsEngine.formatExitBadge(vpnStatus.exitCountryCode, vpnStatus.exitColo)
+            } else {
+                ""
+            }
+            if (exitBadge.isNotEmpty()) {
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh
+                ) {
+                    Text(
+                        text = exitBadge,
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                    )
+                }
+            }
         }
     }
 }
@@ -425,8 +518,14 @@ private fun ActiveProfileCard(
     selectedConfig: GeneratedConfig?,
     settings: GeneratorSettings,
     endpointLabel: String,
+    healthStatus: ConfigHealthStatus?,
     onOpenPicker: () -> Unit,
-    onOpenGenerator: () -> Unit
+    onOpenGenerator: () -> Unit,
+    onOpenAppSplitTunnel: () -> Unit,
+    onOpenSettingsFor: (SettingsSection) -> Unit,
+    onRerollSni: () -> Unit,
+    onCopyText: (String) -> Unit,
+    onRotatePort: () -> Unit
 ) {
     val profileTitle = selectedConfig?.fileName ?: "Автоматический профиль"
     val variantLabel = selectedConfig?.target?.displayTitle
@@ -437,9 +536,12 @@ private fun ActiveProfileCard(
             4 -> GeneratorTarget.AWG_V4.displayTitle
             else -> "Вариант ${settings.quickConnectVariant}"
         }
+    val endpointPort = remember(endpointLabel) {
+        endpointLabel.substringAfterLast(':', "").trim()
+            .takeIf { it.isNotEmpty() && it.all(Char::isDigit) }
+    }
 
     ElevatedCard(
-        onClick = onOpenPicker,
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(20.dp),
         colors = CardDefaults.elevatedCardColors(
@@ -481,6 +583,9 @@ private fun ActiveProfileCard(
                 }
 
                 Row(
+                    modifier = Modifier
+                        .clickable(onClick = onOpenPicker)
+                        .padding(vertical = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
@@ -505,7 +610,10 @@ private fun ActiveProfileCard(
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(onClick = onOpenPicker)
                 )
 
                 val isAwg3Config = remember(selectedConfig?.id, selectedConfig?.content) {
@@ -531,10 +639,21 @@ private fun ActiveProfileCard(
                             contentColor = MaterialTheme.colorScheme.onTertiaryContainer
                         )
                     }
+                    ConfigHealthBadge(status = healthStatus)
                     if (!sniDomain.isNullOrBlank()) {
-                        CompactInfoChip(text = "SNI: $sniDomain")
+                        CompactInfoChip(
+                            text = "SNI: $sniDomain",
+                            onClick = onRerollSni
+                        )
                     }
-                    CompactInfoChip(text = endpointLabel)
+                    CompactInfoChip(
+                        text = endpointLabel,
+                        onClick = { onCopyText(endpointLabel) }
+                    )
+                    CompactInfoChip(
+                        text = if (endpointPort != null) "Порт $endpointPort" else "Порт",
+                        onClick = onRotatePort
+                    )
                 }
 
                 val addedText = remember(selectedConfig?.id, selectedConfig?.createdAtMillis) {
@@ -559,22 +678,28 @@ private fun ActiveProfileCard(
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                ProfileMetaColumn(
+                ProfileMetaTile(
                     label = "Мусор",
                     value = settings.junkPreset.label,
+                    icon = Icons.Rounded.AutoFixHigh,
+                    onClick = { onOpenSettingsFor(SettingsSection.AWG) },
                     modifier = Modifier.weight(1.2f)
                 )
-                ProfileMetaColumn(
+                ProfileMetaTile(
                     label = "DNS",
                     value = settings.dns.label,
-                    modifier = Modifier.weight(0.9f)
+                    icon = Icons.Rounded.Dns,
+                    onClick = { onOpenSettingsFor(SettingsSection.NETWORK) },
+                    modifier = Modifier.weight(1f)
                 )
-                ProfileMetaColumn(
+                ProfileMetaTile(
                     label = "Приложения",
                     value = appsLabel,
-                    modifier = Modifier.weight(0.9f)
+                    icon = Icons.Rounded.Apps,
+                    onClick = onOpenAppSplitTunnel,
+                    modifier = Modifier.weight(1f)
                 )
             }
         }
@@ -582,28 +707,158 @@ private fun ActiveProfileCard(
 }
 
 @Composable
-private fun ProfileMetaColumn(
+private fun ProfileMetaTile(
     label: String,
     value: String,
+    icon: ImageVector,
+    onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    Column(
+    Surface(
+        onClick = onClick,
         modifier = modifier,
-        verticalArrangement = Arrangement.spacedBy(2.dp)
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceContainer
     ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-        Text(
-            text = value,
-            style = MaterialTheme.typography.bodySmall,
-            fontWeight = FontWeight.Medium,
-            color = MaterialTheme.colorScheme.onSurface,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
-        )
+        Column(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(14.dp)
+                )
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = value,
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.Medium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Icon(
+                    imageVector = Icons.Rounded.ChevronRight,
+                    contentDescription = "Открыть: $label",
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun FallbackNoticeCard(
+    fallbackFromName: String,
+    fallbackReason: String?,
+    activeConfigName: String?,
+    onRetryOriginalConfig: () -> Unit,
+    onDismissFallbackNotice: () -> Unit
+) {
+    val reasonText = fallbackReason?.trim()?.takeIf { it.isNotBlank() }
+    val activeName = activeConfigName?.trim()?.takeIf { it.isNotBlank() } ?: "резервный профиль"
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.6f)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.SwapHoriz,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onTertiaryContainer,
+                    modifier = Modifier.size(18.dp)
+                )
+                Text(
+                    text = "Переключено на резерв: $activeName",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onTertiaryContainer
+                )
+            }
+            if (reasonText != null) {
+                Text(
+                    text = "Причина: $reasonText",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onTertiaryContainer
+                )
+            }
+            Text(
+                text = "Исходный профиль: $fallbackFromName",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onTertiaryContainer
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                TextButton(
+                    onClick = onRetryOriginalConfig,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                ) {
+                    Text("Повторить исходный")
+                }
+                TextButton(
+                    onClick = onDismissFallbackNotice,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                ) {
+                    Text("Оставить")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RecoveryStepRow(text: String) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(14.dp),
+                strokeWidth = 2.dp
+            )
+            Text(
+                text = "Автовосстановление: $text",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+        }
     }
 }
 
@@ -870,7 +1125,29 @@ private fun VpnLiveStatsCard(
 
     val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
     val waitingAmber = if (isDark) Color(0xFFFFB74D) else Color(0xFFEF6C00)
-    val indicatorColor = if (hasHandshake) connectedAccent else waitingAmber
+    val errorRed = MaterialTheme.colorScheme.error
+    val (statusLineText, indicatorColor) = when (stats.verificationState) {
+        TunnelVerificationState.VERIFIED -> {
+            val latencySuffix = stats.verifiedLatencyMs?.takeIf { it > 0L }?.let { " • ${it} мс" }.orEmpty()
+            "Интернет и Telegram доступны$latencySuffix" to connectedAccent
+        }
+        TunnelVerificationState.RECOVERING -> {
+            "Переподключение туннеля…" to waitingAmber
+        }
+        TunnelVerificationState.TELEGRAM_UNREACHABLE -> {
+            "Интернет есть, но Telegram не отвечает" to waitingAmber
+        }
+        TunnelVerificationState.NO_TRAFFIC -> {
+            "Туннель поднят, но трафик не проходит" to errorRed
+        }
+        TunnelVerificationState.CHECKING -> {
+            if (hasHandshake) {
+                "Проверка интернета и Telegram…" to waitingAmber
+            } else {
+                handshakeText to waitingAmber
+            }
+        }
+    }
 
     ElevatedCard(
         modifier = Modifier.fillMaxWidth(),
@@ -916,26 +1193,43 @@ private fun VpnLiveStatsCard(
                         .size(8.dp)
                         .background(color = indicatorColor, shape = CircleShape)
                 )
-                Text(
-                    text = handshakeText,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.weight(1f)
-                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = statusLineText,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    if (statusLineText != handshakeText) {
+                        Text(
+                            text = handshakeText,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
                 HelpIconButton(
                     onClick = onShowHandshakeHelp,
                     modifier = Modifier.size(32.dp)
                 )
             }
 
-            if (!hasHandshake && elapsedSeconds >= 10L) {
+            val warningBannerText = when {
+                stats.verificationState == TunnelVerificationState.TELEGRAM_UNREACHABLE ->
+                    "Интернет работает, но Telegram не отвечает — смените сервер, порт или SNI"
+                stats.verificationState == TunnelVerificationState.NO_TRAFFIC ->
+                    "Трафик через туннель не проходит — подождите автопереподключение или смените сервер/SNI"
+                !hasHandshake && elapsedSeconds >= 10L && stats.verificationState != TunnelVerificationState.RECOVERING ->
+                    "Долгое ожидание — попробуйте «Сменить SNI» или «Автоподбор порта и SNI»"
+                else -> null
+            }
+            if (warningBannerText != null) {
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(12.dp),
                     color = waitingAmber.copy(alpha = 0.14f)
                 ) {
                     Text(
-                        text = "Долгое ожидание — попробуйте «Сменить SNI» или «Автоподбор порта и SNI»",
+                        text = warningBannerText,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurface,
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
@@ -1141,11 +1435,30 @@ private fun ProfilePickerSheet(
     isTransitioning: Boolean,
     connectedAccent: Color,
     onSelectProfile: (GeneratedConfig) -> Unit,
+    configHealth: Map<String, ConfigHealthStatus> = emptyMap(),
+    healthProgress: ConfigHealthCheckProgress = ConfigHealthCheckProgress(),
+    onCheckConfigHealth: (GeneratedConfig) -> Unit = {},
+    onCheckAllConfigsHealth: () -> Unit = {},
+    onCancelConfigHealthChecks: () -> Unit = {},
     onOpenGenerator: () -> Unit,
     onOpenMyConfigs: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val sortedHistory = remember(history, configHealth) {
+        val priority = mapOf(
+            ConfigHealthState.WORKING to 0,
+            ConfigHealthState.PARTIAL to 1,
+            ConfigHealthState.CHECKING to 2,
+            ConfigHealthState.UNKNOWN to 3,
+            ConfigHealthState.FAILED to 4
+        )
+        history.sortedWith(
+            compareBy<GeneratedConfig> {
+                priority[configHealth[it.id]?.state ?: ConfigHealthState.UNKNOWN] ?: 3
+            }.thenByDescending { it.createdAtMillis }
+        )
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -1191,6 +1504,62 @@ private fun ProfilePickerSheet(
                 }
             }
 
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (healthProgress.running) {
+                    Text(
+                        text = buildString {
+                            append("Проверено ${healthProgress.checked} из ${healthProgress.total}")
+                            healthProgress.currentConfigName
+                                ?.takeIf { it.isNotBlank() }
+                                ?.let { append(" • $it") }
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(
+                        onClick = onCancelConfigHealthChecks,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                    ) {
+                        Text("Отмена")
+                    }
+                } else {
+                    Spacer(modifier = Modifier.weight(1f))
+                    TextButton(
+                        onClick = onCheckAllConfigsHealth,
+                        enabled = history.isNotEmpty(),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.NetworkCheck,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Проверить все")
+                    }
+                }
+            }
+            if (healthProgress.running) {
+                if (healthProgress.total > 0) {
+                    LinearProgressIndicator(
+                        progress = {
+                            (healthProgress.checked.toFloat() / healthProgress.total.toFloat())
+                                .coerceIn(0f, 1f)
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                } else {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                }
+            }
+
             if (history.isEmpty()) {
                 Box(
                     modifier = Modifier
@@ -1220,7 +1589,7 @@ private fun ProfilePickerSheet(
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     items(
-                        items = history,
+                        items = sortedHistory,
                         key = { it.id }
                     ) { item ->
                         val isActive = item.id == activeConfigId
@@ -1296,6 +1665,14 @@ private fun ProfilePickerSheet(
                                             overflow = TextOverflow.Ellipsis
                                         )
                                     }
+                                    val health = configHealth[item.id]
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        ConfigHealthBadge(status = health)
+                                        ConfigHealthCountryChip(status = health)
+                                    }
                                 }
 
                                 if (isActive) {
@@ -1309,6 +1686,14 @@ private fun ProfilePickerSheet(
                                         text = "Выбран",
                                         containerColor = MaterialTheme.colorScheme.primaryContainer,
                                         contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                                    )
+                                }
+
+                                IconButton(onClick = { onCheckConfigHealth(item) }) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.NetworkCheck,
+                                        contentDescription = "Проверить профиль",
+                                        tint = MaterialTheme.colorScheme.primary
                                     )
                                 }
                             }
@@ -1356,15 +1741,13 @@ private fun ProfilePickerSheet(
 }
 
 @Composable
-private fun CompactInfoChip(
+internal fun CompactInfoChip(
     text: String,
     containerColor: Color = MaterialTheme.colorScheme.surfaceContainerHigh,
-    contentColor: Color = MaterialTheme.colorScheme.onSurfaceVariant
+    contentColor: Color = MaterialTheme.colorScheme.onSurfaceVariant,
+    onClick: (() -> Unit)? = null
 ) {
-    Surface(
-        shape = RoundedCornerShape(10.dp),
-        color = containerColor
-    ) {
+    val chipContent: @Composable () -> Unit = {
         Text(
             text = text,
             style = MaterialTheme.typography.labelMedium,
@@ -1372,6 +1755,87 @@ private fun CompactInfoChip(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+        )
+    }
+    if (onClick != null) {
+        Surface(
+            onClick = onClick,
+            shape = RoundedCornerShape(10.dp),
+            color = containerColor
+        ) {
+            chipContent()
+        }
+    } else {
+        Surface(
+            shape = RoundedCornerShape(10.dp),
+            color = containerColor
+        ) {
+            chipContent()
+        }
+    }
+}
+
+@Composable
+internal fun ConfigHealthBadge(
+    status: ConfigHealthStatus?,
+    modifier: Modifier = Modifier
+) {
+    val state = status?.state ?: ConfigHealthState.UNKNOWN
+    val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
+    val workingColor = if (isDark) Color(0xFF5CE08E) else Color(0xFF1E7E45)
+    val partialColor = if (isDark) Color(0xFFFFB74D) else Color(0xFFEF6C00)
+    val failedColor = MaterialTheme.colorScheme.error
+
+    val text = when (state) {
+        ConfigHealthState.WORKING -> {
+            val latency = status?.latencyMs?.takeIf { it > 0L }?.let { " • $it мс" }.orEmpty()
+            "Работает$latency"
+        }
+        ConfigHealthState.PARTIAL -> "Нет ТГ"
+        ConfigHealthState.FAILED -> "Не отвечает"
+        ConfigHealthState.CHECKING -> "Проверка…"
+        ConfigHealthState.UNKNOWN -> "Не проверен"
+    }
+    val containerColor = when (state) {
+        ConfigHealthState.WORKING -> workingColor.copy(alpha = 0.16f)
+        ConfigHealthState.PARTIAL -> partialColor.copy(alpha = 0.18f)
+        ConfigHealthState.FAILED -> failedColor.copy(alpha = 0.14f)
+        ConfigHealthState.CHECKING -> MaterialTheme.colorScheme.primaryContainer
+        ConfigHealthState.UNKNOWN -> MaterialTheme.colorScheme.surfaceContainerHigh
+    }
+    val contentColor = when (state) {
+        ConfigHealthState.WORKING -> workingColor
+        ConfigHealthState.PARTIAL -> partialColor
+        ConfigHealthState.FAILED -> failedColor
+        ConfigHealthState.CHECKING -> MaterialTheme.colorScheme.onPrimaryContainer
+        ConfigHealthState.UNKNOWN -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(8.dp),
+        color = containerColor
+    ) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.Medium,
+            color = contentColor,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+        )
+    }
+}
+
+@Composable
+internal fun ConfigHealthCountryChip(status: ConfigHealthStatus?) {
+    val countryCode = status?.countryCode
+    if (!countryCode.isNullOrBlank()) {
+        CompactInfoChip(
+            text = DiagnosticsEngine.formatExitBadge(countryCode, status?.colo),
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            contentColor = MaterialTheme.colorScheme.onSurface
         )
     }
 }

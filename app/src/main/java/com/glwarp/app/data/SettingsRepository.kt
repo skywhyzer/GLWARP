@@ -106,6 +106,7 @@ class SettingsRepository(context: Context) {
             s.protonPort.takeIf { it in ProtonDefaults.PORTS } ?: ProtonDefaults.DEFAULT_PORT
         )
         put("protonVariant", s.protonVariant.coerceIn(1, 4))
+        put("autoFailoverEnabled", s.autoFailoverEnabled)
     }
 
     private fun fromJson(obj: JSONObject): GeneratorSettings {
@@ -161,7 +162,8 @@ class SettingsRepository(context: Context) {
             protonPort = obj.optInt("protonPort", defaults.protonPort)
                 .takeIf { it in ProtonDefaults.PORTS }
                 ?: ProtonDefaults.DEFAULT_PORT,
-            protonVariant = obj.optInt("protonVariant", defaults.protonVariant).coerceIn(1, 4)
+            protonVariant = obj.optInt("protonVariant", defaults.protonVariant).coerceIn(1, 4),
+            autoFailoverEnabled = obj.optBoolean("autoFailoverEnabled", defaults.autoFailoverEnabled)
         )
     }
 

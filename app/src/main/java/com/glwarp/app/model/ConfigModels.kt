@@ -176,6 +176,7 @@ enum class AppSplitMode(val id: String, val label: String) {
 
 enum class SettingsSection {
     AWG,
+    NETWORK,
     APP
 }
 
@@ -238,7 +239,8 @@ data class GeneratorSettings(
     val splitAppPackages: Set<String> = emptySet(),
     val provider: VpnProvider = VpnProvider.CLOUDFLARE_WARP,
     val protonPort: Int = ProtonDefaults.DEFAULT_PORT,
-    val protonVariant: Int = 2
+    val protonVariant: Int = 2,
+    val autoFailoverEnabled: Boolean = true
 ) {
     val effectiveJc: Int
         get() = if (junkPreset == JunkPreset.CUSTOM) {
@@ -442,14 +444,68 @@ data class VpnStatus(
     val endpoint: String = "",
     val connectedSinceMillis: Long = 0L,
     val errorMessage: String? = null,
-    val strippedAwg3Notice: Boolean = false
+    val strippedAwg3Notice: Boolean = false,
+    val verificationState: TunnelVerificationState = TunnelVerificationState.CHECKING,
+    val exitCountryCode: String? = null,
+    val exitColo: String? = null,
+    val fallbackFromConfigId: String? = null,
+    val fallbackFromConfigName: String? = null,
+    val fallbackReason: String? = null,
+    val recoveryStepText: String? = null
 )
+
+enum class TunnelVerificationState {
+    CHECKING,
+    VERIFIED,
+    TELEGRAM_UNREACHABLE,
+    NO_TRAFFIC,
+    RECOVERING
+}
 
 data class VpnTrafficStats(
     val rxBytes: Long = 0L,
     val txBytes: Long = 0L,
     val lastHandshakeMillis: Long = 0L,
-    val sessionId: Long = 0L
+    val sessionId: Long = 0L,
+    val verificationState: TunnelVerificationState = TunnelVerificationState.CHECKING,
+    val verifiedLatencyMs: Long? = null
+)
+
+enum class ConfigHealthState {
+    UNKNOWN,
+    CHECKING,
+    WORKING,
+    PARTIAL,
+    FAILED
+}
+
+/**
+ * Result of an on-demand reachability check of a saved profile for the current [NetworkBucket].
+ * [countryCode]/[colo] describe the real exit node when the check managed to pass traffic.
+ */
+data class ConfigHealthStatus(
+    val configId: String,
+    val state: ConfigHealthState = ConfigHealthState.UNKNOWN,
+    val latencyMs: Long? = null,
+    val countryCode: String? = null,
+    val colo: String? = null,
+    val checkedAtMillis: Long = 0L,
+    val bucket: NetworkBucket? = null,
+    val message: String? = null
+) {
+    fun isFreshFor(bucket: NetworkBucket?, maxAgeMillis: Long, nowMillis: Long): Boolean =
+        state != ConfigHealthState.UNKNOWN &&
+            state != ConfigHealthState.CHECKING &&
+            this.bucket == bucket &&
+            checkedAtMillis > 0L &&
+            nowMillis - checkedAtMillis <= maxAgeMillis
+}
+
+data class ConfigHealthCheckProgress(
+    val running: Boolean = false,
+    val checked: Int = 0,
+    val total: Int = 0,
+    val currentConfigName: String? = null
 )
 
 enum class DiagnosticCheckStatus {

@@ -424,6 +424,16 @@ fun GlwarpApp(
                 onOpenDiagnostics = { viewModel.navigateTo(AppRoute.DIAGNOSTICS) },
                 onOpenSettingsTuner = { viewModel.navigateTo(AppRoute.SETTINGS_TUNER) },
                 onShowHelp = { activeHelpTopic = it },
+                configHealth = viewModel.configHealth.collectAsState().value,
+                healthProgress = viewModel.configHealthProgress.collectAsState().value,
+                onCheckConfigHealth = viewModel::onCheckConfigHealth,
+                onCheckAllConfigsHealth = viewModel::onCheckAllConfigsHealth,
+                onCancelConfigHealthChecks = viewModel::onCancelConfigHealthChecks,
+                onRetryOriginalConfig = viewModel::onRetryOriginalConfig,
+                onDismissFallbackNotice = viewModel::onDismissFallbackNotice,
+                onOpenSettingsFor = viewModel::onOpenSettingsFor,
+                onCopyText = { text -> onCopyText("Скопировано", text, "Скопировано") },
+                onRotatePort = viewModel::onRotatePortAndReconnect,
                 modifier = contentModifier
             )
 
@@ -445,6 +455,11 @@ fun GlwarpApp(
                 onDeleteItem = viewModel::onDeleteHistoryItem,
                 onClearAll = viewModel::onClearHistory,
                 onShowHelp = { activeHelpTopic = it },
+                configHealth = viewModel.configHealth.collectAsState().value,
+                healthProgress = viewModel.configHealthProgress.collectAsState().value,
+                onCheckConfigHealth = viewModel::onCheckConfigHealth,
+                onCheckAllConfigsHealth = viewModel::onCheckAllConfigsHealth,
+                onCancelConfigHealthChecks = viewModel::onCancelConfigHealthChecks,
                 modifier = contentModifier
             )
 
@@ -497,6 +512,7 @@ fun GlwarpApp(
                 onIpv6Toggled = viewModel::onIpv6Toggled,
                 onKeepaliveToggled = viewModel::onKeepaliveToggled,
                 onKeepaliveSecondsChanged = viewModel::onKeepaliveSecondsChanged,
+                onAutoFailoverToggled = viewModel::onAutoFailoverToggled,
                 onCustomI1Toggled = viewModel::onCustomI1Toggled,
                 onCustomI1DomainChanged = viewModel::onCustomI1DomainChanged,
                 onThemeModeChanged = viewModel::onThemeModeChanged,

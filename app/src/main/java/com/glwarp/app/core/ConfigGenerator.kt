@@ -51,7 +51,8 @@ class ConfigGenerator(
             settings = settings,
             customI1Override = customI1Override,
             endpointMemory = endpointMemory,
-            preferFreshSni = preferFreshSni
+            preferFreshSni = preferFreshSni,
+            preferRuSni = false
         )
 
         val address = if (settings.ipv6Enabled && creds.clientIpv6.isNotBlank()) {
@@ -126,7 +127,8 @@ class ConfigGenerator(
             settings = settings,
             customI1Override = customI1Override,
             endpointMemory = endpointMemory,
-            preferFreshSni = preferFreshSni
+            preferFreshSni = preferFreshSni,
+            preferRuSni = true
         )
 
         val address = if (settings.ipv6Enabled) {
@@ -157,7 +159,8 @@ class ConfigGenerator(
                 dns = dns,
                 mtuVal = mtuVal,
                 settings = settings,
-                i1Value = i1Value
+                i1Value = i1Value,
+                allowDisableCookies = false
             )
             appendLine()
             appendLine()
@@ -216,14 +219,15 @@ class ConfigGenerator(
         settings: GeneratorSettings,
         customI1Override: String?,
         endpointMemory: EndpointMemorySnapshot,
-        preferFreshSni: Boolean
+        preferFreshSni: Boolean,
+        preferRuSni: Boolean
     ): Pair<String, String?> {
         val hasCustomI1 = settings.customI1Enabled && settings.customI1Domain.isNotBlank()
         val selectedSni: String? = when {
             hasCustomI1 -> settings.customI1Domain.trim()
             variant == 2 || variant == 4 -> {
                 val effectivePreferred = if (preferFreshSni) null else endpointMemory.preferredSni
-                val preferRu = endpointMemory.networkBucket == NetworkBucket.MOBILE
+                val preferRu = preferRuSni || endpointMemory.networkBucket == NetworkBucket.MOBILE
                 selectQuicSniDomain(
                     preferredSni = effectivePreferred,
                     excludeDomains = endpointMemory.recentlyFailedSni,
@@ -251,7 +255,8 @@ class ConfigGenerator(
         dns: String,
         mtuVal: String,
         settings: GeneratorSettings,
-        i1Value: String
+        i1Value: String,
+        allowDisableCookies: Boolean = true
     ) {
         appendLine("[Interface]")
         appendLine("PrivateKey = $privateKey")
@@ -277,7 +282,7 @@ class ConfigGenerator(
             settings.effectiveRejectAfterTime?.let { append("\nRejectAfterTime = $it") }
             settings.effectiveKeepaliveTimeout?.let { append("\nKeepaliveTimeout = $it") }
             settings.effectiveMaxHandshakeAttempts?.let { append("\nMaxHandshakeAttempts = $it") }
-            if (settings.effectiveDisableCookies) {
+            if (allowDisableCookies && settings.effectiveDisableCookies) {
                 append("\nDisableCookies = 1")
             }
         }

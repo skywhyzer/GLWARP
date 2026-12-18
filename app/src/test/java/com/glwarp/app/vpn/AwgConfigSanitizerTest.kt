@@ -6,6 +6,7 @@ import org.amnezia.awg.backend.GoBackend
 import org.amnezia.awg.config.InetNetwork
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.IOException
@@ -268,5 +269,226 @@ class AwgConfigSanitizerTest {
 
         val telegramOnly = setOf(InetNetwork.parse("149.154.160.0/20"), InetNetwork.parse("91.108.56.0/22"))
         assertFalse(GoBackend.usesExcludeLanSplitRoutes(telegramOnly))
+    }
+
+    @Test
+    fun `extractEndpointPort parses ipv4 and ipv6 endpoints and rejects malformed ones`() {
+        assertEquals(2408, AwgConfigSanitizer.extractEndpointPort("[Peer]\nEndpoint = 162.159.192.1:2408"))
+        assertEquals(2408, AwgConfigSanitizer.extractEndpointPort("[Peer]\nEndpoint = [2606:4700:110::1]:2408"))
+        assertEquals(2408, AwgConfigSanitizer.extractEndpointPort("[Peer]\n   endpoint   =   tel.fi.llimonix.pw:2408   "))
+        assertNull(AwgConfigSanitizer.extractEndpointPort("[Interface]\nPrivateKey = abc"))
+        assertNull(AwgConfigSanitizer.extractEndpointPort("[Peer]\nEndpoint = 162.159.192.1"))
+        assertNull(AwgConfigSanitizer.extractEndpointPort("[Peer]\nEndpoint = 162.159.192.1:"))
+        assertNull(AwgConfigSanitizer.extractEndpointPort("[Peer]\nEndpoint = :2408"))
+        assertNull(AwgConfigSanitizer.extractEndpointPort("[Peer]\nEndpoint = host:port"))
+    }
+
+    @Test
+    fun `replaceEndpointPort rewrites only the endpoint line and preserves CRLF`() {
+        val raw = "[Interface]\r\nPrivateKey = abc\r\nDNS = 1.1.1.1, 8.8.8.8\r\n\r\n[Peer]\r\nEndpoint = 149.34.244.154:500\r\nAllowedIPs = 0.0.0.0/0\r\n"
+
+        val result = AwgConfigSanitizer.replaceEndpointPort(raw, 443)
+
+        assertEquals(443, AwgConfigSanitizer.extractEndpointPort(result))
+        assertTrue(result.contains("Endpoint = 149.34.244.154:443"))
+        assertFalse(result.contains(":500"))
+        assertTrue(result.contains("DNS = 1.1.1.1, 8.8.8.8"))
+        assertTrue(result.contains("AllowedIPs = 0.0.0.0/0"))
+        assertTrue(result.contains("\r\n"))
+        assertFalse(result.replace("\r\n", "").contains("\n"))
+    }
+
+    @Test
+    fun `replaceEndpointPort rewrites only the first endpoint and keeps configs without port intact`() {
+        val twoEndpoints = "[Peer]\nEndpoint = 1.2.3.4:500\nEndpoint = 5.6.7.8:600"
+
+        val result = AwgConfigSanitizer.replaceEndpointPort(twoEndpoints, 443)
+
+        assertTrue(result.contains("Endpoint = 1.2.3.4:443"))
+        assertTrue(result.contains("Endpoint = 5.6.7.8:600"))
+
+        val noPort = "[Peer]\nEndpoint = example.com\n"
+        assertEquals(noPort, AwgConfigSanitizer.replaceEndpointPort(noPort, 443))
+
+        val noEndpoint = "[Interface]\nPrivateKey = abc\n"
+        assertEquals(noEndpoint, AwgConfigSanitizer.replaceEndpointPort(noEndpoint, 443))
+    }
+
+    @Test
+    fun `replaceI1Line replaces I1 in interface once and leaves peer section untouched`() {
+        val raw = "[Interface]\nPrivateKey = abc\nI1 = <b 0x1111>\nJc = 6\n\n[Peer]\nPublicKey = def\nI1 = <b 0x9999>\nEndpoint = 1.2.3.4:500"
+
+        val result = AwgConfigSanitizer.replaceI1Line(raw, "I1 = <b 0x2222>")
+
+        assertTrue(result.contains("I1 = <b 0x2222>"))
+        assertFalse(result.contains("I1 = <b 0x1111>"))
+        assertTrue(result.contains("I1 = <b 0x9999>"))
+        val interfaceSection = result.substringBefore("[Peer]")
+        assertEquals(1, interfaceSection.lines().count { it.trim().startsWith("I1") })
+        assertTrue(result.contains("Jc = 6"))
+    }
+
+    @Test
+    fun `replaceI1Line does not add I1 when absent and preserves CRLF when replacing`() {
+        val withoutI1 = "[Interface]\r\nPrivateKey = abc\r\n\r\n[Peer]\r\nEndpoint = 1.2.3.4:500\r\n"
+        assertEquals(withoutI1, AwgConfigSanitizer.replaceI1Line(withoutI1, "I1 = <b 0x2222>"))
+
+        val withI1 = "[Interface]\r\nI1 = <b 0x1111>\r\nJc = 6\r\n"
+        val result = AwgConfigSanitizer.replaceI1Line(withI1, "I1 = <b 0x2222>")
+        assertTrue(result.contains("I1 = <b 0x2222>\r\n"))
+        assertFalse(result.contains("I1 = <b 0x1111>"))
+        assertEquals(1, result.lines().count { it.trim().startsWith("I1") })
+        assertFalse(result.replace("\r\n", "").contains("\n"))
+    }
+
+    @Test
+    fun `prepareTunnelConfigForProvider preserves proton AWG 3_1 keys heavy junk MTU I1 and endpoint`() {
+        val raw = """
+            [Interface]
+            PrivateKey = 4Hleb+73PbFG1qnhrsf9+uc9lS0c1LGWHgn0sM5eyXU=
+            Address = 10.2.0.2/32
+            DNS = 1.1.1.1, 1.0.0.1
+            MTU = 1280
+            S1 = 0
+            S2 = 0
+            S3 = 0
+            S4 = 0
+            Jc = 120
+            Jmin = 25
+            Jmax = 1000
+            H1 = 1
+            H2 = 2
+            H3 = 3
+            H4 = 4
+            I1 = <b 0xc300000001013300002d06e19b4098bb0846f15f1752f3436f18eb92c13fcd0cebbf4bc7f49e2dd797b98d5080f8e00b2f23f0e0b74e67>
+            ContentPaddingAddition = 16-64
+            RekeyAfterTime = 110-140
+            KeepaliveTimeout = 8-14
+
+            [Peer]
+            # Server: NL-FREE#136
+            PublicKey = 8xx8LqTpTHCEWou3Wu43p2CaEqnO9kcKQrLb+C8fZw8=
+            Endpoint = 169.150.218.70:500
+            AllowedIPs = 0.0.0.0/0
+            PersistentKeepalive = 20
+        """.trimIndent()
+
+        val result = AwgConfigSanitizer.prepareTunnelConfigForProvider(
+            rawConfig = raw,
+            provider = com.glwarp.app.model.VpnProvider.PROTON_VPN,
+            appSplitMode = AppSplitMode.ALL,
+            packages = emptySet()
+        )
+
+        assertFalse(result.strippedAwg3Keys)
+        assertEquals(raw, result.sanitizedConfig)
+        assertTrue(result.sanitizedConfig.contains("Jc = 120"))
+        assertTrue(result.sanitizedConfig.contains("Jmin = 25"))
+        assertTrue(result.sanitizedConfig.contains("Jmax = 1000"))
+        assertTrue(result.sanitizedConfig.contains("ContentPaddingAddition = 16-64"))
+        assertTrue(result.sanitizedConfig.contains("RekeyAfterTime = 110-140"))
+        assertTrue(result.sanitizedConfig.contains("KeepaliveTimeout = 8-14"))
+        assertTrue(result.sanitizedConfig.contains("MTU = 1280"))
+        assertTrue(result.sanitizedConfig.contains("Endpoint = 169.150.218.70:500"))
+        assertTrue(result.sanitizedConfig.contains("I1 = <b 0xc300000001013300002d06e19b4098bb0846f15f1752f3436f18eb92c13fcd0cebbf4bc7f49e2dd797b98d5080f8e00b2f23f0e0b74e67>"))
+    }
+
+    @Test
+    fun `prepareTunnelConfigForProvider applies split tunneling without touching proton parameters`() {
+        val raw = """
+            [Interface]
+            PrivateKey = 4Hleb+73PbFG1qnhrsf9+uc9lS0c1LGWHgn0sM5eyXU=
+            MTU = 1280
+            Jc = 120
+            Jmin = 25
+            Jmax = 1000
+            I1 = <b 0xc300>
+            ContentPaddingAddition = 16-64
+            RekeyAfterTime = 110-140
+            KeepaliveTimeout = 8-14
+
+            [Peer]
+            PublicKey = 8xx8LqTpTHCEWou3Wu43p2CaEqnO9kcKQrLb+C8fZw8=
+            Endpoint = 185.107.56.28:500
+            AllowedIPs = 0.0.0.0/0
+        """.trimIndent()
+
+        val result = AwgConfigSanitizer.prepareTunnelConfigForProvider(
+            rawConfig = raw,
+            provider = com.glwarp.app.model.VpnProvider.PROTON_VPN,
+            appSplitMode = AppSplitMode.EXCLUDE,
+            packages = setOf("com.example.app")
+        )
+
+        assertFalse(result.strippedAwg3Keys)
+        assertTrue(result.sanitizedConfig.contains("ExcludedApplications = com.example.app"))
+        assertTrue(result.sanitizedConfig.contains("Jc = 120"))
+        assertTrue(result.sanitizedConfig.contains("Jmin = 25"))
+        assertTrue(result.sanitizedConfig.contains("Jmax = 1000"))
+        assertTrue(result.sanitizedConfig.contains("ContentPaddingAddition = 16-64"))
+        assertTrue(result.sanitizedConfig.contains("RekeyAfterTime = 110-140"))
+        assertTrue(result.sanitizedConfig.contains("KeepaliveTimeout = 8-14"))
+        assertTrue(result.sanitizedConfig.contains("MTU = 1280"))
+        assertTrue(result.sanitizedConfig.contains("I1 = <b 0xc300>"))
+        assertTrue(result.sanitizedConfig.contains("Endpoint = 185.107.56.28:500"))
+    }
+
+    @Test
+    fun `replaceOrAddListenPort adds or updates ListenPort and preserves endpoint and AWG keys`() {
+        val raw = """
+            [Interface]
+            PrivateKey = abc
+            MTU = 1280
+            Jc = 6
+            ContentPaddingAddition = 16-64
+            RekeyAfterTime = 110-140
+            KeepaliveTimeout = 8-14
+            I1 = <b 0x1111>
+
+            [Peer]
+            PublicKey = def
+            Endpoint = 185.107.56.28:500
+        """.trimIndent()
+
+        val added = AwgConfigSanitizer.replaceOrAddListenPort(raw, 23456)
+        assertEquals(23456, AwgConfigSanitizer.extractListenPort(added))
+        assertTrue(added.contains("ListenPort = 23456"))
+        assertTrue(added.contains("Endpoint = 185.107.56.28:500"))
+        assertTrue(added.contains("ContentPaddingAddition = 16-64"))
+        assertTrue(added.contains("RekeyAfterTime = 110-140"))
+        assertTrue(added.contains("KeepaliveTimeout = 8-14"))
+
+        val updated = AwgConfigSanitizer.replaceOrAddListenPort(added, 34567)
+        assertEquals(34567, AwgConfigSanitizer.extractListenPort(updated))
+        assertEquals(1, Regex("(?m)^ListenPort\\s*=").findAll(updated).count())
+        assertFalse(updated.contains("23456"))
+        assertTrue(updated.contains("Endpoint = 185.107.56.28:500"))
+    }
+
+    @Test
+    fun `randomLocalListenPort avoids excluded port`() {
+        repeat(20) {
+            val port = AwgConfigSanitizer.randomLocalListenPort(exclude = 25000)
+            assertTrue(port in 20_000..60_000)
+            assertFalse(port == 25000)
+        }
+    }
+
+    @Test
+    fun `replacePrivateKey updates Interface PrivateKey only`() {
+        val raw = """
+            [Interface]
+            PrivateKey = oldKey123
+            Address = 10.2.0.2/32
+
+            [Peer]
+            PublicKey = peerPub456
+            Endpoint = 149.34.244.154:500
+        """.trimIndent()
+
+        val updated = AwgConfigSanitizer.replacePrivateKey(raw, "newKey789")
+        assertTrue(updated.contains("PrivateKey = newKey789"))
+        assertFalse(updated.contains("PrivateKey = oldKey123"))
+        assertTrue(updated.contains("PublicKey = peerPub456"))
     }
 }

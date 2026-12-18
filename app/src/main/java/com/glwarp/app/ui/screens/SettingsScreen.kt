@@ -107,6 +107,7 @@ fun SettingsScreen(
     onIpv6Toggled: (Boolean) -> Unit,
     onKeepaliveToggled: (Boolean) -> Unit,
     onKeepaliveSecondsChanged: (String) -> Unit,
+    onAutoFailoverToggled: (Boolean) -> Unit = {},
     onCustomI1Toggled: (Boolean) -> Unit,
     onCustomI1DomainChanged: (String) -> Unit,
     onThemeModeChanged: (AppThemeMode) -> Unit,
@@ -119,6 +120,7 @@ fun SettingsScreen(
     Column(modifier = modifier.fillMaxSize()) {
         val sections = listOf(
             SettingsSection.AWG to "VPN",
+            SettingsSection.NETWORK to "Сеть",
             SettingsSection.APP to "Приложение"
         )
         SingleChoiceSegmentedButtonRow(
@@ -145,7 +147,6 @@ fun SettingsScreen(
             SettingsSection.AWG -> AwgGeneralSettingsContent(
                 settings = settings,
                 customI1Preview = customI1Preview,
-                onDnsSelected = onDnsSelected,
                 onServerSelected = onServerSelected,
                 onJunkPresetSelected = onJunkPresetSelected,
                 onCustomJunkChanged = onCustomJunkChanged,
@@ -157,13 +158,20 @@ fun SettingsScreen(
                 onOpenAppSplitTunnel = onOpenAppSplitTunnel,
                 onExcludeRussianApps = onExcludeRussianApps,
                 onCustomEndpointChanged = onCustomEndpointChanged,
+                onAutoFailoverToggled = onAutoFailoverToggled,
+                onCustomI1Toggled = onCustomI1Toggled,
+                onCustomI1DomainChanged = onCustomI1DomainChanged,
+                onOpenUrlFailed = onOpenUrlFailed,
+                onShowHelp = onShowHelp
+            )
+
+            SettingsSection.NETWORK -> NetworkSettingsContent(
+                settings = settings,
+                onDnsSelected = onDnsSelected,
                 onMtuChanged = onMtuChanged,
                 onIpv6Toggled = onIpv6Toggled,
                 onKeepaliveToggled = onKeepaliveToggled,
                 onKeepaliveSecondsChanged = onKeepaliveSecondsChanged,
-                onCustomI1Toggled = onCustomI1Toggled,
-                onCustomI1DomainChanged = onCustomI1DomainChanged,
-                onOpenUrlFailed = onOpenUrlFailed,
                 onShowHelp = onShowHelp
             )
 
@@ -182,7 +190,6 @@ fun SettingsScreen(
 private fun AwgGeneralSettingsContent(
     settings: GeneratorSettings,
     customI1Preview: String,
-    onDnsSelected: (DnsOption) -> Unit,
     onServerSelected: (ServerOption) -> Unit,
     onJunkPresetSelected: (JunkPreset) -> Unit,
     onCustomJunkChanged: (jc: String, jmin: String, jmax: String) -> Unit,
@@ -194,10 +201,7 @@ private fun AwgGeneralSettingsContent(
     onOpenAppSplitTunnel: () -> Unit,
     onExcludeRussianApps: () -> Unit,
     onCustomEndpointChanged: (String) -> Unit,
-    onMtuChanged: (String) -> Unit,
-    onIpv6Toggled: (Boolean) -> Unit,
-    onKeepaliveToggled: (Boolean) -> Unit,
-    onKeepaliveSecondsChanged: (String) -> Unit,
+    onAutoFailoverToggled: (Boolean) -> Unit,
     onCustomI1Toggled: (Boolean) -> Unit,
     onCustomI1DomainChanged: (String) -> Unit,
     onOpenUrlFailed: () -> Unit,
@@ -354,37 +358,18 @@ private fun AwgGeneralSettingsContent(
             }
         }
 
-        // DNS Card
-        item(key = "awg_dns") {
+        // Failover Card
+        item(key = "awg_failover") {
             SettingsCard(
-                title = "DNS",
-                subtitle = "Обычные (1.1.1.1, 8.8.8.8), транзитный (4.2.2.1 — если режется DNS Cloudflare) или DNS с разблокировкой сервисов",
-                onHelpClick = { onShowHelp(GlwarpHelpTopics.settingsDns) }
+                title = "Резервирование",
+                subtitle = "Автоматическое переключение при сбое основного профиля"
             ) {
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    DnsOption.entries.forEach { option ->
-                        FilterChip(
-                            selected = settings.dns == option,
-                            onClick = { onDnsSelected(option) },
-                            label = { Text(option.label) }
-                        )
-                    }
-                }
-                Text(
-                    text = dnsOptionDescription(settings.dns),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                SwitchSettingRow(
+                    title = "Автопереключение на резерв при сбое",
+                    subtitle = "При сбое туннеля GLWARP автоматически перейдёт на WARP или другой рабочий профиль и сообщит об этом на главном экране.",
+                    checked = settings.autoFailoverEnabled,
+                    onCheckedChange = onAutoFailoverToggled
                 )
-                if (settings.dns.isBlocking) {
-                    Text(
-                        text = "Выбранный DNS с разблокировкой отключает выбор нестандартного сервера и раздельное туннелирование сайтов.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                }
             }
         }
 
@@ -507,7 +492,7 @@ private fun AwgGeneralSettingsContent(
                                 style = MaterialTheme.typography.titleMedium
                             )
                             Text(
-                                text = "Endpoint, MTU, IPv6, Keepalive, I1, сервер",
+                                text = "Endpoint, I1, сервер",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -543,70 +528,6 @@ private fun AwgGeneralSettingsContent(
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth()
                             )
-
-                            OutlinedTextField(
-                                value = settings.mtu,
-                                onValueChange = onMtuChanged,
-                                label = { Text("MTU") },
-                                placeholder = { Text("1280") },
-                                supportingText = {
-                                    Text("Размер пакета: 1280 — стабильнее в мобильных сетях, 1360 — баланс, 1420 — для чистых сетей.")
-                                },
-                                singleLine = true,
-                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                                modifier = Modifier.fillMaxWidth()
-                            )
-
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
-                                listOf(
-                                    "1280" to "1280 · стабильный",
-                                    "1360" to "1360 · баланс",
-                                    "1420" to "1420 · чистые сети"
-                                ).forEach { (presetValue, presetLabel) ->
-                                    AssistChip(
-                                        onClick = { onMtuChanged(presetValue) },
-                                        label = { Text(presetLabel) }
-                                    )
-                                }
-                            }
-
-                            AnimatedVisibility(visible = settings.hasJunkMtuConflict) {
-                                JunkMtuWarningBanner(
-                                    jmax = settings.effectiveJmax,
-                                    mtu = settings.resolvedMtu
-                                )
-                            }
-
-                            SwitchSettingRow(
-                                title = "IPv6",
-                                subtitle = "Отключите, если провайдер плохо работает с IPv6",
-                                checked = settings.ipv6Enabled,
-                                onCheckedChange = onIpv6Toggled
-                            )
-
-                            SwitchSettingRow(
-                                title = "PersistentKeepalive",
-                                subtitle = "Удерживает туннель через NAT и мобильную сеть (обычно 25 сек.)",
-                                checked = settings.keepaliveEnabled,
-                                onCheckedChange = onKeepaliveToggled
-                            )
-
-                            AnimatedVisibility(visible = settings.keepaliveEnabled) {
-                                OutlinedTextField(
-                                    value = settings.keepaliveSeconds,
-                                    onValueChange = onKeepaliveSecondsChanged,
-                                    label = { Text("Интервал (секунды или диапазон)") },
-                                    placeholder = { Text("25") },
-                                    supportingText = {
-                                        Text("Например: 25 или диапазон AWG 3.1 (20-30)")
-                                    },
-                                    singleLine = true,
-                                    modifier = Modifier.fillMaxWidth()
-                                )
-                            }
 
                             SwitchSettingRow(
                                 title = "Собственный I1 (SNI)",
@@ -707,6 +628,144 @@ private fun AwgGeneralSettingsContent(
         }
 
         item(key = "awg_bottom_spacer") { Spacer(modifier = Modifier.size(4.dp)) }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun NetworkSettingsContent(
+    settings: GeneratorSettings,
+    onDnsSelected: (DnsOption) -> Unit,
+    onMtuChanged: (String) -> Unit,
+    onIpv6Toggled: (Boolean) -> Unit,
+    onKeepaliveToggled: (Boolean) -> Unit,
+    onKeepaliveSecondsChanged: (String) -> Unit,
+    onShowHelp: (HelpTopic) -> Unit
+) {
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .imePadding(),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        // DNS Card
+        item(key = "net_dns") {
+            SettingsCard(
+                title = "DNS",
+                subtitle = "Обычные (1.1.1.1, 8.8.8.8), транзитный (4.2.2.1 — если режется DNS Cloudflare) или DNS с разблокировкой сервисов",
+                onHelpClick = { onShowHelp(GlwarpHelpTopics.settingsDns) }
+            ) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    DnsOption.entries.forEach { option ->
+                        FilterChip(
+                            selected = settings.dns == option,
+                            onClick = { onDnsSelected(option) },
+                            label = { Text(option.label) }
+                        )
+                    }
+                }
+                Text(
+                    text = dnsOptionDescription(settings.dns),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                if (settings.dns.isBlocking) {
+                    Text(
+                        text = "Выбранный DNS с разблокировкой отключает выбор нестандартного сервера и раздельное туннелирование сайтов.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+            }
+        }
+
+        // MTU Card
+        item(key = "net_mtu") {
+            SettingsCard(
+                title = "MTU",
+                subtitle = "Размер пакета туннеля: меньше — стабильнее в мобильных сетях, больше — выше скорость"
+            ) {
+                OutlinedTextField(
+                    value = settings.mtu,
+                    onValueChange = onMtuChanged,
+                    label = { Text("MTU") },
+                    placeholder = { Text("1280") },
+                    supportingText = {
+                        Text("Размер пакета: 1280 — стабильнее в мобильных сетях, 1360 — баланс, 1420 — для чистых сетей.")
+                    },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    listOf(
+                        "1280" to "1280 · стабильный",
+                        "1360" to "1360 · баланс",
+                        "1420" to "1420 · чистые сети"
+                    ).forEach { (presetValue, presetLabel) ->
+                        AssistChip(
+                            onClick = { onMtuChanged(presetValue) },
+                            label = { Text(presetLabel) }
+                        )
+                    }
+                }
+
+                AnimatedVisibility(visible = settings.hasJunkMtuConflict) {
+                    JunkMtuWarningBanner(
+                        jmax = settings.effectiveJmax,
+                        mtu = settings.resolvedMtu
+                    )
+                }
+            }
+        }
+
+        // Transport Card
+        item(key = "net_transport") {
+            SettingsCard(
+                title = "Транспорт",
+                subtitle = "IPv6 и keepalive для удержания туннеля через NAT"
+            ) {
+                SwitchSettingRow(
+                    title = "IPv6",
+                    subtitle = "Отключите, если провайдер плохо работает с IPv6",
+                    checked = settings.ipv6Enabled,
+                    onCheckedChange = onIpv6Toggled
+                )
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                SwitchSettingRow(
+                    title = "PersistentKeepalive",
+                    subtitle = "Удерживает туннель через NAT и мобильную сеть (обычно 25 сек.)",
+                    checked = settings.keepaliveEnabled,
+                    onCheckedChange = onKeepaliveToggled
+                )
+
+                AnimatedVisibility(visible = settings.keepaliveEnabled) {
+                    OutlinedTextField(
+                        value = settings.keepaliveSeconds,
+                        onValueChange = onKeepaliveSecondsChanged,
+                        label = { Text("Интервал (секунды или диапазон)") },
+                        placeholder = { Text("25") },
+                        supportingText = {
+                            Text("Например: 25 или диапазон AWG 3.1 (20-30)")
+                        },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            }
+        }
+
+        item(key = "net_bottom_spacer") { Spacer(modifier = Modifier.size(4.dp)) }
     }
 }
 
