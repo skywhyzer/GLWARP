@@ -1582,7 +1582,9 @@ class GlwarpViewModel(
                     )
                 }
                 result.onSuccess {
-                    notifyMessage(customSuccessMessage ?: "Подключено: ${targetConfig.fileName}")
+                    if (!customSuccessMessage.isNullOrBlank()) {
+                        notifyMessage(customSuccessMessage)
+                    }
                 }.onFailure { err ->
                     notifyMessage(
                         "Ошибка подключения VPN: ${err.localizedMessage ?: "неизвестная ошибка"}",
@@ -1665,7 +1667,9 @@ class GlwarpViewModel(
                     )
                 }
                 result.onSuccess {
-                    notifyMessage(customSuccessMessage ?: "Подключено: ${config.fileName}")
+                    if (!customSuccessMessage.isNullOrBlank()) {
+                        notifyMessage(customSuccessMessage)
+                    }
                 }.onFailure { err ->
                     notifyMessage(
                         "Ошибка подключения VPN: ${err.localizedMessage ?: "неизвестная ошибка"}",
