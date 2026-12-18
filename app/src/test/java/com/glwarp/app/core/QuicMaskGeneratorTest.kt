@@ -1,0 +1,131 @@
+package com.glwarp.app.core
+
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
+
+class QuicMaskGeneratorTest {
+
+    @Test
+    fun `quicVarint and quicVarintLength encode all four QUIC integer tiers`() {
+        assertEquals(1, QuicMaskGenerator.quicVarintLength(0))
+        assertEquals(1, QuicMaskGenerator.quicVarintLength(63))
+        assertArrayEquals(byteArrayOf(0x25), QuicMaskGenerator.quicVarint(37))
+
+        assertEquals(2, QuicMaskGenerator.quicVarintLength(64))
+        assertEquals(2, QuicMaskGenerator.quicVarintLength(16383))
+        assertArrayEquals(byteArrayOf(0x7B, 0xBD.toByte()), QuicMaskGenerator.quicVarint(15293))
+
+        assertEquals(4, QuicMaskGenerator.quicVarintLength(16384))
+        assertEquals(4, QuicMaskGenerator.quicVarintLength(0x3FFFFFFF))
+        assertArrayEquals(
+            byteArrayOf(0x9D.toByte(), 0x7F, 0x3E, 0x7D),
+            QuicMaskGenerator.quicVarint(494878333)
+        )
+
+        assertEquals(8, QuicMaskGenerator.quicVarintLength(0x40000000L))
+        assertArrayEquals(
+            byteArrayOf(
+                0xC2.toByte(), 0x19, 0x7C, 0x5E,
+                0xFF.toByte(), 0x14, 0xE8.toByte(), 0x8C.toByte()
+            ),
+            QuicMaskGenerator.quicVarint(151288809941952652L)
+        )
+    }
+
+    @Test
+    fun `quicStr8 and quicStr16 encode length prefixes as unsigned big-endian`() {
+        assertArrayEquals(byteArrayOf(0x00), QuicMaskGenerator.quicStr8(null as ByteArray?))
+        assertArrayEquals(byteArrayOf(0x00, 0x00), QuicMaskGenerator.quicStr16(null as String?))
+
+        val str8 = QuicMaskGenerator.quicStr8("abc")
+        assertArrayEquals(byteArrayOf(0x03, 'a'.code.toByte(), 'b'.code.toByte(), 'c'.code.toByte()), str8)
+
+        val longBytes = ByteArray(260) { 0x2A }
+        val str16 = QuicMaskGenerator.quicStr16(longBytes)
+        assertEquals(262, str16.size)
+        assertEquals(0x01, str16[0].toInt() and 0xFF)
+        assertEquals(0x04, str16[1].toInt() and 0xFF)
+    }
+
+    @Test
+    fun `generateRawHex is deterministic for fixed dcid and randomBytes`() {
+        val dcid = byteArrayOf(0x42)
+        val random = ByteArray(32) { it.toByte() }
+
+        val hex1 = QuicMaskGenerator.generateRawHex("cloudflare.com", level = 3, dcid = dcid, randomBytes = random)
+        val hex2 = QuicMaskGenerator.generateRawHex("cloudflare.com", level = 3, dcid = dcid, randomBytes = random)
+
+        assertEquals(hex1, hex2)
+        assertTrue(hex1.matches(Regex("^[0-9a-f]+$")))
+        assertEquals(0, hex1.length % 2)
+    }
+
+    @Test
+    fun `generateRawHex changes output when sni dcid or randomBytes change`() {
+        val dcidA = byteArrayOf(0x01)
+        val dcidB = byteArrayOf(0x02)
+        val randomA = ByteArray(32) { 0x11 }
+        val randomB = ByteArray(32) { 0x22 }
+
+        val base = QuicMaskGenerator.generateRawHex("example.com", level = 3, dcid = dcidA, randomBytes = randomA)
+        val diffSni = QuicMaskGenerator.generateRawHex("google.com", level = 3, dcid = dcidA, randomBytes = randomA)
+        val diffDcid = QuicMaskGenerator.generateRawHex("example.com", level = 3, dcid = dcidB, randomBytes = randomA)
+
+        // Level 0 includes the 32-byte ClientHello random; level 3 omits bytes 1..37 by design.
+        val baseL0 = QuicMaskGenerator.generateRawHex("example.com", level = 0, dcid = dcidA, randomBytes = randomA)
+        val diffRandL0 = QuicMaskGenerator.generateRawHex("example.com", level = 0, dcid = dcidA, randomBytes = randomB)
+
+        assertNotEquals(base, diffSni)
+        assertNotEquals(base, diffDcid)
+        assertNotEquals(baseL0, diffRandL0)
+    }
+
+    @Test
+    fun `generateI1Line and generateI1Tag produce valid AmneziaWG syntax for all levels`() {
+        for (level in 0..4) {
+            val line = QuicMaskGenerator.generateI1Line("youtube.com", level = level)
+            val tag = QuicMaskGenerator.generateI1Tag("youtube.com", level = level)
+
+            assertTrue("Level $level line mismatch: $line", line.matches(Regex("^I1 = <b 0x[0-9a-f]+>$")))
+            assertTrue("Level $level tag mismatch: $tag", tag.matches(Regex("^<b 0x[0-9a-f]+>$")))
+        }
+    }
+
+    @Test
+    fun `quicMeasureLengths enforces minimum 20 byte tail for header protection sampling`() {
+        val lengths = QuicMaskGenerator.quicMeasureLengths(
+            dcidLength = 1,
+            scidLength = 0,
+            tokenLength = 0,
+            pknLength = 1,
+            payloadLength = 1,
+            padto = 0
+        )
+        // pkn(1) + payload(1) + padding + tag(16) >= 20 => padding >= 2
+        assertTrue(lengths.padding >= 2)
+    }
+
+    @Test
+    fun `concurrent generateI1Line calls are thread-safe`() {
+        val pool = Executors.newFixedThreadPool(4)
+        try {
+            val tasks = (1..24).map { idx ->
+                Callable {
+                    QuicMaskGenerator.generateI1Line("domain$idx.example.com")
+                }
+            }
+            val results = pool.invokeAll(tasks).map { it.get() }
+            assertEquals(24, results.size)
+            results.forEach { line ->
+                assertTrue(line.matches(Regex("^I1 = <b 0x[0-9a-f]+>$")))
+            }
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+}
