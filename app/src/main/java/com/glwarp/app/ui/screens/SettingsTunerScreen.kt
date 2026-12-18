@@ -33,9 +33,9 @@ import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.Button
+import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -226,10 +226,10 @@ private fun TunerNetworkCard(
         NetworkBucket.MOBILE -> Icons.Rounded.CellTower
         NetworkBucket.OTHER -> Icons.Rounded.Public
     }
-    ElevatedCard(
+    Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(20.dp),
-        colors = CardDefaults.elevatedCardColors(
+        colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surfaceContainerLow
         )
     ) {
@@ -295,10 +295,10 @@ private fun SavedRecipeCard(
     okGreen: Color,
     onConnectSavedRecipe: () -> Unit
 ) {
-    ElevatedCard(
+    Card(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(18.dp),
-        colors = CardDefaults.elevatedCardColors(
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(
             containerColor = okGreen.copy(alpha = 0.08f)
         )
     ) {
@@ -372,10 +372,10 @@ private fun TunerOptionsCard(
     onModeSelected: (TunerMode) -> Unit,
     onAllowLteRelaysChanged: (Boolean) -> Unit
 ) {
-    ElevatedCard(
+    Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(20.dp),
-        colors = CardDefaults.elevatedCardColors(
+        colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surfaceContainerLow
         )
     ) {
@@ -491,10 +491,10 @@ private fun TunerActionCard(
     onStart: () -> Unit,
     onCancel: () -> Unit
 ) {
-    ElevatedCard(
+    Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(20.dp),
-        colors = CardDefaults.elevatedCardColors(
+        colors = CardDefaults.cardColors(
             containerColor = if (state.isRunning) {
                 MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f)
             } else {
@@ -586,7 +586,7 @@ private fun WhitelistBlockedCard(
 ) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(18.dp),
+        shape = RoundedCornerShape(20.dp),
         color = warnAmber.copy(alpha = 0.14f),
         border = BorderStroke(1.dp, warnAmber.copy(alpha = 0.35f))
     ) {
@@ -639,7 +639,7 @@ private fun TunerFailureCard(
 ) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(18.dp),
+        shape = RoundedCornerShape(20.dp),
         color = errorRed.copy(alpha = 0.1f),
         border = BorderStroke(1.dp, errorRed.copy(alpha = 0.3f))
     ) {
@@ -686,10 +686,10 @@ private fun TunerResultCard(
         Awg3Mode.CUSTOM -> "AWG 3.1 свой"
     }
 
-    ElevatedCard(
+    Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(20.dp),
-        colors = CardDefaults.elevatedCardColors(
+        colors = CardDefaults.cardColors(
             containerColor = accent.copy(alpha = 0.1f)
         )
     ) {
@@ -817,10 +817,10 @@ private fun TunerCandidatesComparisonCard(
     okGreen: Color,
     onSelectCandidate: (TunerWinner) -> Unit
 ) {
-    ElevatedCard(
+    Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(20.dp),
-        colors = CardDefaults.elevatedCardColors(
+        colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surfaceContainerLow
         )
     ) {
@@ -899,7 +899,7 @@ private fun TunerCandidatesComparisonCard(
                             FilledTonalButton(
                                 onClick = { onSelectCandidate(candidate) },
                                 modifier = Modifier.fillMaxWidth(),
-                                shape = RoundedCornerShape(10.dp),
+                                shape = RoundedCornerShape(14.dp),
                                 contentPadding = PaddingValues(vertical = 8.dp)
                             ) {
                                 Text("Выбрать этот вариант")
@@ -929,10 +929,10 @@ private fun TunerStepCard(
     warnAmber: Color,
     errorRed: Color
 ) {
-    ElevatedCard(
+    Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.elevatedCardColors(
+        colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surfaceContainerLow
         )
     ) {

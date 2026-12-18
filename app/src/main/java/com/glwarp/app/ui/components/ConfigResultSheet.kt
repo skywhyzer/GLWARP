@@ -55,8 +55,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.glwarp.app.model.GeneratedConfig
 import com.glwarp.app.model.categoryLabel
+import com.glwarp.app.model.displayMetaLine
+import com.glwarp.app.model.displayTitle
 import com.glwarp.app.model.formatAddedDateTime
 import com.glwarp.app.model.resolveSniDomain
+import com.glwarp.app.ui.theme.GlwarpTokens
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -89,8 +92,8 @@ fun ConfigResultSheet(
                     .fillMaxWidth()
                     .navigationBarsPadding()
                     .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 20.dp)
-                    .padding(bottom = 20.dp),
+                    .padding(horizontal = GlwarpTokens.ScreenPadding)
+                    .padding(bottom = GlwarpTokens.ScreenPadding),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
             Row(
@@ -125,8 +128,15 @@ fun ConfigResultSheet(
                         }
                     }
                     Text(
-                        text = config.fileName,
+                        text = config.displayTitle(),
                         style = MaterialTheme.typography.titleMedium,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = config.displayMetaLine(),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )

@@ -43,9 +43,9 @@ import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.TravelExplore
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
@@ -82,6 +82,7 @@ import com.glwarp.app.model.AutoPortPickerState
 import com.glwarp.app.model.ConfigHealthCheckProgress
 import com.glwarp.app.model.ConfigHealthState
 import com.glwarp.app.model.ConfigHealthStatus
+import com.glwarp.app.model.CountryCatalog
 import com.glwarp.app.model.GeneratedConfig
 import com.glwarp.app.model.GeneratorSettings
 import com.glwarp.app.model.GeneratorTarget
@@ -90,8 +91,11 @@ import com.glwarp.app.model.TunnelVerificationState
 import com.glwarp.app.model.VpnConnectionState
 import com.glwarp.app.model.VpnStatus
 import com.glwarp.app.model.VpnTrafficStats
+import com.glwarp.app.model.displayMetaLine
+import com.glwarp.app.model.displayTitle
+import com.glwarp.app.model.effectiveConfigHealthStatus
 import com.glwarp.app.model.extractEndpoint
-import com.glwarp.app.model.formatAddedDateTime
+import com.glwarp.app.model.resolvedCountryCode
 import com.glwarp.app.model.resolveSniDomain
 import com.glwarp.app.ui.components.CompactInfoChip
 import com.glwarp.app.ui.components.ConfigHealthBadge
@@ -101,6 +105,7 @@ import com.glwarp.app.ui.components.HelpIconButton
 import com.glwarp.app.ui.components.HelpTopic
 import com.glwarp.app.ui.components.junkPresetShortLabel
 import com.glwarp.app.ui.components.splitTunnelShortLabel
+import com.glwarp.app.ui.theme.GlwarpTokens
 import com.glwarp.app.vpn.AwgConfigSanitizer
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
@@ -164,9 +169,9 @@ fun ConnectScreen(
         modifier = modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 20.dp, vertical = 10.dp),
+            .padding(horizontal = GlwarpTokens.ScreenPadding, vertical = 8.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+        verticalArrangement = Arrangement.spacedBy(GlwarpTokens.SectionSpacing)
     ) {
         ConnectHeroSection(
             vpnStatus = vpnStatus,
@@ -182,7 +187,7 @@ fun ConnectScreen(
             FallbackNoticeCard(
                 fallbackFromName = vpnStatus.fallbackFromConfigName.orEmpty(),
                 fallbackReason = vpnStatus.fallbackReason,
-                activeConfigName = vpnStatus.activeConfig?.fileName,
+                activeConfigName = vpnStatus.activeConfig?.displayTitle(),
                 onRetryOriginalConfig = onRetryOriginalConfig,
                 onDismissFallbackNotice = onDismissFallbackNotice
             )
@@ -200,7 +205,9 @@ fun ConnectScreen(
             selectedConfig = selectedConfig,
             settings = settings,
             endpointLabel = activeEndpointLabel,
-            healthStatus = selectedConfig?.let { configHealth[it.id] },
+            healthStatus = selectedConfig?.let {
+                effectiveConfigHealthStatus(it.id, configHealth[it.id], vpnStatus)
+            },
             onOpenPicker = { showProfilePicker = true },
             onOpenGenerator = onOpenGenerator,
             onOpenAppSplitTunnel = onOpenAppSplitTunnel,
@@ -219,12 +226,9 @@ fun ConnectScreen(
 
         AnimatedVisibility(visible = isDisconnected) {
             QuickActionsCard(
-                selectedConfig = selectedConfig,
                 autoPickRunning = autoPortPickerState.isRunning,
                 onAutoPickPort = onAutoPickPort,
                 onOpenSettingsTuner = onOpenSettingsTuner,
-                onOpenSettings = onOpenSettings,
-                onOpenAppSplitTunnel = onOpenAppSplitTunnel,
                 onOpenDiagnostics = onOpenDiagnostics,
                 onOpenMyConfigs = onOpenMyConfigs,
                 onShowHelp = { onShowHelp(GlwarpHelpTopics.connectOverview) }
@@ -261,6 +265,7 @@ fun ConnectScreen(
     if (showProfilePicker) {
         ProfilePickerSheet(
             history = history,
+            vpnStatus = vpnStatus,
             activeConfigId = vpnStatus.activeConfig?.id,
             selectedConfigId = selectedConfig?.id,
             isConnected = isConnected,
@@ -526,7 +531,12 @@ private fun ActiveProfileCard(
     onCopyText: (String) -> Unit,
     onRotatePort: () -> Unit
 ) {
-    val profileTitle = selectedConfig?.fileName ?: "Автоматический профиль"
+    val profileTitle = selectedConfig?.displayTitle() ?: "Автоматический профиль"
+    val profileMeta = selectedConfig?.displayMetaLine()
+        ?: "Профиль будет создан автоматически при подключении"
+    val flag = remember(selectedConfig?.countryCode, selectedConfig?.summary, selectedConfig?.fileName) {
+        CountryCatalog.flagEmoji(selectedConfig?.resolvedCountryCode())
+    }
     val variantLabel = selectedConfig?.target?.displayTitle
         ?: when (settings.quickConnectVariant) {
             1 -> GeneratorTarget.AWG_V1.displayTitle
@@ -540,18 +550,18 @@ private fun ActiveProfileCard(
             .takeIf { it.isNotEmpty() && it.all(Char::isDigit) }
     }
 
-    ElevatedCard(
+    Card(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(20.dp),
-        colors = CardDefaults.elevatedCardColors(
+        shape = RoundedCornerShape(GlwarpTokens.CardRadius),
+        colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surfaceContainerLow
         )
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+                .padding(GlwarpTokens.CardPadding),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -567,19 +577,12 @@ private fun ActiveProfileCard(
                     overflow = TextOverflow.Ellipsis
                 )
 
-                Surface(
+                CompactInfoChip(
+                    text = "+ Новый",
                     onClick = onOpenGenerator,
-                    shape = RoundedCornerShape(10.dp),
-                    color = MaterialTheme.colorScheme.secondaryContainer
-                ) {
-                    Text(
-                        text = "+ Новый",
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.Medium,
-                        color = MaterialTheme.colorScheme.onSecondaryContainer,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                    )
-                }
+                    containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer
+                )
 
                 Row(
                     modifier = Modifier
@@ -603,68 +606,93 @@ private fun ActiveProfileCard(
                 }
             }
 
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(
-                    text = profileTitle,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable(onClick = onOpenPicker)
-                )
-
-                val isAwg3Config = remember(selectedConfig?.id, selectedConfig?.content) {
-                    selectedConfig != null && AwgConfigSanitizer.hasAwg3Parameters(selectedConfig.content)
-                }
-                val sniDomain = remember(selectedConfig?.id, selectedConfig?.usedSniDomain, selectedConfig?.content) {
-                    selectedConfig?.resolveSniDomain()
-                }
-
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onOpenPicker),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(GlwarpTokens.InnerRadius),
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    modifier = Modifier.size(48.dp)
                 ) {
-                    CompactInfoChip(
-                        text = variantLabel,
-                        containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f),
-                        contentColor = MaterialTheme.colorScheme.onPrimaryContainer
-                    )
-                    if (isAwg3Config) {
-                        CompactInfoChip(
-                            text = "AWG 3.1",
-                            containerColor = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.8f),
-                            contentColor = MaterialTheme.colorScheme.onTertiaryContainer
-                        )
+                    Box(contentAlignment = Alignment.Center) {
+                        if (flag.isNotBlank()) {
+                            Text(
+                                text = flag,
+                                style = MaterialTheme.typography.headlineSmall
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.Language,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(24.dp)
+                            )
+                        }
                     }
-                    ConfigHealthBadge(status = healthStatus)
-                    if (!sniDomain.isNullOrBlank()) {
-                        CompactInfoChip(
-                            text = "SNI: $sniDomain",
-                            onClick = onRerollSni
-                        )
-                    }
-                    CompactInfoChip(
-                        text = endpointLabel,
-                        onClick = { onCopyText(endpointLabel) }
-                    )
-                    CompactInfoChip(
-                        text = if (endpointPort != null) "Порт $endpointPort" else "Порт",
-                        onClick = onRotatePort
-                    )
                 }
-
-                val addedText = remember(selectedConfig?.id, selectedConfig?.createdAtMillis) {
-                    selectedConfig?.createdAtMillis?.let { formatAddedDateTime(it) }.orEmpty()
-                }
-                if (addedText.isNotBlank()) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
                     Text(
-                        text = "Добавлен: $addedText",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        text = profileTitle,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = profileMeta,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
+            }
+
+            val isAwg3Config = remember(selectedConfig?.id, selectedConfig?.content) {
+                selectedConfig != null && AwgConfigSanitizer.hasAwg3Parameters(selectedConfig.content)
+            }
+            val sniDomain = remember(selectedConfig?.id, selectedConfig?.usedSniDomain, selectedConfig?.content) {
+                selectedConfig?.resolveSniDomain()
+            }
+
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                CompactInfoChip(
+                    text = variantLabel,
+                    containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f),
+                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                )
+                if (isAwg3Config) {
+                    CompactInfoChip(
+                        text = "AWG 3.1",
+                        containerColor = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.8f),
+                        contentColor = MaterialTheme.colorScheme.onTertiaryContainer
+                    )
+                }
+                ConfigHealthBadge(status = healthStatus)
+                if (!sniDomain.isNullOrBlank()) {
+                    CompactInfoChip(
+                        text = "SNI: $sniDomain",
+                        onClick = onRerollSni
+                    )
+                }
+                CompactInfoChip(
+                    text = endpointLabel,
+                    onClick = { onCopyText(endpointLabel) }
+                )
+                CompactInfoChip(
+                    text = if (endpointPort != null) "Порт $endpointPort" else "Порт",
+                    onClick = onRotatePort
+                )
             }
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f))
@@ -712,7 +740,7 @@ private fun ProfileMetaTile(
     Surface(
         onClick = onClick,
         modifier = modifier,
-        shape = RoundedCornerShape(12.dp),
+        shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
         color = MaterialTheme.colorScheme.surfaceContainer
     ) {
         Column(
@@ -864,10 +892,10 @@ private fun AutoPortPickerCard(
     state: AutoPortPickerState,
     onCancel: () -> Unit
 ) {
-    ElevatedCard(
+    Card(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(20.dp),
-        colors = CardDefaults.elevatedCardColors(
+        shape = RoundedCornerShape(GlwarpTokens.CardRadius),
+        colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f)
         )
     ) {
@@ -919,20 +947,17 @@ private fun AutoPortPickerCard(
 
 @Composable
 private fun QuickActionsCard(
-    selectedConfig: GeneratedConfig?,
     autoPickRunning: Boolean,
     onAutoPickPort: () -> Unit,
     onOpenSettingsTuner: () -> Unit,
-    onOpenSettings: () -> Unit,
-    onOpenAppSplitTunnel: () -> Unit,
     onOpenDiagnostics: () -> Unit,
     onOpenMyConfigs: () -> Unit,
     onShowHelp: () -> Unit
 ) {
-    ElevatedCard(
+    Card(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(20.dp),
-        colors = CardDefaults.elevatedCardColors(
+        shape = RoundedCornerShape(GlwarpTokens.CardRadius),
+        colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surfaceContainerLow
         )
     ) {
@@ -958,45 +983,22 @@ private fun QuickActionsCard(
                 )
             }
 
-            Row(
+            FilledTonalButton(
+                onClick = onOpenSettingsTuner,
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
             ) {
-                OutlinedButton(
-                    onClick = onOpenSettings,
-                    modifier = Modifier.weight(1f),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Tune,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = "Настройки",
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-
-                OutlinedButton(
-                    onClick = onOpenAppSplitTunnel,
-                    modifier = Modifier.weight(1f),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Apps,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = "Приложения",
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
+                Icon(
+                    imageVector = Icons.Rounded.AutoFixHigh,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = "Мастер подбора настроек",
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
 
             Row(
@@ -1038,24 +1040,6 @@ private fun QuickActionsCard(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
-            }
-
-            FilledTonalButton(
-                onClick = onOpenSettingsTuner,
-                modifier = Modifier.fillMaxWidth(),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.AutoFixHigh,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp)
-                )
-                Spacer(modifier = Modifier.width(6.dp))
-                Text(
-                    text = "Мастер подбора настроек",
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
             }
 
             OutlinedButton(
@@ -1127,7 +1111,7 @@ private fun VpnLiveStatsCard(
             "Интернет есть, Telegram недоступен" to waitingAmber
         }
         TunnelVerificationState.NO_TRAFFIC -> {
-            "Канал не отвечает" to errorRed
+            "Нет трафика" to errorRed
         }
         TunnelVerificationState.CHECKING -> {
             if (hasHandshake) {
@@ -1138,10 +1122,10 @@ private fun VpnLiveStatsCard(
         }
     }
 
-    ElevatedCard(
+    Card(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(20.dp),
-        colors = CardDefaults.elevatedCardColors(
+        shape = RoundedCornerShape(GlwarpTokens.CardRadius),
+        colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surfaceContainerLow
         )
     ) {
@@ -1206,7 +1190,7 @@ private fun VpnLiveStatsCard(
                 stats.verificationState == TunnelVerificationState.TELEGRAM_UNREACHABLE ->
                     "Telegram недоступен — попробуйте «Сменить SNI»"
                 stats.verificationState == TunnelVerificationState.NO_TRAFFIC ->
-                    "Канал не отвечает — попробуйте «Сменить SNI»"
+                    "Нет трафика — попробуйте «Сменить SNI»"
                 else -> null
             }
             if (warningBannerText != null) {
@@ -1258,10 +1242,10 @@ private fun QuickRecoveryCard(
     onOpenDiagnostics: () -> Unit,
     onShowHelp: () -> Unit
 ) {
-    ElevatedCard(
+    Card(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(20.dp),
-        colors = CardDefaults.elevatedCardColors(
+        shape = RoundedCornerShape(GlwarpTokens.CardRadius),
+        colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surfaceContainerLow
         )
     ) {
@@ -1416,6 +1400,7 @@ private fun QuickRecoveryCard(
 @Composable
 private fun ProfilePickerSheet(
     history: List<GeneratedConfig>,
+    vpnStatus: VpnStatus,
     activeConfigId: String?,
     selectedConfigId: String?,
     isConnected: Boolean,
@@ -1432,17 +1417,22 @@ private fun ProfilePickerSheet(
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val sortedHistory = remember(history, configHealth) {
+    val sortedHistory = remember(history, configHealth, vpnStatus) {
         val priority = mapOf(
             ConfigHealthState.WORKING to 0,
             ConfigHealthState.PARTIAL to 1,
+            ConfigHealthState.CONNECTING to 2,
             ConfigHealthState.CHECKING to 2,
+            ConfigHealthState.RECOVERING to 2,
             ConfigHealthState.UNKNOWN to 3,
+            ConfigHealthState.NO_TRAFFIC to 4,
             ConfigHealthState.FAILED to 4
         )
         history.sortedWith(
             compareBy<GeneratedConfig> {
-                priority[configHealth[it.id]?.state ?: ConfigHealthState.UNKNOWN] ?: 3
+                val state = effectiveConfigHealthStatus(it.id, configHealth[it.id], vpnStatus)?.state
+                    ?: ConfigHealthState.UNKNOWN
+                priority[state] ?: 3
             }.thenByDescending { it.createdAtMillis }
         )
     }
@@ -1456,8 +1446,8 @@ private fun ProfilePickerSheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
-                .padding(horizontal = 20.dp)
-                .padding(bottom = 20.dp),
+                .padding(horizontal = GlwarpTokens.ScreenPadding)
+                .padding(bottom = GlwarpTokens.ScreenPadding),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Row(
@@ -1617,7 +1607,7 @@ private fun ProfilePickerSheet(
                                     verticalArrangement = Arrangement.spacedBy(3.dp)
                                 ) {
                                     Text(
-                                        text = item.fileName,
+                                        text = item.displayTitle(),
                                         style = MaterialTheme.typography.titleSmall,
                                         fontWeight = FontWeight.SemiBold,
                                         maxLines = 1,
@@ -1640,19 +1630,11 @@ private fun ProfilePickerSheet(
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
-                                    val addedAt = remember(item.id, item.createdAtMillis) {
-                                        formatAddedDateTime(item.createdAtMillis)
-                                    }
-                                    if (addedAt.isNotBlank()) {
-                                        Text(
-                                            text = "Добавлен: $addedAt",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
-                                    val health = configHealth[item.id]
+                                    val health = effectiveConfigHealthStatus(
+                                        item.id,
+                                        configHealth[item.id],
+                                        vpnStatus
+                                    )
                                     Row(
                                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                                         verticalAlignment = Alignment.CenterVertically

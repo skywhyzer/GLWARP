@@ -34,7 +34,6 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
@@ -63,6 +62,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.glwarp.app.model.CountryCatalog
 import com.glwarp.app.model.GeneratorSettings
 import com.glwarp.app.model.GeneratorTarget
 import com.glwarp.app.model.ProtonDefaults
@@ -206,10 +206,10 @@ fun GeneratorScreen(
                     .firstOrNull { it.id == protonSelectedServerId }
                     ?.name
                     ?.let(::formatProtonServerName)
-                ElevatedCard(
+                Card(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(20.dp),
-                    colors = CardDefaults.elevatedCardColors(
+                    colors = CardDefaults.cardColors(
                         containerColor = MaterialTheme.colorScheme.surfaceContainerLow
                     )
                 ) {
@@ -532,10 +532,10 @@ private fun GeneratorCard(
     onSettingsClick: () -> Unit,
     content: @Composable () -> Unit
 ) {
-    ElevatedCard(
+    Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(20.dp),
-        colors = CardDefaults.elevatedCardColors(
+        colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surfaceContainerLow
         )
     ) {
@@ -737,10 +737,10 @@ private fun WarpKeysCard(
     onRefreshKeys: () -> Unit,
     onHelpClick: () -> Unit
 ) {
-    ElevatedCard(
+    Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(20.dp),
-        colors = CardDefaults.elevatedCardColors(
+        colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surfaceContainerLow
         )
     ) {
@@ -917,10 +917,10 @@ private fun ProtonSessionCard(
     }
     val remainingText = formatCountdown(remainingMillis)
 
-    ElevatedCard(
+    Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(20.dp),
-        colors = CardDefaults.elevatedCardColors(
+        colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surfaceContainerLow
         )
     ) {
@@ -1060,10 +1060,10 @@ private fun ProtonCountryFilterCard(
     selectedCountry: String?,
     onCountrySelected: (String?) -> Unit
 ) {
-    ElevatedCard(
+    Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(20.dp),
-        colors = CardDefaults.elevatedCardColors(
+        colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surfaceContainerLow
         )
     ) {
@@ -1108,10 +1108,10 @@ private fun ProtonPortCard(
     selectedPort: Int,
     onPortSelected: (Int) -> Unit
 ) {
-    ElevatedCard(
+    Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(20.dp),
-        colors = CardDefaults.elevatedCardColors(
+        colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surfaceContainerLow
         )
     ) {
@@ -1299,16 +1299,7 @@ private fun ProtonServerItem(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                val country = server.exitCountry.trim()
-                val flag = getFlagEmoji(country)
-                val location = buildList {
-                    if (country.isNotBlank()) {
-                        add(if (flag.isNotBlank()) "$flag $country" else country)
-                    }
-                    if (server.city.isNotBlank()) {
-                        add(server.city.trim())
-                    }
-                }.joinToString(" · ")
+                val location = CountryCatalog.locationTitle(server.exitCountry, server.city)
                 if (location.isNotBlank()) {
                     Text(
                         text = location,
@@ -1352,10 +1343,10 @@ private fun ProtonVariantCard(
             4 to "4 · Комби (I1–I3)"
         )
     }
-    ElevatedCard(
+    Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(20.dp),
-        colors = CardDefaults.elevatedCardColors(
+        colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surfaceContainerLow
         )
     ) {
@@ -1396,57 +1387,11 @@ private fun formatProtonServerName(name: String): String =
         .replace(Regex("\\s+"), " ")
         .trim()
 
-private val PROTON_COUNTRY_NAMES = mapOf(
-    "AT" to "Австрия",
-    "AU" to "Австралия",
-    "BE" to "Бельгия",
-    "BR" to "Бразилия",
-    "CA" to "Канада",
-    "CH" to "Швейцария",
-    "CZ" to "Чехия",
-    "DE" to "Германия",
-    "DK" to "Дания",
-    "ES" to "Испания",
-    "FI" to "Финляндия",
-    "FR" to "Франция",
-    "GB" to "Великобритания",
-    "HK" to "Гонконг",
-    "IE" to "Ирландия",
-    "IL" to "Израиль",
-    "IN" to "Индия",
-    "IT" to "Италия",
-    "JP" to "Япония",
-    "KR" to "Южная Корея",
-    "MX" to "Мексика",
-    "NL" to "Нидерланды",
-    "NO" to "Норвегия",
-    "NZ" to "Новая Зеландия",
-    "PL" to "Польша",
-    "PT" to "Португалия",
-    "RO" to "Румыния",
-    "SE" to "Швеция",
-    "SG" to "Сингапур",
-    "TR" to "Турция",
-    "UA" to "Украина",
-    "US" to "США",
-    "XX" to "Другие"
-)
+private fun protonCountryName(countryCode: String): String =
+    CountryCatalog.countryNameRu(countryCode) ?: countryCode.trim().uppercase()
 
-private fun protonCountryName(countryCode: String): String {
-    val code = countryCode.trim().uppercase()
-    return PROTON_COUNTRY_NAMES[code] ?: code
-}
-
-private fun getFlagEmoji(countryCode: String?): String {
-    val code = countryCode?.trim()?.uppercase().orEmpty()
-    if (code.length != 2 || code.any { it !in 'A'..'Z' }) return ""
-    val first = 0x1F1E6 + (code[0] - 'A')
-    val second = 0x1F1E6 + (code[1] - 'A')
-    val builder = StringBuilder()
-    builder.appendCodePoint(first)
-    builder.appendCodePoint(second)
-    return builder.toString()
-}
+private fun getFlagEmoji(countryCode: String?): String =
+    CountryCatalog.flagEmoji(countryCode)
 
 private fun formatCountdown(remainingMillis: Long): String {
     val totalSeconds = (remainingMillis / 1000L).coerceAtLeast(0L)

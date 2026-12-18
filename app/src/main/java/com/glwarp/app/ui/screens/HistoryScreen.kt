@@ -35,7 +35,6 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -59,7 +58,11 @@ import com.glwarp.app.model.ConfigHealthCheckProgress
 import com.glwarp.app.model.ConfigHealthStatus
 import com.glwarp.app.model.GeneratedConfig
 import com.glwarp.app.model.VpnProvider
+import com.glwarp.app.model.VpnStatus
 import com.glwarp.app.model.WarpKeySource
+import com.glwarp.app.model.displayMetaLine
+import com.glwarp.app.model.displayTitle
+import com.glwarp.app.model.effectiveConfigHealthStatus
 import com.glwarp.app.model.extractEndpoint
 import com.glwarp.app.model.resolveSniDomain
 import com.glwarp.app.ui.components.CompactInfoChip
@@ -68,6 +71,7 @@ import com.glwarp.app.ui.components.ConfigHealthCountryChip
 import com.glwarp.app.ui.components.GlwarpHelpTopics
 import com.glwarp.app.ui.components.HelpIconButton
 import com.glwarp.app.ui.components.HelpTopic
+import com.glwarp.app.ui.theme.GlwarpTokens
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -77,6 +81,7 @@ fun HistoryScreen(
     history: List<GeneratedConfig>,
     activeConfigId: String?,
     selectedConfigId: String?,
+    vpnStatus: VpnStatus = VpnStatus(),
     hasCachedKeys: Boolean,
     cachedKeySource: WarpKeySource? = null,
     isVpnConnected: Boolean,
@@ -348,7 +353,7 @@ fun HistoryScreen(
                         isActive = isActive,
                         isSelected = isSelected,
                         vpnButtonEnabled = !isVpnTransitioning,
-                        health = configHealth[config.id],
+                        health = effectiveConfigHealthStatus(config.id, configHealth[config.id], vpnStatus),
                         onOpen = { onOpenItem(config) },
                         onConnectClick = { onConnectClick(config) },
                         onCheckHealth = { onCheckConfigHealth(config) },
@@ -366,7 +371,7 @@ fun HistoryScreen(
             onDismissRequest = { pendingDeleteConfig = null },
             title = { Text("Удалить профиль?") },
             text = {
-                Text("Профиль «${configToDelete.fileName}» и его ключи будут удалены без возможности восстановления.")
+                Text("Профиль «${configToDelete.displayTitle()}» и его ключи будут удалены без возможности восстановления.")
             },
             confirmButton = {
                 TextButton(
@@ -524,12 +529,12 @@ private fun HistoryItemCard(
         }.joinToString(" • ")
     }
 
-    ElevatedCard(
+    Card(
         modifier = Modifier
             .fillMaxWidth()
             .clickable(onClick = onOpen),
-        shape = RoundedCornerShape(18.dp),
-        colors = CardDefaults.elevatedCardColors(
+        shape = RoundedCornerShape(GlwarpTokens.CardRadius),
+        colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surfaceContainerLow
         )
     ) {
@@ -585,15 +590,19 @@ private fun HistoryItemCard(
             }
 
             Text(
-                text = config.fileName,
+                text = config.displayTitle(),
                 style = MaterialTheme.typography.titleMedium,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
 
-            if (metaText.isNotBlank()) {
+            val detailText = buildList {
+                add(config.displayMetaLine())
+                if (metaText.isNotBlank()) add(metaText)
+            }.filter { it.isNotBlank() }.joinToString(" · ")
+            if (detailText.isNotBlank()) {
                 Text(
-                    text = metaText,
+                    text = detailText,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 2,

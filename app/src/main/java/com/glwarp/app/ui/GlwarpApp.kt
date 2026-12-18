@@ -2,17 +2,12 @@ package com.glwarp.app.ui
 
 import android.content.Intent
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
@@ -255,31 +250,11 @@ fun GlwarpApp(
                                     text = "GLWARP",
                                     style = MaterialTheme.typography.titleLarge
                                 )
-                                if (isVpnConnected) {
-                                    val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
-                                    val connectedColor = if (isDark) Color(0xFF5CE08E) else Color(0xFF1E7E45)
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(5.dp)
-                                    ) {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(7.dp)
-                                                .background(connectedColor, CircleShape)
-                                        )
-                                        Text(
-                                            text = "Подключено",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = connectedColor
-                                        )
-                                    }
-                                } else {
-                                    Text(
-                                        text = "AmneziaWG VPN",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
+                                Text(
+                                    text = "AmneziaWG VPN",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
                             }
                         }
 
@@ -441,6 +416,7 @@ fun GlwarpApp(
                 history = uiState.history,
                 activeConfigId = uiState.vpnStatus.activeConfig?.id,
                 selectedConfigId = uiState.settings.selectedConfigId,
+                vpnStatus = uiState.vpnStatus,
                 hasCachedKeys = uiState.hasCachedKeys,
                 cachedKeySource = uiState.cachedKeySource,
                 isVpnConnected = isVpnConnected,
