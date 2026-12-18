@@ -275,7 +275,7 @@ fun GlwarpApp(
                                     }
                                 } else {
                                     Text(
-                                        text = "AWG 3.1 + WARP",
+                                        text = "AmneziaWG VPN",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
