@@ -6,6 +6,7 @@ import com.glwarp.app.model.GeneratedConfig
 import com.glwarp.app.model.GeneratorSettings
 import com.glwarp.app.model.GeneratorTarget
 import com.glwarp.app.model.NetworkBucket
+import com.glwarp.app.model.CountryCatalog
 import com.glwarp.app.model.ProtonDefaults
 import com.glwarp.app.model.ProtonServer
 import com.glwarp.app.model.ServerOption
@@ -96,7 +97,8 @@ class ConfigGenerator(
             target = target,
             createdAtMillis = System.currentTimeMillis(),
             summary = "$awgLabel • ${settings.server.label}",
-            usedSniDomain = selectedSni
+            usedSniDomain = selectedSni,
+            countryCode = settings.server.countryCode
         )
     }
 
@@ -203,7 +205,9 @@ class ConfigGenerator(
             summary = summary,
             usedSniDomain = selectedSni,
             provider = VpnProvider.PROTON_VPN,
-            serverName = server.name
+            serverName = server.name,
+            countryCode = CountryCatalog.normalizeCode(server.exitCountry),
+            city = server.city.trim().takeIf { it.isNotBlank() }
         )
     }
 

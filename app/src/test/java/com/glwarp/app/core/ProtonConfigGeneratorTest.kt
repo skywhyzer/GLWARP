@@ -66,6 +66,8 @@ class ProtonConfigGeneratorTest {
         assertTrue(result.summary.contains("Amsterdam"))
         assertTrue(result.summary.contains("NL-FREE-1"))
         assertEquals("NL-FREE-1", result.serverName)
+        assertEquals("NL", result.countryCode)
+        assertEquals("Amsterdam", result.city)
         assertNull(result.usedSniDomain)
 
         val lines = result.content.lines()

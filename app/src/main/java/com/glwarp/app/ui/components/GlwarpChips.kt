@@ -1,27 +1,34 @@
 package com.glwarp.app.ui.components
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
 import com.glwarp.app.core.DiagnosticsEngine
 import com.glwarp.app.model.AppSplitMode
 import com.glwarp.app.model.ConfigHealthState
 import com.glwarp.app.model.ConfigHealthStatus
 import com.glwarp.app.model.GeneratorSettings
 import com.glwarp.app.model.JunkPreset
+import com.glwarp.app.ui.theme.GlwarpTokens
 
 /**
- * Single chip/badge system for the whole app: same 10 dp radius, 10x5 dp padding and
- * labelMedium typography so status badges, metadata chips and profile tags align predictably.
+ * Single chip/badge system for the whole app: a fixed 28 dp minimum height, 10 dp radius,
+ * 10 dp horizontal padding and labelMedium typography. Clickable and static chips share the
+ * exact same geometry (no hidden Material minimum touch-target inflation), so status badges,
+ * metadata chips and profile tags align predictably on device.
  */
 @Composable
 fun CompactInfoChip(
@@ -31,34 +38,31 @@ fun CompactInfoChip(
     contentColor: Color = MaterialTheme.colorScheme.onSurfaceVariant,
     onClick: (() -> Unit)? = null
 ) {
-    val chipContent: @Composable () -> Unit = {
+    val shape = RoundedCornerShape(GlwarpTokens.ChipRadius)
+    val interactionModifier = if (onClick != null) {
+        Modifier
+            .clip(shape)
+            .clickable(onClick = onClick)
+    } else {
+        Modifier
+    }
+    Box(
+        modifier = modifier
+            .heightIn(min = GlwarpTokens.ChipHeight)
+            .clip(shape)
+            .background(containerColor, shape)
+            .then(interactionModifier)
+            .padding(horizontal = GlwarpTokens.ChipHorizontalPadding),
+        contentAlignment = Alignment.Center
+    ) {
         Text(
             text = text,
             style = MaterialTheme.typography.labelMedium,
             fontWeight = FontWeight.Medium,
             color = contentColor,
             maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+            overflow = TextOverflow.Ellipsis
         )
-    }
-    if (onClick != null) {
-        Surface(
-            onClick = onClick,
-            modifier = modifier,
-            shape = RoundedCornerShape(10.dp),
-            color = containerColor
-        ) {
-            chipContent()
-        }
-    } else {
-        Surface(
-            modifier = modifier,
-            shape = RoundedCornerShape(10.dp),
-            color = containerColor
-        ) {
-            chipContent()
-        }
     }
 }
 
@@ -69,7 +73,10 @@ internal fun configHealthBadgeText(state: ConfigHealthState, latencyMs: Long? = 
             "Работает$latency"
         }
         ConfigHealthState.PARTIAL -> "Нет ТГ"
+        ConfigHealthState.NO_TRAFFIC -> "Нет трафика"
         ConfigHealthState.FAILED -> "Не отвечает"
+        ConfigHealthState.CONNECTING -> "Подключение…"
+        ConfigHealthState.RECOVERING -> "Подбор канала…"
         ConfigHealthState.CHECKING -> "Проверка…"
         ConfigHealthState.UNKNOWN -> "Не проверен"
     }
@@ -88,15 +95,21 @@ fun ConfigHealthBadge(
     val containerColor = when (state) {
         ConfigHealthState.WORKING -> workingColor.copy(alpha = 0.16f)
         ConfigHealthState.PARTIAL -> partialColor.copy(alpha = 0.18f)
+        ConfigHealthState.NO_TRAFFIC,
         ConfigHealthState.FAILED -> failedColor.copy(alpha = 0.14f)
-        ConfigHealthState.CHECKING -> MaterialTheme.colorScheme.primaryContainer
+        ConfigHealthState.CONNECTING,
+        ConfigHealthState.CHECKING,
+        ConfigHealthState.RECOVERING -> MaterialTheme.colorScheme.primaryContainer
         ConfigHealthState.UNKNOWN -> MaterialTheme.colorScheme.surfaceContainerHigh
     }
     val contentColor = when (state) {
         ConfigHealthState.WORKING -> workingColor
         ConfigHealthState.PARTIAL -> partialColor
+        ConfigHealthState.NO_TRAFFIC,
         ConfigHealthState.FAILED -> failedColor
-        ConfigHealthState.CHECKING -> MaterialTheme.colorScheme.onPrimaryContainer
+        ConfigHealthState.CONNECTING,
+        ConfigHealthState.CHECKING,
+        ConfigHealthState.RECOVERING -> MaterialTheme.colorScheme.onPrimaryContainer
         ConfigHealthState.UNKNOWN -> MaterialTheme.colorScheme.onSurfaceVariant
     }
 

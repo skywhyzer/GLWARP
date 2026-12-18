@@ -23,6 +23,7 @@ import com.glwarp.app.model.VpnConnectionState
 import com.glwarp.app.model.VpnProvider
 import com.glwarp.app.model.VpnStatus
 import com.glwarp.app.model.VpnTrafficStats
+import com.glwarp.app.model.displayTitle
 import com.glwarp.app.model.resolveSniDomain
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -611,7 +612,7 @@ class GlwarpVpnManager private constructor(private val appContext: Context) {
                         exitColo = null,
                         recoveryStepText = effectiveSession.recoveryStepText,
                         fallbackFromConfigId = if (isOffRoot) fallbackRoot.id else current.fallbackFromConfigId,
-                        fallbackFromConfigName = if (isOffRoot) fallbackRoot.fileName else current.fallbackFromConfigName,
+                        fallbackFromConfigName = if (isOffRoot) fallbackRoot.displayTitle() else current.fallbackFromConfigName,
                         fallbackReason = if (isOffRoot) reason else current.fallbackReason
                     )
                 }

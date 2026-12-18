@@ -115,6 +115,7 @@ fun GlwarpTheme(
     MaterialTheme(
         colorScheme = colorScheme,
         typography = GlwarpTypography,
+        shapes = GlwarpShapes,
         content = content
     )
 }

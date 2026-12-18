@@ -58,6 +58,8 @@ import com.glwarp.app.model.VpnStatus
 import com.glwarp.app.model.VpnTrafficStats
 import com.glwarp.app.model.WarpCredentials
 import com.glwarp.app.model.WarpKeySource
+import com.glwarp.app.model.activeTunnelHealthStatus
+import com.glwarp.app.model.displayTitle
 import com.glwarp.app.model.extractEndpoint
 import com.glwarp.app.model.resolveSniDomain
 import com.glwarp.app.vpn.AwgConfigSanitizer
@@ -246,6 +248,18 @@ class GlwarpViewModel(
             vpnManager.vpnStatus.collect { status ->
                 _uiState.update { it.copy(vpnStatus = status) }
                 val active = status.activeConfig
+                if (active != null) {
+                    val existing = _configHealth.value[active.id]
+                    val tunnelHealth = activeTunnelHealthStatus(
+                        vpnStatus = status,
+                        existing = existing,
+                        latencyMs = vpnManager.vpnTrafficStats.value.verifiedLatencyMs,
+                        nowMillis = System.currentTimeMillis()
+                    )
+                    if (tunnelHealth != null && tunnelHealth != existing) {
+                        updateConfigHealth(tunnelHealth)
+                    }
+                }
                 if (status.state == VpnConnectionState.CONNECTED &&
                     status.verificationState == TunnelVerificationState.VERIFIED &&
                     active != null &&
@@ -308,7 +322,7 @@ class GlwarpViewModel(
 
     fun onSelectConfig(config: GeneratedConfig) {
         settingsRepo.update { it.copy(selectedConfigId = config.id) }
-        notifyMessage("Выбран профиль: ${config.fileName}")
+        notifyMessage("Выбран профиль: ${config.displayTitle()}")
     }
 
     fun onQuickConnectVariantSelected(variant: Int) {
@@ -501,7 +515,7 @@ class GlwarpViewModel(
         } else if (endpoint != null) {
             "Порт обновлён: $endpoint"
         } else {
-            "Новый порт: ${rerolled.fileName}"
+            "Новый порт: ${rerolled.displayTitle()}"
         }
         connectConfigInternal(
             config = rerolled,
@@ -553,7 +567,7 @@ class GlwarpViewModel(
         val successMsg = if (!sniLabel.isNullOrBlank()) {
             "SNI обновлён: $sniLabel"
         } else {
-            "SNI обновлён: ${rerolled.fileName}"
+            "SNI обновлён: ${rerolled.displayTitle()}"
         }
         connectConfigInternal(
             config = rerolled,
@@ -2410,7 +2424,7 @@ class GlwarpViewModel(
             config = active,
             dismissActiveResult = false,
             addToHistory = false,
-            customSuccessMessage = "Настройки применены: ${active.fileName}"
+            customSuccessMessage = "Настройки применены: ${active.displayTitle()}"
         )
     }
 
@@ -2479,7 +2493,7 @@ class GlwarpViewModel(
                 while (isActive && configHealthQueue.isNotEmpty()) {
                     val config = configHealthQueue.removeFirst()
                     _configHealthProgress.update {
-                        it.copy(running = true, currentConfigName = config.fileName)
+                        it.copy(running = true, currentConfigName = config.displayTitle())
                     }
                     checkSingleConfigHealth(config)
                     _configHealthProgress.update { it.copy(checked = it.checked + 1) }
@@ -2571,6 +2585,13 @@ class GlwarpViewModel(
                 countryCode = status.exitCountryCode,
                 colo = status.exitColo,
                 message = "Telegram не отвечает"
+            )
+            TunnelVerificationState.NO_TRAFFIC -> ConfigHealthStatus(
+                configId = config.id,
+                state = ConfigHealthState.NO_TRAFFIC,
+                countryCode = status.exitCountryCode,
+                colo = status.exitColo,
+                message = "Нет трафика"
             )
             else -> ConfigHealthStatus(
                 configId = config.id,
@@ -2738,7 +2759,7 @@ class GlwarpViewModel(
             config = root,
             dismissActiveResult = false,
             addToHistory = false,
-            customSuccessMessage = "Повторное подключение: ${root.fileName}"
+            customSuccessMessage = "Повторное подключение: ${root.displayTitle()}"
         )
     }
 
@@ -2810,7 +2831,7 @@ class GlwarpViewModel(
                 historyRepo.add(config)
                 settingsRepo.update { it.copy(selectedConfigId = config.id) }
                 _uiState.update { it.copy(activeResult = config) }
-                notifyMessage("Конфиг импортирован: ${config.fileName}")
+                notifyMessage("Конфиг импортирован: ${config.displayTitle()}")
                 null
             },
             onFailure = { error ->

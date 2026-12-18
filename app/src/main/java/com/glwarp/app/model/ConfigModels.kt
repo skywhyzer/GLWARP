@@ -86,6 +86,18 @@ enum class ServerOption(
     LTE_PL("ltePL", "[LTE] \uD83C\uDDF5\uD83C\uDDF1 Польша", "tel.pl.llimonix.pw", "LTEp", false),
     LTE_DE("lteDE", "[LTE] \uD83C\uDDE9\uD83C\uDDEA Германия", "tel.de.llimonix.pw", "LTEd", false);
 
+    val countryCode: String?
+        get() = when (this) {
+            DEFAULT -> null
+            FI, LTE_FI -> "FI"
+            NL -> "NL"
+            PL, LTE_PL -> "PL"
+            LV -> "LV"
+            DE, LTE_DE -> "DE"
+            EE -> "EE"
+            RU -> "RU"
+        }
+
     companion object {
         fun fromId(id: String?): ServerOption = entries.firstOrNull { it.id == id } ?: DEFAULT
     }
@@ -378,7 +390,9 @@ data class GeneratedConfig(
     val summary: String,
     val usedSniDomain: String? = null,
     val provider: VpnProvider = VpnProvider.CLOUDFLARE_WARP,
-    val serverName: String? = null
+    val serverName: String? = null,
+    val countryCode: String? = null,
+    val city: String? = null
 )
 
 val GeneratedConfig.categoryLabel: String
@@ -473,9 +487,12 @@ data class VpnTrafficStats(
 
 enum class ConfigHealthState {
     UNKNOWN,
+    CONNECTING,
     CHECKING,
+    RECOVERING,
     WORKING,
     PARTIAL,
+    NO_TRAFFIC,
     FAILED
 }
 
@@ -495,10 +512,99 @@ data class ConfigHealthStatus(
 ) {
     fun isFreshFor(bucket: NetworkBucket?, maxAgeMillis: Long, nowMillis: Long): Boolean =
         state != ConfigHealthState.UNKNOWN &&
+            state != ConfigHealthState.CONNECTING &&
             state != ConfigHealthState.CHECKING &&
+            state != ConfigHealthState.RECOVERING &&
             this.bucket == bucket &&
             checkedAtMillis > 0L &&
             nowMillis - checkedAtMillis <= maxAgeMillis
+}
+
+/**
+ * Resolves the badge state shown for a profile. The active tunnel always wins over a stale
+ * on-demand health check so a connected profile can never display «Не проверен».
+ */
+fun effectiveConfigHealthStatus(
+    configId: String?,
+    stored: ConfigHealthStatus?,
+    vpnStatus: VpnStatus
+): ConfigHealthStatus? {
+    if (configId == null) return stored
+    val active = vpnStatus.activeConfig
+    if (active?.id != configId) return stored
+
+    val countryCode = vpnStatus.exitCountryCode ?: stored?.countryCode
+    val colo = vpnStatus.exitColo ?: stored?.colo
+    val base = ConfigHealthStatus(
+        configId = configId,
+        countryCode = countryCode,
+        colo = colo,
+        checkedAtMillis = stored?.checkedAtMillis ?: 0L,
+        bucket = stored?.bucket
+    )
+    return when (vpnStatus.state) {
+        VpnConnectionState.CONNECTING -> base.copy(state = ConfigHealthState.CONNECTING)
+        VpnConnectionState.CONNECTED -> when (vpnStatus.verificationState) {
+            TunnelVerificationState.VERIFIED -> base.copy(
+                state = ConfigHealthState.WORKING,
+                latencyMs = stored?.takeIf { it.state == ConfigHealthState.WORKING }?.latencyMs
+                    ?: stored?.latencyMs,
+                message = "Работает"
+            )
+            TunnelVerificationState.TELEGRAM_UNREACHABLE -> base.copy(
+                state = ConfigHealthState.PARTIAL,
+                message = "Telegram не отвечает"
+            )
+            TunnelVerificationState.NO_TRAFFIC -> base.copy(
+                state = ConfigHealthState.NO_TRAFFIC,
+                message = "Нет трафика"
+            )
+            TunnelVerificationState.CHECKING -> base.copy(state = ConfigHealthState.CHECKING)
+            TunnelVerificationState.RECOVERING -> base.copy(state = ConfigHealthState.RECOVERING)
+        }
+        VpnConnectionState.ERROR -> base.copy(
+            state = ConfigHealthState.FAILED,
+            message = vpnStatus.errorMessage
+        )
+        VpnConnectionState.DISCONNECTING,
+        VpnConnectionState.DISCONNECTED -> stored
+    }
+}
+
+/**
+ * Builds a health record that should be persisted automatically when the active tunnel reaches
+ * a terminal verification state. Returns null while the tunnel is not yet settled.
+ */
+fun activeTunnelHealthStatus(
+    vpnStatus: VpnStatus,
+    existing: ConfigHealthStatus?,
+    latencyMs: Long?,
+    nowMillis: Long
+): ConfigHealthStatus? {
+    if (vpnStatus.state != VpnConnectionState.CONNECTED) return null
+    val active = vpnStatus.activeConfig ?: return null
+    val state = when (vpnStatus.verificationState) {
+        TunnelVerificationState.VERIFIED -> ConfigHealthState.WORKING
+        TunnelVerificationState.TELEGRAM_UNREACHABLE -> ConfigHealthState.PARTIAL
+        TunnelVerificationState.NO_TRAFFIC -> ConfigHealthState.NO_TRAFFIC
+        TunnelVerificationState.CHECKING,
+        TunnelVerificationState.RECOVERING -> return null
+    }
+    return ConfigHealthStatus(
+        configId = active.id,
+        state = state,
+        latencyMs = if (state == ConfigHealthState.WORKING) latencyMs else null,
+        countryCode = vpnStatus.exitCountryCode ?: existing?.countryCode,
+        colo = vpnStatus.exitColo ?: existing?.colo,
+        checkedAtMillis = nowMillis,
+        bucket = existing?.bucket,
+        message = when (state) {
+            ConfigHealthState.WORKING -> "Работает"
+            ConfigHealthState.PARTIAL -> "Telegram не отвечает"
+            ConfigHealthState.NO_TRAFFIC -> "Нет трафика"
+            else -> null
+        }
+    )
 }
 
 data class ConfigHealthCheckProgress(

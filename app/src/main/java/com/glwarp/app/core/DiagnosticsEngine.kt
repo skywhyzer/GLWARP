@@ -827,22 +827,15 @@ class DiagnosticsEngine(
             }
         }
 
-        fun countryCodeToFlagEmoji(code: String?): String {
-            val upper = code?.trim()?.uppercase(Locale.US).orEmpty()
-            if (upper.length != 2 || upper == "XX" || upper == "T1") return ""
-            val first = upper[0]
-            val second = upper[1]
-            if (first !in 'A'..'Z' || second !in 'A'..'Z') return ""
-            val firstCp = 0x1F1E6 + (first - 'A')
-            val secondCp = 0x1F1E6 + (second - 'A')
-            return String(Character.toChars(firstCp)) + String(Character.toChars(secondCp))
-        }
+        fun countryCodeToFlagEmoji(code: String?): String =
+            com.glwarp.app.model.CountryCatalog.flagEmoji(code)
 
         fun formatCountry(code: String?): String {
             val upper = code?.trim()?.uppercase(Locale.US).orEmpty()
             if (upper.isBlank()) return "Страна неизвестна"
             val flag = countryCodeToFlagEmoji(upper)
-            val name = COUNTRY_NAMES_PLAIN[upper] ?: return if (flag.isNotEmpty()) "$flag $upper" else upper
+            val name = com.glwarp.app.model.CountryCatalog.countryNameRu(upper)
+                ?: return if (flag.isNotEmpty()) "$flag $upper" else upper
             return if (flag.isNotEmpty()) "$flag $name ($upper)" else "$name ($upper)"
         }
 
@@ -850,7 +843,7 @@ class DiagnosticsEngine(
             val upper = code?.trim()?.uppercase(Locale.US).orEmpty()
             if (upper.isBlank()) return ""
             val flag = countryCodeToFlagEmoji(upper)
-            val name = COUNTRY_NAMES_PLAIN[upper] ?: upper
+            val name = com.glwarp.app.model.CountryCatalog.countryNameRu(upper) ?: upper
             val base = if (flag.isNotEmpty()) "$flag $name" else name
             val cleanColo = colo?.trim()?.uppercase(Locale.US).orEmpty()
             return if (cleanColo.isNotEmpty()) "$base • $cleanColo" else base
@@ -925,45 +918,6 @@ class DiagnosticsEngine(
             "HKG" to "HK",
             "ICN" to "KR",
             "SYD" to "AU"
-        )
-
-        private val COUNTRY_NAMES_PLAIN = mapOf(
-            "FI" to "Финляндия",
-            "DE" to "Германия",
-            "NL" to "Нидерланды",
-            "PL" to "Польша",
-            "SE" to "Швеция",
-            "GB" to "Великобритания",
-            "US" to "США",
-            "FR" to "Франция",
-            "EE" to "Эстония",
-            "LV" to "Латвия",
-            "LT" to "Литва",
-            "NO" to "Норвегия",
-            "CH" to "Швейцария",
-            "AT" to "Австрия",
-            "RO" to "Румыния",
-            "CZ" to "Чехия",
-            "DK" to "Дания",
-            "BE" to "Бельгия",
-            "HU" to "Венгрия",
-            "BG" to "Болгария",
-            "SK" to "Словакия",
-            "IT" to "Италия",
-            "ES" to "Испания",
-            "CA" to "Канада",
-            "MX" to "Мексика",
-            "JP" to "Япония",
-            "SG" to "Сингапур",
-            "IN" to "Индия",
-            "HK" to "Гонконг",
-            "KR" to "Южная Корея",
-            "AU" to "Австралия",
-            "BR" to "Бразилия",
-            "PT" to "Португалия",
-            "TR" to "Турция",
-            "KZ" to "Казахстан",
-            "RU" to "Россия"
         )
 
         private val ipv4FirstDns = Dns { hostname ->
