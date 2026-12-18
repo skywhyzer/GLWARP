@@ -273,8 +273,8 @@ private fun AwgGeneralSettingsContent(
                             modifier = Modifier.fillMaxWidth()
                         )
                         SwitchSettingRow(
-                            title = "DisableCookies",
-                            subtitle = "Отключает cookie-ответы при активном зондировании DPI",
+                            title = "DisableCookies (экспериментально)",
+                            subtitle = "Только для своего AWG: ломает WARP/Proton и не нужен против ТСПУ",
                             checked = settings.customDisableCookies,
                             onCheckedChange = onCustomDisableCookiesToggled
                         )
@@ -353,7 +353,8 @@ private fun AwgGeneralSettingsContent(
                 AnimatedVisibility(visible = settings.hasJunkMtuConflict) {
                     JunkMtuWarningBanner(
                         jmax = settings.effectiveJmax,
-                        mtu = settings.resolvedMtu
+                        mtu = settings.resolvedMtu,
+                        overhead = settings.junkMtuOverheadBytes
                     )
                 }
             }
@@ -725,7 +726,8 @@ private fun NetworkSettingsContent(
                 AnimatedVisibility(visible = settings.hasJunkMtuConflict) {
                     JunkMtuWarningBanner(
                         jmax = settings.effectiveJmax,
-                        mtu = settings.resolvedMtu
+                        mtu = settings.resolvedMtu,
+                        overhead = settings.junkMtuOverheadBytes
                     )
                 }
             }
@@ -918,7 +920,7 @@ private fun junkPresetDescription(preset: JunkPreset): String = when (preset) {
     JunkPreset.BALANCED -> "Усиленный пресет 16/40/70."
     JunkPreset.HEAVY -> "Максимальная плотность 120/25/1000."
     JunkPreset.LIGHT -> "Подобран для МГТС и МТС."
-    JunkPreset.MINIMAL -> "Минимум мусора — быстрый старт."
+    JunkPreset.MINIMAL -> "Минимум мусора (3/8/30) — быстрый старт."
     JunkPreset.NONE -> "Без мусора (Jc = 0)."
     JunkPreset.CUSTOM -> "Ручной ввод Jc / Jmin / Jmax."
 }
@@ -936,7 +938,8 @@ private fun dnsOptionDescription(option: DnsOption): String = when (option) {
 @Composable
 private fun JunkMtuWarningBanner(
     jmax: Int,
-    mtu: Int
+    mtu: Int,
+    overhead: Int
 ) {
     val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
     val warnColor = if (isDark) Color(0xFFFFB74D) else Color(0xFFEF6C00)
@@ -962,7 +965,7 @@ private fun JunkMtuWarningBanner(
                     .size(18.dp)
             )
             Text(
-                text = "Jmax ($jmax) ≥ MTU ($mtu): уменьшите Jmax или увеличьте MTU.",
+                text = "Jmax ($jmax) + overhead ($overhead) ≥ MTU ($mtu): уменьшите Jmax или увеличьте MTU.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurface
             )

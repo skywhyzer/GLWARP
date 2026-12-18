@@ -183,6 +183,27 @@ class ConfigImporterTest {
     }
 
     @Test
+    fun `rejects configs that violate AWG validation rules`() {
+        val invalidJmin = """
+            [Interface]
+            PrivateKey = cGFzc3dvcmQxMjM0NTY3ODkwMTIzNDU2Nzg5MDEyMzQ=
+            Address = 172.16.0.2/32
+            MTU = 1280
+            Jc = 6
+            Jmin = 1
+            Jmax = 50
+
+            [Peer]
+            PublicKey = bm90YXJlYWxrZXkxMjM0NTY3ODkwMTIzNDU2Nzg5MDEyMzQ=
+            Endpoint = 162.159.192.1:2408
+        """.trimIndent()
+
+        val result = ConfigImporter.importFromRaw(invalidJmin)
+        assertTrue(result.isFailure)
+        assertTrue(result.exceptionOrNull()?.message.orEmpty().contains("Jmin"))
+    }
+
+    @Test
     fun `imports AWG 3_1 conf with HeaderProtectionKey and RandomTrailers`() {
         val raw = """
             [Interface]

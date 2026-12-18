@@ -170,6 +170,41 @@ class TunnelHealthTrackerTest {
     }
 
     @Test
+    fun `auto recovery backoff uses 15 30 60 120 seconds then pauses for 10 to 15 minutes and resets`() {
+        val backoff = AutoRecoveryBackoff()
+        assertEquals(15_000L, (backoff.nextDecision(nowMillis = 1_000L) as AutoRecoveryDecision.Delay).delayMs)
+        assertEquals(30_000L, (backoff.nextDecision(nowMillis = 1_000L) as AutoRecoveryDecision.Delay).delayMs)
+        assertEquals(60_000L, (backoff.nextDecision(nowMillis = 1_000L) as AutoRecoveryDecision.Delay).delayMs)
+        assertEquals(120_000L, (backoff.nextDecision(nowMillis = 1_000L) as AutoRecoveryDecision.Delay).delayMs)
+
+        val paused = backoff.nextDecision(nowMillis = 1_000L) as AutoRecoveryDecision.Paused
+        assertTrue(paused.justStarted)
+        assertTrue(backoff.pauseDurationMs in (10 * 60_000L)..(15 * 60_000L))
+        assertEquals(1_000L + backoff.pauseDurationMs, paused.pauseUntilMillis)
+        assertTrue(backoff.isPausedAt(2_000L))
+
+        val stillPaused = backoff.nextDecision(nowMillis = 2_000L) as AutoRecoveryDecision.Paused
+        assertTrue(!stillPaused.justStarted)
+
+        // After the pause expires the ladder starts over from 15s.
+        val afterPause = backoff.nextDecision(
+            nowMillis = paused.pauseUntilMillis + 1L
+        ) as AutoRecoveryDecision.Delay
+        assertEquals(15_000L, afterPause.delayMs)
+
+        // Manual connect / network change resets the ladder immediately.
+        backoff.reset()
+        val afterReset = backoff.nextDecision(nowMillis = 3_000L) as AutoRecoveryDecision.Delay
+        assertEquals(15_000L, afterReset.delayMs)
+        assertEquals(1, afterReset.attemptNumber)
+
+        backoff.reset()
+        assertEquals("15s first after manual reset", 15_000L, backoff.delayForAttempt(1))
+        assertEquals(120_000L, backoff.delayForAttempt(4))
+        assertEquals(null, backoff.delayForAttempt(5))
+    }
+
+    @Test
     fun `proton server comparator prefers nearby european servers over low-load us servers`() {
         val usLowLoad = ProtonServer(
             id = "us1",

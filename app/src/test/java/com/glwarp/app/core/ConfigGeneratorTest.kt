@@ -232,7 +232,8 @@ class ConfigGeneratorTest {
         val original = generator.generateAmneziaWg(1, settings, warpCreds)
         val rerolled = generator.rerollEndpoint(original, settings)
 
-        assertNotEquals(original.id, rerolled.id)
+        assertEquals(original.id, rerolled.id)
+        assertEquals(original.createdAtMillis, rerolled.createdAtMillis)
         val oldEndpoint = original.content.lines().first { it.startsWith("Endpoint = ") }
         val newEndpoint = rerolled.content.lines().first { it.startsWith("Endpoint = ") }
         assertEquals("Endpoint = 162.159.192.10:2408", oldEndpoint)
@@ -339,6 +340,7 @@ class ConfigGeneratorTest {
         assertEquals(config.usedSniDomain, rerolled.usedSniDomain)
 
         val replaced = generator.replaceEndpoint(config, "162.159.195.2:908")
+        assertEquals(config.id, replaced.id)
         assertTrue(replaced.content.contains("Endpoint = 162.159.195.2:908"))
         assertEquals(config.usedSniDomain, replaced.usedSniDomain)
         assertTrue(replaced.summary.contains("162.159.195.2:908"))
@@ -408,9 +410,10 @@ class ConfigGeneratorTest {
 
     @Test
     fun `customEndpoint supports bare IPv6, bracketed IPv6, IPv6 with port, and rejects invalid input`() {
+        // IPv6 outer overhead is 48 bytes, so the 1250-byte static I1 requires MTU > 1298.
         val bareIpv6 = generator.generateAmneziaWg(
             variant = 1,
-            settings = GeneratorSettings(customEndpoint = "2001:db8::1"),
+            settings = GeneratorSettings(customEndpoint = "2001:db8::1", mtu = "1360"),
             creds = warpCreds
         )
         val bareEndpoint = bareIpv6.content.lines().first { it.startsWith("Endpoint = ") }
@@ -418,7 +421,7 @@ class ConfigGeneratorTest {
 
         val bracketedOnly = generator.generateAmneziaWg(
             variant = 1,
-            settings = GeneratorSettings(customEndpoint = "[2001:db8::1]"),
+            settings = GeneratorSettings(customEndpoint = "[2001:db8::1]", mtu = "1360"),
             creds = warpCreds
         )
         val bracketedEndpoint = bracketedOnly.content.lines().first { it.startsWith("Endpoint = ") }
@@ -426,7 +429,7 @@ class ConfigGeneratorTest {
 
         val withPort = generator.generateAmneziaWg(
             variant = 1,
-            settings = GeneratorSettings(customEndpoint = "[2001:db8::1]:2408"),
+            settings = GeneratorSettings(customEndpoint = "[2001:db8::1]:2408", mtu = "1360"),
             creds = warpCreds
         )
         assertTrue(withPort.content.contains("Endpoint = [2001:db8::1]:2408"))
@@ -576,7 +579,7 @@ class ConfigGeneratorTest {
         assertTrue(enhancedConfig.content.contains("RejectAfterTime = 165-195"))
         assertTrue(enhancedConfig.content.contains("KeepaliveTimeout = 8-15"))
         assertTrue(enhancedConfig.content.contains("MaxHandshakeAttempts = 18-24"))
-        assertTrue(enhancedConfig.content.contains("DisableCookies = 1"))
+        assertFalse(enhancedConfig.content.contains("DisableCookies"))
         assertTrue(enhancedConfig.content.contains("PersistentKeepalive = 20-30"))
         assertFalse(enhancedConfig.content.contains("HeaderProtectionKey"))
         assertFalse(enhancedConfig.content.contains("RandomTrailers"))
@@ -683,7 +686,9 @@ class ConfigGeneratorTest {
         assertTrue(v3.content.contains(ConfigGenerator.AWG_V3_I2))
 
         val rerolled = generator.rerollSni(v3)
-        assertNotEquals(v3.id, rerolled.id)
+        assertEquals(v3.id, rerolled.id)
+        assertEquals(v3.createdAtMillis, rerolled.createdAtMillis)
+        assertNotEquals(v3.content, rerolled.content)
         assertFalse(rerolled.content.contains(ConfigGenerator.AWG_V3_I2))
         assertTrue(rerolled.usedSniDomain in ConfigGenerator.neutralRuDomains)
         assertEquals(rerolled.usedSniDomain, QuicMaskGenerator.extractSniFromConfig(rerolled.content))
@@ -785,10 +790,103 @@ class ConfigGeneratorTest {
             settings = GeneratorSettings(),
             preferredSubnets = subnets
         )
+        assertNotNull(endpoint)
         assertTrue(
             "Expected endpoint in 188.114.* or 8.39.*, got $endpoint",
-            endpoint.startsWith("188.114.") || endpoint.startsWith("8.39.")
+            endpoint!!.startsWith("188.114.") || endpoint.startsWith("8.39.")
         )
+    }
+
+    @Test
+    fun `JunkPreset MINIMAL uses valid Jmin and generates a valid config`() {
+        assertEquals(3, JunkPreset.MINIMAL.jc)
+        assertTrue(JunkPreset.MINIMAL.jmin >= 8)
+        assertEquals(30, JunkPreset.MINIMAL.jmax)
+        assertTrue(JunkPreset.MINIMAL.label.contains("3/8/30"))
+
+        val generated = generator.generateAmneziaWg(
+            variant = 2,
+            settings = GeneratorSettings(junkPreset = JunkPreset.MINIMAL),
+            creds = warpCreds
+        )
+        assertTrue(generated.content.contains("Jc = 3"))
+        assertTrue(generated.content.contains("Jmin = 8"))
+        assertTrue(generated.content.contains("Jmax = 30"))
+    }
+
+    @Test
+    fun `selectQuicSniDomain never returns blocked domains and resets exhausted temporary cooldown`() {
+        val blocked = listOf(
+            "youtube.com",
+            "chatgpt.com",
+            "openai.com",
+            "claude.ai",
+            "claude.com",
+            "grok.com",
+            "vimeo.com",
+            "hcaptcha.com",
+            "deepseek.com",
+            "4pda.to"
+        )
+        blocked.forEach { domain ->
+            val picked = generator.selectQuicSniDomain(preferredSni = domain)
+            assertNotNull(picked)
+            assertNotEquals(domain, picked)
+        }
+
+        // Excluding every clean candidate must clear temporary cooldown instead of returning null
+        // or a blocked domain.
+        val everyAllowed = (ConfigGenerator.neutralRuDomains + ConfigGenerator.priorityCloudflareDomains).toSet()
+        val pickedAfterCooldown = generator.selectQuicSniDomain(excludeDomains = everyAllowed)
+        assertNotNull(pickedAfterCooldown)
+        assertTrue(
+            pickedAfterCooldown in ConfigGenerator.neutralRuDomains ||
+                pickedAfterCooldown in ConfigGenerator.priorityCloudflareDomains
+        )
+        assertFalse(pickedAfterCooldown in blocked)
+
+        // If every pool entry is blocked there is truly no valid candidate.
+        assertNull(
+            generator.selectQuicSniDomain(
+                ruDomains = listOf("youtube.com"),
+                cfDomains = listOf("chatgpt.com")
+            )
+        )
+
+        // A blocked custom I1 domain must not be emitted either.
+        val customBlocked = generator.generateAmneziaWg(
+            variant = 2,
+            settings = GeneratorSettings(
+                customI1Enabled = true,
+                customI1Domain = "youtube.com"
+            ),
+            creds = warpCreds
+        )
+        assertNotEquals("youtube.com", customBlocked.usedSniDomain)
+        assertTrue(customBlocked.usedSniDomain in ConfigGenerator.wiresockDomains)
+    }
+
+    @Test
+    fun `generateEndpoint never returns hard-excluded endpoint and clears temporary failures`() {
+        val host = "162.159.192.1"
+        val settings = GeneratorSettings(customEndpoint = host)
+        val allEndpoints = ConfigGenerator.ports.map { "$host:$it" }.toSet()
+
+        // Temporary failures only: reset cooldown and pick a valid candidate.
+        val afterTemp = generator.generateEndpoint(
+            settings = settings,
+            endpointMemory = EndpointMemorySnapshot(recentlyFailedEndpoints = allEndpoints)
+        )
+        assertNotNull(afterTemp)
+        assertTrue(afterTemp!!.substringAfterLast(':').toInt() in ConfigGenerator.ports)
+
+        // Explicit/hard exclusions: never return them, return null if nothing remains.
+        val afterHard = generator.generateEndpoint(
+            settings = settings,
+            excludeEndpoints = allEndpoints,
+            endpointMemory = EndpointMemorySnapshot(recentlyFailedEndpoints = allEndpoints)
+        )
+        assertNull(afterHard)
     }
 
     @Test

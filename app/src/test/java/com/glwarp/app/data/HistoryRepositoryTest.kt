@@ -68,6 +68,54 @@ class HistoryRepositoryTest {
     }
 
     @Test
+    fun `update replaces profile in place without spawning duplicates or reordering`() = runTest {
+        val file = File(tempFolder.root, "history.json")
+        val repo = HistoryRepository(file)
+        repo.awaitLoaded()
+
+        val first = GeneratedConfig(
+            id = "id-1",
+            fileName = "first.conf",
+            content = "SNI = old",
+            target = GeneratorTarget.AWG_V2,
+            createdAtMillis = 1000L,
+            summary = "first",
+            usedSniDomain = "dnevnik.ru"
+        )
+        val second = GeneratedConfig(
+            id = "id-2",
+            fileName = "second.conf",
+            content = "SNI = second",
+            target = GeneratorTarget.AWG_V2,
+            createdAtMillis = 2000L,
+            summary = "second",
+            usedSniDomain = "ozon.ru"
+        )
+        repo.add(first)
+        repo.add(second)
+        repo.awaitIdleForTest()
+
+        val updatedFirst = first.copy(
+            content = "SNI = new",
+            summary = "first • SNI: new.ru",
+            usedSniDomain = "new.ru"
+        )
+        repo.update(updatedFirst)
+        repo.awaitIdleForTest()
+
+        assertEquals(listOf("id-2", "id-1"), repo.history.value.map { it.id })
+        assertEquals(2, repo.history.value.size)
+        assertEquals("SNI = new", repo.history.value[1].content)
+        assertEquals("new.ru", repo.history.value[1].usedSniDomain)
+        assertEquals(1000L, repo.history.value[1].createdAtMillis)
+
+        val reloaded = HistoryRepository(file)
+        reloaded.awaitLoaded()
+        assertEquals(2, reloaded.history.value.size)
+        assertEquals("SNI = new", reloaded.history.value[1].content)
+    }
+
+    @Test
     fun `legacy history without country metadata loads and resolves display title`() = runTest {
         val file = File(tempFolder.root, "history.json")
         file.writeText(

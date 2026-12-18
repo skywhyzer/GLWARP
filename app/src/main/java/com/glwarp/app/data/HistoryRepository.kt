@@ -87,6 +87,24 @@ class HistoryRepository internal constructor(
         }
     }
 
+    /**
+     * Replaces an existing profile in place (same id, same history position) so mutating a
+     * concrete config (SNI/endpoint rotation) does not spawn duplicate profiles. Falls back to
+     * [add] when the profile is not present yet.
+     */
+    fun update(config: GeneratedConfig) {
+        synchronized(lock) {
+            val index = _history.value.indexOfFirst { it.id == config.id }
+            if (index < 0) {
+                add(config)
+                return
+            }
+            val updated = _history.value.toMutableList().apply { set(index, config) }
+            _history.value = updated
+            scheduleSave()
+        }
+    }
+
     fun remove(id: String) {
         synchronized(lock) {
             if (!initialLoadCompleted) {

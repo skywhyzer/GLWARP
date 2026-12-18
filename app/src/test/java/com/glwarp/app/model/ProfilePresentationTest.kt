@@ -69,7 +69,27 @@ class ProfilePresentationTest {
             provider = VpnProvider.CLOUDFLARE_WARP
         )
         assertEquals("NL", warp.resolvedCountryCode())
-        assertEquals("🇳🇱 Нидерланды", warp.displayTitle())
+        assertEquals("☁️ Cloudflare WARP · Нидерланды", warp.displayTitle())
+    }
+
+    @Test
+    fun `warp profile uses cloud icon instead of flag emoji`() {
+        val defaultWarp = config(
+            fileName = "WARPv2_13.conf",
+            summary = "AWG 3.1 • Стандартный",
+            provider = VpnProvider.CLOUDFLARE_WARP
+        )
+        assertEquals("☁️ Cloudflare WARP · Стандартный", defaultWarp.displayTitle())
+
+        val locatedWarp = config(
+            fileName = "WARPv2_55.conf",
+            summary = "AWG 3.1 • Стандартный",
+            provider = VpnProvider.CLOUDFLARE_WARP,
+            countryCode = "NL",
+            city = "Amsterdam"
+        )
+        assertEquals("☁️ Cloudflare WARP · Нидерланды · Амстердам", locatedWarp.displayTitle())
+        assertEquals(false, locatedWarp.displayTitle().contains("🇳🇱"))
     }
 
     @Test

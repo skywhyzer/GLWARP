@@ -128,8 +128,12 @@ class GlwarpVpnManagerTest {
 
     @Test
     fun `max recoveries and stall timeouts are conservative for Proton`() {
-        assertEquals(2 + 2, GlwarpVpnManager.maxRecoveriesForProvider(VpnProvider.PROTON_VPN, 2))
-        assertEquals(2 + 1, GlwarpVpnManager.maxRecoveriesForProvider(VpnProvider.CLOUDFLARE_WARP, 1))
+        assertEquals(5, GlwarpVpnManager.maxRecoveriesForProvider(VpnProvider.PROTON_VPN, 2))
+        assertEquals(5, GlwarpVpnManager.maxRecoveriesForProvider(VpnProvider.PROTON_VPN, 1))
+        assertEquals(
+            GlwarpVpnManager.SAME_SERVER_MAX_ROTATIONS + 1,
+            GlwarpVpnManager.maxRecoveriesForProvider(VpnProvider.CLOUDFLARE_WARP, 1)
+        )
         assertEquals(8_000L, GlwarpVpnManager.handshakeStallTimeoutMsForProvider(VpnProvider.PROTON_VPN))
         assertEquals(7_000L, GlwarpVpnManager.handshakeStallTimeoutMsForProvider(VpnProvider.CLOUDFLARE_WARP))
         assertEquals(30_000L, GlwarpVpnManager.rxStallTimeoutMsForProvider(VpnProvider.PROTON_VPN))
@@ -244,5 +248,44 @@ class GlwarpVpnManagerTest {
         assertTrue(second in 20_000..60_000)
         assertNotEquals(first, second)
         assertNotEquals(first, GlwarpVpnManager.nextProtonLocalPort(first, 1))
+    }
+
+    @Test
+    fun `WARP recovery rotates local ListenPort first and only then rotates SNI`() {
+        val base = protonConfig("188.114.97.8:2408")
+            .replace("ContentPaddingAddition = 16-64\n", "")
+        val seenPorts = mutableSetOf<Int>()
+        var currentPort: Int? = null
+        for (attempt in 1..GlwarpVpnManager.WARP_MAX_LOCAL_PORT_ATTEMPTS) {
+            val mutation = GlwarpVpnManager.buildWarpRecoveryMutation(
+                baseConfigText = base,
+                currentSni = "dnevnik.ru",
+                currentLocalPort = currentPort,
+                attempt = attempt
+            )
+            assertFalse(mutation.rotatedSni)
+            assertEquals("dnevnik.ru", mutation.sni)
+            assertTrue(mutation.localPort in 20_000..60_000)
+            assertTrue(mutation.localPort !in seenPorts)
+            seenPorts += mutation.localPort
+            currentPort = mutation.localPort
+            assertEquals(mutation.localPort, AwgConfigSanitizer.extractListenPort(mutation.configText))
+            assertEquals("188.114.97.8:2408", AwgConfigSanitizer.extractEndpoint(mutation.configText))
+        }
+
+        val sniMutation = GlwarpVpnManager.buildWarpRecoveryMutation(
+            baseConfigText = base,
+            currentSni = "dnevnik.ru",
+            currentLocalPort = currentPort,
+            attempt = GlwarpVpnManager.WARP_MAX_LOCAL_PORT_ATTEMPTS + 1
+        )
+        assertTrue(sniMutation.rotatedSni)
+        assertNotEquals("dnevnik.ru", sniMutation.sni)
+        assertTrue(sniMutation.sni in GlwarpVpnManager.RECOVERY_SNI_DOMAINS)
+        assertEquals("188.114.97.8:2408", AwgConfigSanitizer.extractEndpoint(sniMutation.configText))
+        assertTrue(sniMutation.localPort in 20_000..60_000)
+        assertTrue(sniMutation.localPort !in seenPorts)
+        assertEquals(sniMutation.localPort, AwgConfigSanitizer.extractListenPort(sniMutation.configText))
+        Config.parse(BufferedReader(StringReader(sniMutation.configText)))
     }
 }

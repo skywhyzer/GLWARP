@@ -203,7 +203,7 @@ enum class JunkPreset(
     BALANCED("bal", "Декабрь (16/40/70)", 16, 40, 70),
     HEAVY("heavy", "Большой (120/25/1000)", 120, 25, 1000),
     LIGHT("light", "МГТС/МТС (5/40/70)", 5, 40, 70),
-    MINIMAL("min", "Мин (3/1/3)", 3, 1, 3),
+    MINIMAL("min", "Мин (3/8/30)", 3, 8, 30),
     NONE("none", "Без мусора (0)", 0, 0, 0),
     CUSTOM("custom", "Свой", 6, 10, 50);
 
@@ -280,8 +280,12 @@ data class GeneratorSettings(
     val resolvedMtu: Int
         get() = mtu.trim().toIntOrNull()?.takeIf { it > 0 } ?: 1280
 
+    /** Worst-case outer IP/UDP overhead used for the settings-screen MTU warning. */
+    val junkMtuOverheadBytes: Int
+        get() = if (ipv6Enabled) 48 else 28
+
     val hasJunkMtuConflict: Boolean
-        get() = effectiveJmax >= resolvedMtu
+        get() = effectiveJmax + junkMtuOverheadBytes >= resolvedMtu
 
     val isAwg3Enabled: Boolean
         get() = awg3Mode != Awg3Mode.OFF
@@ -318,11 +322,15 @@ data class GeneratorSettings(
     val effectiveMaxHandshakeAttempts: String?
         get() = if (awg3Mode == Awg3Mode.ENHANCED) "18-24" else null
 
+    /**
+     * DisableCookies breaks WARP/Proton handshakes locally for no DPI benefit, so it stays off for
+     * every preset and is only emitted as an explicit experimental CUSTOM toggle (WARP only;
+     * Proton never emits it).
+     */
     val effectiveDisableCookies: Boolean
         get() = when (awg3Mode) {
-            Awg3Mode.ENHANCED -> true
+            Awg3Mode.OFF, Awg3Mode.STANDARD, Awg3Mode.ENHANCED -> false
             Awg3Mode.CUSTOM -> customDisableCookies
-            Awg3Mode.OFF, Awg3Mode.STANDARD -> false
         }
 
     companion object {

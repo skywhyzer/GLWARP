@@ -203,10 +203,7 @@ fun ConnectScreen(
         }
 
         val recoveryStep = vpnStatus.recoveryStepText
-        if (!recoveryStep.isNullOrBlank() &&
-            (vpnStatus.verificationState == TunnelVerificationState.RECOVERING ||
-                vpnStatus.verificationState == TunnelVerificationState.CHECKING)
-        ) {
+        if (!recoveryStep.isNullOrBlank()) {
             RecoveryStepRow(text = recoveryStep)
         }
 
@@ -1910,7 +1907,7 @@ private fun junkPresetPickerSubtitle(preset: JunkPreset): String = when (preset)
     JunkPreset.BALANCED -> "Усиленный пресет 16/40/70"
     JunkPreset.HEAVY -> "Максимальная плотность 120/25/1000"
     JunkPreset.LIGHT -> "Подобран для МГТС и МТС"
-    JunkPreset.MINIMAL -> "Минимум мусора — быстрый старт"
+    JunkPreset.MINIMAL -> "Минимум мусора (3/8/30) — быстрый старт"
     JunkPreset.NONE -> "Без мусора (Jc = 0)"
     JunkPreset.CUSTOM -> "Ручные Jc / Jmin / Jmax в настройках"
 }

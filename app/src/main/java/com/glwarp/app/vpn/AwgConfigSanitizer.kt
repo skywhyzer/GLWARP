@@ -283,6 +283,51 @@ object AwgConfigSanitizer {
         return port
     }
 
+    /**
+     * Rewrites `Jc`, `Jmin`, and `Jmax` inside the `[Interface]` section in place, preserving
+     * keys, Endpoint, SNI/I1, AWG 3.1 parameters, MTU, split tunneling lines, and line endings.
+     * Missing junk keys are inserted right after `[Interface]`.
+     */
+    fun applyJunkParameters(rawConfig: String, jc: Int, jmin: Int, jmax: Int): String {
+        val lineSeparator = if (rawConfig.contains("\r\n")) "\r\n" else "\n"
+        val lines = rawConfig.split("\n").map { it.removeSuffix("\r") }.toMutableList()
+        val replacements = linkedMapOf(
+            "jc" to ("Jc" to jc),
+            "jmin" to ("Jmin" to jmin),
+            "jmax" to ("Jmax" to jmax)
+        )
+        val replacedKeys = mutableSetOf<String>()
+        var inInterface = false
+        var interfaceHeaderIndex = -1
+
+        for (index in lines.indices) {
+            val trimmed = lines[index].trim()
+            if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+                inInterface = trimmed.equals("[Interface]", ignoreCase = true)
+                if (inInterface && interfaceHeaderIndex < 0) interfaceHeaderIndex = index
+                continue
+            }
+            if (!inInterface || trimmed.isEmpty() || trimmed.startsWith("#") || trimmed.startsWith(";")) {
+                continue
+            }
+            val eqIndex = trimmed.indexOf('=')
+            if (eqIndex <= 0) continue
+            val key = trimmed.substring(0, eqIndex).trim().lowercase()
+            val replacement = replacements[key] ?: continue
+            lines[index] = "${replacement.first} = ${replacement.second}"
+            replacedKeys += key
+        }
+
+        val missing = replacements.filterKeys { it !in replacedKeys }
+        if (missing.isNotEmpty()) {
+            val insertAt = if (interfaceHeaderIndex >= 0) interfaceHeaderIndex + 1 else lines.size
+            missing.values.forEachIndexed { offset, (key, value) ->
+                lines.add(insertAt + offset, "$key = $value")
+            }
+        }
+        return lines.joinToString(lineSeparator)
+    }
+
     fun replacePrivateKey(rawConfig: String, newPrivateKey: String): String {
         val cleanKey = newPrivateKey.trim()
         if (cleanKey.isEmpty()) return rawConfig

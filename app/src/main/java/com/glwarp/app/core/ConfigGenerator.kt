@@ -47,6 +47,7 @@ class ConfigGenerator(
 
         val randomNumber = random.nextInt(10, 100)
         val endpoint = generateEndpoint(settings, endpointMemory)
+            ?: throw IllegalStateException("Не удалось подобрать допустимый Endpoint для выбранного сервера")
         val (i1Value, selectedSni) = resolveI1Value(
             variant = variant,
             settings = settings,
@@ -90,6 +91,7 @@ class ConfigGenerator(
         val target = variantToTarget(variant)
         val fileName = buildConfigFilename("WARPv$variant", randomNumber, settings)
         val awgLabel = if (settings.isAwg3Enabled) "AWG 3.1" else "AWG 2.0"
+        AwgConfigValidator.validateOrThrow(content)
         return GeneratedConfig(
             id = UUID.randomUUID().toString(),
             fileName = fileName,
@@ -196,6 +198,7 @@ class ConfigGenerator(
             if (serverLabel.isNotEmpty()) append(" • $serverLabel")
         }
 
+        AwgConfigValidator.validateOrThrow(content)
         return GeneratedConfig(
             id = UUID.randomUUID().toString(),
             fileName = fileName,
@@ -226,9 +229,13 @@ class ConfigGenerator(
         preferFreshSni: Boolean,
         preferRuSni: Boolean
     ): Pair<String, String?> {
-        val hasCustomI1 = settings.customI1Enabled && settings.customI1Domain.isNotBlank()
+        val customDomain = settings.customI1Domain.trim()
+        val blockedLower = BLOCKED_SNI_DOMAINS.mapTo(HashSet()) { it.lowercase(Locale.US) }
+        val hasCustomI1 = settings.customI1Enabled &&
+            customDomain.isNotBlank() &&
+            customDomain.lowercase(Locale.US) !in blockedLower
         val selectedSni: String? = when {
-            hasCustomI1 -> settings.customI1Domain.trim()
+            hasCustomI1 -> customDomain
             variant == 2 || variant == 4 -> {
                 val effectivePreferred = if (preferFreshSni) null else endpointMemory.preferredSni
                 val preferRu = preferRuSni || endpointMemory.networkBucket == NetworkBucket.MOBILE
@@ -236,7 +243,7 @@ class ConfigGenerator(
                     preferredSni = effectivePreferred,
                     excludeDomains = endpointMemory.recentlyFailedSni,
                     preferRuDomains = preferRu
-                )
+                ) ?: throw IllegalStateException("Нет допустимого SNI-домена: все кандидаты заблокированы")
             }
             else -> null
         }
@@ -300,35 +307,64 @@ class ConfigGenerator(
     internal fun selectQuicSniDomain(
         preferredSni: String? = null,
         excludeDomains: Set<String> = emptySet(),
-        preferRuDomains: Boolean = false
-    ): String {
-        val excludedLower = buildSet {
-            addAll(BLOCKED_SNI_DOMAINS)
-            excludeDomains.forEach { domain ->
-                val clean = domain.trim().lowercase(Locale.US)
-                if (clean.isNotEmpty()) add(clean)
-            }
+        preferRuDomains: Boolean = false,
+        ruDomains: List<String> = neutralRuDomains,
+        cfDomains: List<String> = priorityCloudflareDomains
+    ): String? {
+        val blockedLower = BLOCKED_SNI_DOMAINS.mapTo(HashSet()) { it.trim().lowercase(Locale.US) }
+
+        fun isAllowed(domain: String): Boolean {
+            val clean = domain.trim().lowercase(Locale.US)
+            return clean.isNotEmpty() && clean !in blockedLower
         }
+
+        val cleanRu = ruDomains.map { it.trim() }.filter(::isAllowed).distinctBy { it.lowercase(Locale.US) }
+        val cleanCf = cfDomains.map { it.trim() }.filter(::isAllowed).distinctBy { it.lowercase(Locale.US) }
+        if (cleanRu.isEmpty() && cleanCf.isEmpty()) return null
+
+        val temporaryExcluded = excludeDomains
+            .map { it.trim().lowercase(Locale.US) }
+            .filter { it.isNotEmpty() }
+            .toSet()
+
         val preferred = preferredSni?.trim()?.takeIf {
-            it.isNotBlank() && it.lowercase(Locale.US) !in excludedLower
+            it.isNotBlank() &&
+                it.lowercase(Locale.US) !in blockedLower &&
+                it.lowercase(Locale.US) !in temporaryExcluded
         }
         if (preferred != null) return preferred
 
-        val availableRu = neutralRuDomains.filter { it.lowercase(Locale.US) !in excludedLower }
-        val availableCf = priorityCloudflareDomains.filter { it.lowercase(Locale.US) !in excludedLower }
+        var availableRu = cleanRu.filter { it.lowercase(Locale.US) !in temporaryExcluded }
+        var availableCf = cleanCf.filter { it.lowercase(Locale.US) !in temporaryExcluded }
+
+        // Temporary cooldown/failed history must never dead-lock selection. Once every clean
+        // candidate is temporarily excluded, drop that temporary history and pick from the clean
+        // pools (BLOCKED_SNI_DOMAINS still filters them in cleanRu/cleanCf above).
+        if (availableRu.isEmpty() && availableCf.isEmpty()) {
+            availableRu = cleanRu
+            availableCf = cleanCf
+        }
 
         if (preferRuDomains) {
             return when {
                 availableRu.isNotEmpty() -> availableRu.random(random)
                 availableCf.isNotEmpty() -> availableCf.random(random)
-                else -> neutralRuDomains.random(random)
+                cleanRu.isNotEmpty() -> cleanRu.random(random)
+                cleanCf.isNotEmpty() -> cleanCf.random(random)
+                else -> null
             }
         }
 
         return if (availableRu.isNotEmpty() && (availableCf.isEmpty() || random.nextInt(100) < 70)) {
             availableRu.random(random)
         } else {
-            availableCf.ifEmpty { neutralRuDomains }.random(random)
+            when {
+                availableCf.isNotEmpty() -> availableCf.random(random)
+                availableRu.isNotEmpty() -> availableRu.random(random)
+                cleanRu.isNotEmpty() -> cleanRu.random(random)
+                cleanCf.isNotEmpty() -> cleanCf.random(random)
+                else -> null
+            }
         }
     }
 
@@ -421,32 +457,34 @@ class ConfigGenerator(
             addAll(excludeEndpoints)
             if (currentEndpoint != null) add(currentEndpoint)
         }
+        val hardExcluded = effectiveExclusions.cleanEndpointSet()
+        val tempExcluded = endpointMemory.recentlyFailedEndpoints.cleanEndpointSet()
         val newEndpoint = if (settings.customEndpoint.isNotBlank()) {
             val host = parseCustomEndpoint(settings.customEndpoint).formattedHost
             val verifiedMatch = endpointMemory.verifiedEndpoints.firstOrNull {
                 extractHost(it).equals(host, ignoreCase = true) &&
-                    it !in effectiveExclusions &&
-                    it !in endpointMemory.recentlyFailedEndpoints
+                    it !in hardExcluded &&
+                    it !in tempExcluded
+            } ?: endpointMemory.verifiedEndpoints.firstOrNull {
+                extractHost(it).equals(host, ignoreCase = true) && it !in hardExcluded
             }
             if (verifiedMatch != null) {
                 verifiedMatch
             } else {
                 val candidatePorts = ports.filter { port ->
                     val candidate = "$host:$port"
-                    candidate !in effectiveExclusions &&
-                        candidate !in endpointMemory.recentlyFailedEndpoints
+                    candidate !in hardExcluded && candidate !in tempExcluded
                 }.ifEmpty {
-                    val currentPort = extractPort(currentEndpoint)
-                    if (currentPort != null && ports.size > 1) {
-                        ports.filter { it != currentPort }
-                    } else {
-                        ports
-                    }
+                    ports.filter { port -> "$host:$port" !in hardExcluded }
+                }
+                if (candidatePorts.isEmpty()) {
+                    throw IllegalStateException("Не удалось подобрать допустимый Endpoint: все кандидаты исключены")
                 }
                 "$host:${candidatePorts.random(random)}"
             }
         } else {
             generateEndpoint(settings, endpointMemory, effectiveExclusions)
+                ?: throw IllegalStateException("Не удалось подобрать допустимый Endpoint: все кандидаты исключены")
         }
 
         return replaceEndpoint(config, newEndpoint)
@@ -465,9 +503,7 @@ class ConfigGenerator(
             "${config.content.trimEnd()}\nEndpoint = $cleanEndpoint"
         }
         return config.copy(
-            id = UUID.randomUUID().toString(),
             content = updatedContent,
-            createdAtMillis = System.currentTimeMillis(),
             summary = "${config.target.displayTitle} • $cleanEndpoint"
         )
     }
@@ -484,7 +520,11 @@ class ConfigGenerator(
         explicitDomain: String? = null
     ): GeneratedConfig {
         val currentSni = config.resolveSniDomain()
-        val newSni = explicitDomain?.trim()?.takeIf { it.isNotBlank() }
+        val allowedExplicit = explicitDomain?.trim()?.takeIf { domain ->
+            domain.isNotBlank() &&
+                domain.lowercase(Locale.US) !in BLOCKED_SNI_DOMAINS.map { it.lowercase(Locale.US) }
+        }
+        val newSni = allowedExplicit
             ?: selectQuicSniDomain(
                 preferredSni = null,
                 excludeDomains = buildSet {
@@ -494,6 +534,7 @@ class ConfigGenerator(
                 },
                 preferRuDomains = true
             )
+            ?: throw IllegalStateException("Нет допустимого SNI-домена: все кандидаты заблокированы")
         val newI1Line = QuicMaskGenerator.generateI1Line(newSni)
         val contentWithoutSipI2 = removeExactLine(config.content, AWG_V3_I2)
         val updatedContent = if (I1_LINE_REGEX.containsMatchIn(contentWithoutSipI2)) {
@@ -512,9 +553,7 @@ class ConfigGenerator(
             }
         }
         return config.copy(
-            id = UUID.randomUUID().toString(),
             content = updatedContent,
-            createdAtMillis = System.currentTimeMillis(),
             summary = summary,
             usedSniDomain = newSni
         )
@@ -531,39 +570,51 @@ class ConfigGenerator(
         count: Int = 6
     ): List<String> {
         if (count <= 0) return emptyList()
-        val excludedLower = buildSet {
-            addAll(BLOCKED_SNI_DOMAINS)
-            endpointMemory.recentlyFailedSni.forEach { add(it.trim().lowercase(Locale.US)) }
-            currentSni?.trim()?.takeIf { it.isNotBlank() }?.let { add(it.lowercase(Locale.US)) }
-        }
-        val candidates = LinkedHashSet<String>()
-
-        endpointMemory.preferredSni?.trim()
-            ?.takeIf { it.isNotBlank() && it.lowercase(Locale.US) !in excludedLower }
-            ?.let { candidates.add(it) }
-
-        val remainingTopRu = TOP_RU_SNI_DOMAINS.filter { it.lowercase(Locale.US) !in excludedLower }
-        for (domain in remainingTopRu) {
-            if (candidates.size >= count) break
-            candidates.add(domain)
-        }
-
-        val otherRu = neutralRuDomains
-            .filter { it !in TOP_RU_SNI_DOMAINS && it.lowercase(Locale.US) !in excludedLower }
-            .shuffled(random)
-        for (domain in otherRu) {
-            if (candidates.size >= count) break
-            candidates.add(domain)
-        }
-
-        for (domain in priorityCloudflareDomains.shuffled(random)) {
-            if (candidates.size >= count) break
-            if (domain.lowercase(Locale.US) !in excludedLower) {
-                candidates.add(domain)
+        fun buildCandidates(ignoreTemporaryFailures: Boolean): LinkedHashSet<String> {
+            val excludedLower = buildSet {
+                addAll(BLOCKED_SNI_DOMAINS.map { it.lowercase(Locale.US) })
+                if (!ignoreTemporaryFailures) {
+                    endpointMemory.recentlyFailedSni.forEach { add(it.trim().lowercase(Locale.US)) }
+                }
+                currentSni?.trim()?.takeIf { it.isNotBlank() }?.let { add(it.lowercase(Locale.US)) }
             }
+            val result = LinkedHashSet<String>()
+
+            endpointMemory.preferredSni?.trim()
+                ?.takeIf { it.isNotBlank() && it.lowercase(Locale.US) !in excludedLower }
+                ?.let { result.add(it) }
+
+            val remainingTopRu = TOP_RU_SNI_DOMAINS.filter { it.lowercase(Locale.US) !in excludedLower }
+            for (domain in remainingTopRu) {
+                if (result.size >= count) break
+                result.add(domain)
+            }
+
+            val otherRu = neutralRuDomains
+                .filter { it !in TOP_RU_SNI_DOMAINS && it.lowercase(Locale.US) !in excludedLower }
+                .shuffled(random)
+            for (domain in otherRu) {
+                if (result.size >= count) break
+                result.add(domain)
+            }
+
+            for (domain in priorityCloudflareDomains.shuffled(random)) {
+                if (result.size >= count) break
+                if (domain.lowercase(Locale.US) !in excludedLower) {
+                    result.add(domain)
+                }
+            }
+            return result
         }
 
-        return candidates.take(count).toList()
+        val candidates = buildCandidates(ignoreTemporaryFailures = false)
+        val finalCandidates = if (candidates.isEmpty()) {
+            // Drop only temporary failed history; blocked domains remain excluded.
+            buildCandidates(ignoreTemporaryFailures = true)
+        } else {
+            candidates
+        }
+        return finalCandidates.take(count).toList()
     }
 
     private fun removeExactLine(content: String, exactLine: String): String {
@@ -709,56 +760,80 @@ class ConfigGenerator(
         settings: GeneratorSettings,
         endpointMemory: EndpointMemorySnapshot = EndpointMemorySnapshot(),
         excludeEndpoints: Set<String> = emptySet()
-    ): String {
+    ): String? {
+        val hardExcluded = excludeEndpoints.cleanEndpointSet()
+        val tempExcluded = endpointMemory.recentlyFailedEndpoints.cleanEndpointSet()
         val custom = settings.customEndpoint.trim()
         if (custom.isNotEmpty()) {
             val parsed = parseCustomEndpoint(custom)
             if (parsed.port != null) {
-                return "${parsed.formattedHost}:${parsed.port}"
+                val fixed = "${parsed.formattedHost}:${parsed.port}"
+                return fixed.takeIf { it !in hardExcluded && it !in tempExcluded }
+                    ?: fixed.takeIf { it !in hardExcluded }
             }
 
             val verifiedCustom = endpointMemory.verifiedEndpoints.firstOrNull {
-                extractHost(it).equals(parsed.formattedHost, ignoreCase = true) &&
-                    it !in excludeEndpoints &&
-                    it !in endpointMemory.recentlyFailedEndpoints
+                val candidate = it.trim()
+                extractHost(candidate).equals(parsed.formattedHost, ignoreCase = true) &&
+                    candidate !in hardExcluded &&
+                    candidate !in tempExcluded
+            } ?: endpointMemory.verifiedEndpoints.firstOrNull {
+                val candidate = it.trim()
+                extractHost(candidate).equals(parsed.formattedHost, ignoreCase = true) &&
+                    candidate !in hardExcluded
             }
-            if (verifiedCustom != null) return verifiedCustom
+            if (verifiedCustom != null) return verifiedCustom.trim()
 
             val availablePorts = ports.filter { port ->
                 val candidate = "${parsed.formattedHost}:$port"
-                candidate !in excludeEndpoints && candidate !in endpointMemory.recentlyFailedEndpoints
-            }.ifEmpty { ports }
+                candidate !in hardExcluded && candidate !in tempExcluded
+            }.ifEmpty {
+                ports.filter { port -> "${parsed.formattedHost}:$port" !in hardExcluded }
+            }
+            if (availablePorts.isEmpty()) return null
             return "${parsed.formattedHost}:${availablePorts.random(random)}"
         }
 
         val verified = endpointMemory.verifiedEndpoints.firstOrNull {
-            endpointMatchesServer(it, settings.server) &&
-                it !in excludeEndpoints &&
-                it !in endpointMemory.recentlyFailedEndpoints
+            val candidate = it.trim()
+            endpointMatchesServer(candidate, settings.server) &&
+                candidate !in hardExcluded &&
+                candidate !in tempExcluded
+        } ?: endpointMemory.verifiedEndpoints.firstOrNull {
+            val candidate = it.trim()
+            endpointMatchesServer(candidate, settings.server) && candidate !in hardExcluded
         }
-        if (verified != null) return verified
+        if (verified != null) return verified.trim()
 
-        var candidate = generateRandomEndpoint(settings.server)
-        repeat(24) {
-            if (candidate !in excludeEndpoints && candidate !in endpointMemory.recentlyFailedEndpoints) {
-                return candidate
-            }
-            candidate = generateRandomEndpoint(settings.server)
+        var tempCandidate: String? = null
+        repeat(48) {
+            val candidate = generateRandomEndpoint(settings.server)
+            if (candidate in hardExcluded) return@repeat
+            if (candidate !in tempExcluded) return candidate
+            if (tempCandidate == null) tempCandidate = candidate
         }
-        return candidate
+        if (tempCandidate != null) return tempCandidate
+
+        if (settings.server != ServerOption.DEFAULT) {
+            val host = settings.server.host ?: "pl.llimonix.pw"
+            val cleanPorts = ports.filter { port -> "$host:$port" !in hardExcluded }
+            if (cleanPorts.isNotEmpty()) return "$host:${cleanPorts.random(random)}"
+            return null
+        }
+        return null
     }
 
     /**
      * Picks an endpoint from [preferredSubnets] (e.g. `188.114.`, `8.39.`) when using
      * [ServerOption.DEFAULT], prioritizing [resilientLtePorts] and avoiding [excludeEndpoints]
-     * and recently failed endpoints.
+     * and recently failed endpoints. Returns `null` instead of returning an excluded endpoint.
      */
     fun generateEndpointForSubnets(
         settings: GeneratorSettings,
         preferredSubnets: List<String>,
         endpointMemory: EndpointMemorySnapshot = EndpointMemorySnapshot(),
         excludeEndpoints: Set<String> = emptySet()
-    ): String {
+    ): String? {
         if (settings.server != ServerOption.DEFAULT || preferredSubnets.isEmpty()) {
             return generateEndpoint(settings, endpointMemory, excludeEndpoints)
         }
@@ -769,48 +844,65 @@ class ConfigGenerator(
             return generateEndpoint(settings, endpointMemory, excludeEndpoints)
         }
 
-        val excluded = excludeEndpoints + endpointMemory.recentlyFailedEndpoints
+        val hardExcluded = excludeEndpoints.cleanEndpointSet()
+        val tempExcluded = endpointMemory.recentlyFailedEndpoints.cleanEndpointSet()
         val shuffledPrefixes = matchingPrefixes.shuffled(random)
         val prioritizedPorts = resilientLtePorts.shuffled(random) +
             ports.filter { it !in resilientLtePorts }.shuffled(random)
-        val maxAttempts = maxOf(shuffledPrefixes.size * 6, 24)
-        for (attempt in 0 until maxAttempts) {
-            val prefix = shuffledPrefixes[attempt % shuffledPrefixes.size]
-            val port = prioritizedPorts[(attempt + attempt / shuffledPrefixes.size) % prioritizedPorts.size]
-            val candidate = formatEndpointForPrefix(prefix, port)
-            if (candidate !in excluded) {
-                return candidate
+
+        fun pick(ignoreTemporaryFailures: Boolean): String? {
+            val maxAttempts = maxOf(shuffledPrefixes.size * 6, 24)
+            for (attempt in 0 until maxAttempts) {
+                val prefix = shuffledPrefixes[attempt % shuffledPrefixes.size]
+                val port = prioritizedPorts[(attempt + attempt / shuffledPrefixes.size) % prioritizedPorts.size]
+                val candidate = formatEndpointForPrefix(prefix, port)
+                if (candidate !in hardExcluded &&
+                    (ignoreTemporaryFailures || candidate !in tempExcluded)
+                ) {
+                    return candidate
+                }
             }
+            return null
         }
-        return formatEndpointForPrefix(shuffledPrefixes.first(), prioritizedPorts.first())
+
+        return pick(false) ?: pick(true) ?: generateEndpoint(settings, endpointMemory, excludeEndpoints)
     }
 
     /**
      * Picks a direct WARP endpoint prioritizing [resilientLtePorts] (`500`, `4500`, `1701`,
-     * `2408`, etc.) before falling back to the full [ports] list.
+     * `2408`, etc.) before falling back to the full [ports] list. Returns `null` instead of
+     * returning an excluded endpoint.
      */
     fun generateResilientEndpoint(
         settings: GeneratorSettings,
         endpointMemory: EndpointMemorySnapshot = EndpointMemorySnapshot(),
         excludeEndpoints: Set<String> = emptySet()
-    ): String {
+    ): String? {
         if (settings.server != ServerOption.DEFAULT || settings.customEndpoint.isNotBlank()) {
             return generateEndpoint(settings, endpointMemory, excludeEndpoints)
         }
-        val excluded = excludeEndpoints + endpointMemory.recentlyFailedEndpoints
+        val hardExcluded = excludeEndpoints.cleanEndpointSet()
+        val tempExcluded = endpointMemory.recentlyFailedEndpoints.cleanEndpointSet()
         val shuffledPrefixes = prefixes.shuffled(random)
         val prioritizedPorts = resilientLtePorts.shuffled(random) +
             ports.filter { it !in resilientLtePorts }.shuffled(random)
-        val maxAttempts = maxOf(shuffledPrefixes.size * 4, 32)
-        for (attempt in 0 until maxAttempts) {
-            val prefix = shuffledPrefixes[attempt % shuffledPrefixes.size]
-            val port = prioritizedPorts[(attempt + attempt / shuffledPrefixes.size) % prioritizedPorts.size]
-            val candidate = formatEndpointForPrefix(prefix, port)
-            if (candidate !in excluded) {
-                return candidate
+
+        fun pick(ignoreTemporaryFailures: Boolean): String? {
+            val maxAttempts = maxOf(shuffledPrefixes.size * 4, 32)
+            for (attempt in 0 until maxAttempts) {
+                val prefix = shuffledPrefixes[attempt % shuffledPrefixes.size]
+                val port = prioritizedPorts[(attempt + attempt / shuffledPrefixes.size) % prioritizedPorts.size]
+                val candidate = formatEndpointForPrefix(prefix, port)
+                if (candidate !in hardExcluded &&
+                    (ignoreTemporaryFailures || candidate !in tempExcluded)
+                ) {
+                    return candidate
+                }
             }
+            return null
         }
-        return generateEndpoint(settings, endpointMemory, excludeEndpoints)
+
+        return pick(false) ?: pick(true) ?: generateEndpoint(settings, endpointMemory, excludeEndpoints)
     }
 
     /**
@@ -948,6 +1040,11 @@ class ConfigGenerator(
             else -> null
         }
     }
+
+    private fun Set<String>.cleanEndpointSet(): Set<String> =
+        mapNotNullTo(HashSet()) { raw ->
+            raw.trim().takeIf { it.isNotEmpty() }
+        }
 
     private fun extractHost(endpoint: String): String {
         val s = endpoint.trim()

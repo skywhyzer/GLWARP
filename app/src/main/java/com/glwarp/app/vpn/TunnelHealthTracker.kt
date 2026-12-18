@@ -6,6 +6,64 @@ internal enum class TunnelHealthDecision {
     RECOVER_RX_STALL
 }
 
+internal sealed interface AutoRecoveryDecision {
+    data class Delay(val delayMs: Long, val attemptNumber: Int) : AutoRecoveryDecision
+    data class Paused(val pauseUntilMillis: Long, val justStarted: Boolean) : AutoRecoveryDecision
+}
+
+/**
+ * Progressive backoff for automatic background reconnect attempts:
+ * `15s -> 30s -> 60s -> 120s`, then a 10-minute pause so repeated failures never prolong an
+ * operator/DPI ban. Manual connect and underlying network changes reset the ladder immediately.
+ */
+internal class AutoRecoveryBackoff(
+    private val ladderMs: List<Long> = DEFAULT_LADDER_MS,
+    val pauseDurationMs: Long = DEFAULT_PAUSE_MS
+) {
+    private var attemptCount: Int = 0
+    private var pausedUntilMillis: Long = 0L
+
+    @Synchronized
+    fun nextDecision(nowMillis: Long = System.currentTimeMillis()): AutoRecoveryDecision {
+        if (pausedUntilMillis > nowMillis) {
+            return AutoRecoveryDecision.Paused(pausedUntilMillis, justStarted = false)
+        }
+        if (pausedUntilMillis > 0L) {
+            // Pause elapsed: start a fresh ladder.
+            pausedUntilMillis = 0L
+            attemptCount = 0
+        }
+        val nextAttempt = attemptCount + 1
+        if (nextAttempt > ladderMs.size) {
+            attemptCount = 0
+            pausedUntilMillis = nowMillis + pauseDurationMs
+            return AutoRecoveryDecision.Paused(pausedUntilMillis, justStarted = true)
+        }
+        attemptCount = nextAttempt
+        return AutoRecoveryDecision.Delay(ladderMs[nextAttempt - 1], nextAttempt)
+    }
+
+    @Synchronized
+    fun reset() {
+        attemptCount = 0
+        pausedUntilMillis = 0L
+    }
+
+    @Synchronized
+    fun isPausedAt(nowMillis: Long = System.currentTimeMillis()): Boolean =
+        pausedUntilMillis > nowMillis
+
+    fun delayForAttempt(attemptNumber: Int): Long? =
+        ladderMs.getOrNull(attemptNumber - 1)
+
+    companion object {
+        val DEFAULT_LADDER_MS = listOf(15_000L, 30_000L, 60_000L, 120_000L)
+        const val DEFAULT_PAUSE_MS = 10 * 60_000L
+        const val PAUSED_MESSAGE =
+            "Повторы приостановлены из-за ограничений сети. Подождите 10–15 мин или переключите авиарежим на 10–15 с для смены IP"
+    }
+}
+
 /**
  * Pure state machine evaluated on each VPN stats polling tick to detect two common hang modes:
  * 1. Initial handshake never completes while an underlying internet network is available.

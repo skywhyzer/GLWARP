@@ -60,6 +60,7 @@ object ConfigImporter {
 
         return parsed.mapCatching { (confText, uriName) ->
             validateConfText(confText)
+            AwgConfigValidator.validateOrThrow(confText)
             val endpoint = extractField(confText, "Endpoint") ?: ""
             val hasAwg3 = hasParameters(confText, AWG3_KEYS)
             val hasAwg = hasAwg3 || hasParameters(confText, AWG_KEYS)

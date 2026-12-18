@@ -62,11 +62,35 @@ fun GeneratedConfig.resolvedCity(): String? {
 }
 
 /**
- * Human-readable profile title with a flag, Russian country name and (when known) city.
- * Examples: `🇳🇱 Нидерланды · Амстердам`, `🇩🇪 Германия`, `Cloudflare WARP · Стандартный`.
+ * Human-readable profile title: Proton profiles use the country flag, Russian country name and
+ * (when known) city, while Cloudflare WARP profiles use a cloud icon instead of a flag.
+ * Examples: `🇳🇱 Нидерланды · Амстердам`, `☁️ Cloudflare WARP · Стандартный`,
+ * `☁️ Cloudflare WARP · Нидерланды · Амстердам`.
  */
 fun GeneratedConfig.displayTitle(): String {
-    val location = CountryCatalog.locationTitle(resolvedCountryCode(), resolvedCity())
+    val countryCode = resolvedCountryCode()
+    val city = resolvedCity()
+
+    if (provider == VpnProvider.CLOUDFLARE_WARP) {
+        val locationText = CountryCatalog.locationTitle(countryCode, city)
+            .removePrefix(CountryCatalog.flagEmoji(countryCode))
+            .trim()
+        val fallbackPart = if (locationText.isBlank()) {
+            summary.split('•')
+                .map { it.trim() }
+                .lastOrNull { it.isNotBlank() && !it.startsWith("AWG", ignoreCase = true) }
+                ?: fileName.removeSuffix(".conf")
+        } else {
+            locationText
+        }
+        return if (fallbackPart.isNotBlank()) {
+            "☁️ Cloudflare WARP · $fallbackPart"
+        } else {
+            "☁️ Cloudflare WARP"
+        }
+    }
+
+    val location = CountryCatalog.locationTitle(countryCode, city)
     if (location.isNotBlank()) return location
 
     if (provider == VpnProvider.PROTON_VPN) {

@@ -11,112 +11,155 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.net.InetAddress
 
 class DiagnosticsEngineTest {
 
-    @Test
-    fun `evaluateWhitelistMode flags whitelist when disconnected with active network and both probes fail`() = runTest {
-        val probedTargets = mutableListOf<Triple<String, Int, Int>>()
-
-        val result = DiagnosticsEngine.evaluateWhitelistMode(
-            vpnState = VpnConnectionState.DISCONNECTED,
-            networkStatus = DiagnosticCheckStatus.OK
-        ) { host, port, timeoutMs ->
-            probedTargets += Triple(host, port, timeoutMs)
-            false
+    private suspend fun evaluateWith(
+        vpnState: VpnConnectionState = VpnConnectionState.DISCONNECTED,
+        networkStatus: DiagnosticCheckStatus = DiagnosticCheckStatus.OK,
+        ruOk: Boolean = true,
+        exampleOk: Boolean = true,
+        cfOk: Boolean = true,
+        googleOk: Boolean = true,
+        largeOk: Boolean = true,
+        onProbe: ((String) -> Unit)? = null
+    ): DiagnosticsEngine.WhitelistProbeResult = DiagnosticsEngine.evaluateWhitelistMode(
+        vpnState = vpnState,
+        networkStatus = networkStatus,
+        tcpProbe = { host, _, _ ->
+            onProbe?.invoke(host)
+            when (host) {
+                "1.1.1.1" -> cfOk
+                "8.8.8.8" -> googleOk
+                else -> false
+            }
+        },
+        smallHttpProbe = { url ->
+            onProbe?.invoke(url)
+            when {
+                url.contains("ya.ru") || url.contains("gosuslugi.ru") -> ruOk
+                url.contains("example.com") -> exampleOk
+                else -> false
+            }
+        },
+        largeDownloadProbe = { url ->
+            onProbe?.invoke(url)
+            largeOk
         }
+    )
+
+    @Test
+    fun `blocking only 1_1_1_1 and 8_8_8_8 with working ya ru and example com is not full whitelist`() = runTest {
+        val result = evaluateWith(
+            ruOk = true,
+            exampleOk = true,
+            cfOk = false,
+            googleOk = false,
+            largeOk = true
+        )
+
+        assertFalse(result.suspected)
+        assertFalse(result.detail.contains("Вероятен полный белый список"))
+        assertTrue(result.detail.contains("не подтверждён"))
+        assertTrue(result.detail.contains("1.1.1.1:443"))
+    }
+
+    @Test
+    fun `ya ru working with all foreign targets dead is classified as full whitelist`() = runTest {
+        val probesList = mutableListOf<String>()
+        val result = evaluateWith(
+            ruOk = true,
+            exampleOk = false,
+            cfOk = false,
+            googleOk = false,
+            largeOk = false,
+            onProbe = { probesList += it }
+        )
 
         assertEquals(DiagnosticCheckStatus.WARNING, result.status)
         assertTrue(result.suspected)
-        assertTrue(result.detail.contains("режим белых списков"))
-        assertEquals(
-            setOf(Triple("1.1.1.1", 443, 2500), Triple("8.8.8.8", 443, 2500)),
-            probedTargets.toSet()
-        )
+        assertTrue(result.detail.contains("полный белый список"))
+        assertTrue(result.detail.contains("AWG/WARP/Proton"))
+        assertTrue(probesList.any { it.contains("ya.ru") })
+        assertTrue(probesList.any { it.contains("gosuslugi.ru") })
+        assertTrue(probesList.any { it.contains("example.com") })
+        assertTrue(probesList.contains("1.1.1.1"))
+        assertTrue(probesList.contains("8.8.8.8"))
+        assertTrue(probesList.any { it.contains("__down?bytes=") })
     }
 
     @Test
-    fun `evaluateWhitelistMode returns OK and not suspected when both probes succeed`() = runTest {
-        val result = DiagnosticsEngine.evaluateWhitelistMode(
-            vpnState = VpnConnectionState.DISCONNECTED,
-            networkStatus = DiagnosticCheckStatus.OK
-        ) { _, _, _ -> true }
+    fun `small requests passing but large download breaking is partial filtering`() = runTest {
+        val probes = DiagnosticsEngine.WhitelistProbes(
+            ruControlOk = true,
+            exampleOk = true,
+            cfTcpOk = true,
+            googleTcpOk = true,
+            largeDownloadOk = false
+        )
+        val result = DiagnosticsEngine.classifyWhitelistProbes(probes)
+
+        assertEquals(DiagnosticCheckStatus.WARNING, result.status)
+        assertFalse(result.suspected)
+        assertTrue(result.detail.contains("Частичная фильтрация"))
+        assertTrue(result.detail.contains("обрыв"))
+        assertFalse(result.detail.contains("Вероятен полный белый список"))
+    }
+
+    @Test
+    fun `no internet when even RU control sites are unreachable`() = runTest {
+        val result = evaluateWith(
+            ruOk = false,
+            exampleOk = false,
+            cfOk = false,
+            googleOk = false,
+            largeOk = false
+        )
+
+        assertFalse(result.suspected)
+        assertTrue(result.detail.contains("Нет интернета"))
+    }
+
+    @Test
+    fun `no whitelist when everything works`() = runTest {
+        val result = evaluateWith()
 
         assertEquals(DiagnosticCheckStatus.OK, result.status)
         assertFalse(result.suspected)
-        assertTrue(result.detail.contains("признаков режима белых списков нет"))
+        assertTrue(result.detail.contains("БС не обнаружен"))
     }
 
     @Test
-    fun `evaluateWhitelistMode returns OK and not suspected when only one probe succeeds`() = runTest {
-        val onlyCloudflare = DiagnosticsEngine.evaluateWhitelistMode(
-            vpnState = VpnConnectionState.DISCONNECTED,
-            networkStatus = DiagnosticCheckStatus.OK
-        ) { host, _, _ -> host == "1.1.1.1" }
-
-        assertEquals(DiagnosticCheckStatus.OK, onlyCloudflare.status)
-        assertFalse(onlyCloudflare.suspected)
-        assertTrue(onlyCloudflare.detail.contains("1.1.1.1:443 отвечает"))
-        assertTrue(onlyCloudflare.detail.contains("8.8.8.8:443 недоступен"))
-
-        val onlyGoogle = DiagnosticsEngine.evaluateWhitelistMode(
-            vpnState = VpnConnectionState.DISCONNECTED,
-            networkStatus = DiagnosticCheckStatus.OK
-        ) { host, _, _ -> host == "8.8.8.8" }
-
-        assertEquals(DiagnosticCheckStatus.OK, onlyGoogle.status)
-        assertFalse(onlyGoogle.suspected)
-        assertTrue(onlyGoogle.detail.contains("8.8.8.8:443 отвечает"))
-        assertTrue(onlyGoogle.detail.contains("1.1.1.1:443 недоступен"))
-    }
-
-    @Test
-    fun `evaluateWhitelistMode warns without flagging whitelist when network is ERROR or WARNING`() = runTest {
+    fun `evaluateWhitelistMode warns without probing when network is unavailable or VPN active`() = runTest {
         var probed = false
 
-        val errorResult = DiagnosticsEngine.evaluateWhitelistMode(
-            vpnState = VpnConnectionState.DISCONNECTED,
-            networkStatus = DiagnosticCheckStatus.ERROR
-        ) { _, _, _ ->
-            probed = true
-            false
-        }
-
+        val errorResult = evaluateWith(
+            networkStatus = DiagnosticCheckStatus.ERROR,
+            onProbe = { probed = true }
+        )
         assertFalse(probed)
         assertEquals(DiagnosticCheckStatus.WARNING, errorResult.status)
         assertFalse(errorResult.suspected)
         assertTrue(errorResult.detail.contains("Нет активной сети"))
 
-        val warningResult = DiagnosticsEngine.evaluateWhitelistMode(
-            vpnState = VpnConnectionState.DISCONNECTED,
-            networkStatus = DiagnosticCheckStatus.WARNING
-        ) { _, _, _ ->
-            probed = true
-            false
-        }
-
+        val warningResult = evaluateWith(
+            networkStatus = DiagnosticCheckStatus.WARNING,
+            onProbe = { probed = true }
+        )
         assertFalse(probed)
         assertEquals(DiagnosticCheckStatus.WARNING, warningResult.status)
         assertFalse(warningResult.suspected)
         assertTrue(warningResult.detail.contains("проверка БС пропущена"))
-    }
 
-    @Test
-    fun `evaluateWhitelistMode skips probe when VPN is connected`() = runTest {
-        var probed = false
-
-        val result = DiagnosticsEngine.evaluateWhitelistMode(
+        val connectedResult = evaluateWith(
             vpnState = VpnConnectionState.CONNECTED,
-            networkStatus = DiagnosticCheckStatus.OK
-        ) { _, _, _ ->
-            probed = true
-            false
-        }
-
+            onProbe = { probed = true }
+        )
         assertFalse(probed)
-        assertEquals(DiagnosticCheckStatus.OK, result.status)
-        assertFalse(result.suspected)
-        assertTrue(result.detail.contains("пропускается при активном VPN"))
+        assertEquals(DiagnosticCheckStatus.OK, connectedResult.status)
+        assertFalse(connectedResult.suspected)
+        assertTrue(connectedResult.detail.contains("пропускается при активном VPN"))
     }
 
     @Test
@@ -147,8 +190,9 @@ class DiagnosticsEngineTest {
             vpnStatus = VpnStatus(state = VpnConnectionState.DISCONNECTED)
         )
 
-        assertEquals("Возможен режим белых списков (БС)", title)
-        assertTrue(advice.contains("1.1.1.1:443 и 8.8.8.8:443"))
+        assertEquals("Возможен полный режим белых списков (БС)", title)
+        assertTrue(advice.contains("полным БС"))
+        assertTrue(advice.contains("ya.ru"))
     }
 
     @Test
@@ -170,6 +214,59 @@ class DiagnosticsEngineTest {
 
         assertEquals("Туннель поднят, но трафик/Telegram не проходит", title)
         assertTrue(advice.contains("Сменить SNI"))
+    }
+
+    @Test
+    fun `DNS_FAIL and TCP_FAIL are distinguished honestly`() {
+        val dnsFail = DiagnosticsEngine.TunnelTrafficCheckResult(
+            httpsOk = true,
+            telegramOk = false,
+            warpActive = false,
+            payload48kOk = false,
+            dnsOk = false
+        )
+        assertEquals("DNS_FAIL", dnsFail.failureType)
+
+        val tcpFail = DiagnosticsEngine.TunnelTrafficCheckResult(
+            httpsOk = false,
+            telegramOk = false,
+            warpActive = false,
+            payload48kOk = false,
+            dnsOk = false
+        )
+        assertEquals("TCP_FAIL", tcpFail.failureType)
+
+        val ok = DiagnosticsEngine.TunnelTrafficCheckResult(
+            httpsOk = true,
+            telegramOk = true,
+            warpActive = true,
+            payload48kOk = true,
+            dnsOk = true
+        )
+        assertNull(ok.failureType)
+
+        val addresses = listOf(InetAddress.getByAddress(byteArrayOf(1, 1, 1, 1)))
+        assertTrue(DiagnosticsEngine.probeDnsResolution("cloudflare.com") { addresses })
+        assertFalse(
+            DiagnosticsEngine.probeDnsResolution("cloudflare.com") {
+                throw java.net.UnknownHostException("dns blocked")
+            }
+        )
+        assertFalse(DiagnosticsEngine.probeDnsResolution("cloudflare.com") { emptyList() })
+    }
+
+    @Test
+    fun `UDP endpoint check honestly reports not verified instead of false OK`() {
+        val (status, detail) = DiagnosticsEngine.evaluateUdpEndpointStatus(
+            endpoint = "162.159.192.1:2408",
+            resolvedHostAddress = "162.159.192.1"
+        )
+        assertEquals(DiagnosticCheckStatus.WARNING, status)
+        assertTrue(detail.contains("Не проверено (UDP)"))
+        assertFalse(detail.contains("сокет готов"))
+
+        val (invalidStatus, _) = DiagnosticsEngine.evaluateUdpEndpointStatus("not-an-endpoint")
+        assertEquals(DiagnosticCheckStatus.ERROR, invalidStatus)
     }
 
     @Test

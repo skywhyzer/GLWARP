@@ -384,7 +384,7 @@ private fun DiagnosticsSummaryCard(
                                 .size(20.dp)
                         )
                         Text(
-                            text = "Вероятен режим белых списков (БС): недоступны 1.1.1.1:443 и 8.8.8.8:443. Обычный WARP/AWG не работает, пока оператор не отключит БС.",
+                            text = "Вероятен полный белый список (БС): российские сайты открываются, а зарубежные цели недоступны. AWG/WARP/Proton под полным БС не работают, пока оператор не отключит БС.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurface
                         )

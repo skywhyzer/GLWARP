@@ -20,7 +20,6 @@ import kotlinx.coroutines.withContext
 import okhttp3.Dns
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import java.net.DatagramSocket
 import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -35,7 +34,8 @@ import java.util.concurrent.TimeUnit
 class DiagnosticsEngine(
     private val appContext: Context,
     private val clientFactory: () -> OkHttpClient = { buildFreshClient() },
-    private val tcpProbe: (host: String, port: Int, timeoutMs: Int) -> Boolean = ::defaultTcpProbe
+    private val tcpProbe: (host: String, port: Int, timeoutMs: Int) -> Boolean = ::defaultTcpProbe,
+    private val dnsResolver: (String) -> List<InetAddress> = { InetAddress.getAllByName(it).toList() }
 ) {
 
     suspend fun runFullDiagnostics(
@@ -75,10 +75,24 @@ class DiagnosticsEngine(
             updateCheck("network", networkCheck.first, networkCheck.second)
 
             // 1a. Indirect Whitelist Mode (БС) check
-            updateCheck("whitelist", DiagnosticCheckStatus.RUNNING, "Проверка 1.1.1.1:443 и 8.8.8.8:443…")
-            val whitelistResult = evaluateWhitelistMode(vpnStatus.state, networkCheck.first) { host, port, timeoutMs ->
-                withContext(Dispatchers.IO) { tcpProbe(host, port, timeoutMs) }
-            }
+            updateCheck(
+                "whitelist",
+                DiagnosticCheckStatus.RUNNING,
+                "Проверка РФ-контроля (ya.ru, gosuslugi.ru) и зарубежных целей…"
+            )
+            val whitelistResult = evaluateWhitelistMode(
+                vpnState = vpnStatus.state,
+                networkStatus = networkCheck.first,
+                tcpProbe = { host, port, timeoutMs ->
+                    withContext(Dispatchers.IO) { tcpProbe(host, port, timeoutMs) }
+                },
+                smallHttpProbe = { url ->
+                    withContext(Dispatchers.IO) { httpSmallProbe(runClient, url) }
+                },
+                largeDownloadProbe = { url ->
+                    withContext(Dispatchers.IO) { httpLargeDownloadProbe(runClient, url) }
+                }
+            )
             report = report.copy(whitelistSuspected = whitelistResult.suspected)
             updateCheck("whitelist", whitelistResult.status, whitelistResult.detail)
 
@@ -145,6 +159,17 @@ class DiagnosticsEngine(
     ) {
         val isFullyWorking: Boolean get() = httpsOk && telegramOk
 
+        /**
+         * DNS_FAIL: the tunnel works by IP (Cloudflare trace) but domain resolution failed.
+         * TCP_FAIL: the IP/TCP path itself is not passing traffic.
+         */
+        val failureType: String?
+            get() = when {
+                httpsOk && dnsOk -> null
+                httpsOk && !dnsOk -> "DNS_FAIL"
+                else -> "TCP_FAIL"
+            }
+
         fun matchesGoal(goal: TunerGoal): Boolean = when (goal) {
             TunerGoal.TELEGRAM_AND_WEB -> httpsOk && payload48kOk && telegramOk
             TunerGoal.WEB_ONLY -> httpsOk && payload48kOk
@@ -155,6 +180,14 @@ class DiagnosticsEngine(
         val status: DiagnosticCheckStatus,
         val detail: String,
         val suspected: Boolean
+    )
+
+    data class WhitelistProbes(
+        val ruControlOk: Boolean,
+        val exampleOk: Boolean,
+        val cfTcpOk: Boolean,
+        val googleTcpOk: Boolean,
+        val largeDownloadOk: Boolean
     )
 
     /**
@@ -172,12 +205,15 @@ class DiagnosticsEngine(
             coroutineScope {
                 val httpsDeferred = async { probeCloudflareHttpsDetailed(client) }
                 val tgDeferred = async { probeTelegramReachability() }
+                val dnsDeferred = async { probeDnsResolution(DNS_CHECK_HOST, dnsResolver) }
                 val trace = httpsDeferred.await()
                 val telegramOk = tgDeferred.await()
+                val dnsOk = dnsDeferred.await()
                 TunnelTrafficCheckResult(
                     httpsOk = trace.httpsOk,
                     telegramOk = telegramOk,
                     warpActive = trace.warpActive,
+                    dnsOk = dnsOk,
                     latencyMs = trace.latencyMs,
                     exitColo = trace.exitColo,
                     exitCountryCode = trace.exitCountryCode
@@ -270,6 +306,7 @@ class DiagnosticsEngine(
                 coroutineScope {
                     val traceDeferred = async { probeCloudflareHttpsDetailed(client) }
                     val payloadDeferred = async { probePayload48k(client) }
+                    val dnsDeferred = async { probeDnsResolution(DNS_CHECK_HOST, dnsResolver) }
                     val tgDcDeferred = if (requireTelegram) {
                         async { probeTelegramReachability() }
                     } else {
@@ -283,6 +320,7 @@ class DiagnosticsEngine(
 
                     val trace = traceDeferred.await()
                     val payload = payloadDeferred.await()
+                    val dnsOk = dnsDeferred.await()
                     val telegramOk = if (requireTelegram) {
                         val dcOk = tgDcDeferred?.await() == true
                         val tgHttpsOk = tgHttpsDeferred?.await() == true
@@ -296,7 +334,7 @@ class DiagnosticsEngine(
                         telegramOk = telegramOk,
                         warpActive = trace.warpActive,
                         payload48kOk = payload.payloadOk,
-                        dnsOk = payload.dnsOk,
+                        dnsOk = dnsOk,
                         latencyMs = trace.latencyMs,
                         exitColo = trace.exitColo,
                         exitCountryCode = trace.exitCountryCode,
@@ -313,11 +351,23 @@ class DiagnosticsEngine(
      */
     internal suspend fun runWhitelistPreflight(): WhitelistProbeResult = withContext(Dispatchers.IO) {
         val networkCheck = checkNetwork()
-        evaluateWhitelistMode(
-            vpnState = VpnConnectionState.DISCONNECTED,
-            networkStatus = networkCheck.first
-        ) { host, port, timeoutMs ->
-            withContext(Dispatchers.IO) { tcpProbe(host, port, timeoutMs) }
+        val client = clientFactory()
+        try {
+            evaluateWhitelistMode(
+                vpnState = VpnConnectionState.DISCONNECTED,
+                networkStatus = networkCheck.first,
+                tcpProbe = { host, port, timeoutMs ->
+                    withContext(Dispatchers.IO) { tcpProbe(host, port, timeoutMs) }
+                },
+                smallHttpProbe = { url ->
+                    withContext(Dispatchers.IO) { httpSmallProbe(client, url) }
+                },
+                largeDownloadProbe = { url ->
+                    withContext(Dispatchers.IO) { httpLargeDownloadProbe(client, url) }
+                }
+            )
+        } finally {
+            runCatching { client.connectionPool.evictAll() }
         }
     }
 
@@ -370,7 +420,6 @@ class DiagnosticsEngine(
     }
 
     private data class PayloadProbeResult(
-        val dnsOk: Boolean,
         val payloadOk: Boolean,
         val speedKbps: Int
     )
@@ -385,8 +434,8 @@ class DiagnosticsEngine(
                 .get()
                 .build()
             client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@runCatching PayloadProbeResult(false, false, 0)
-                val body = resp.body ?: return@runCatching PayloadProbeResult(true, false, 0)
+                if (!resp.isSuccessful) return@runCatching PayloadProbeResult(false, 0)
+                val body = resp.body ?: return@runCatching PayloadProbeResult(false, 0)
                 var totalRead = 0L
                 val buf = ByteArray(8192)
                 body.byteStream().use { stream ->
@@ -400,12 +449,11 @@ class DiagnosticsEngine(
                 val payloadOk = totalRead >= MIN_PAYLOAD_BYTES
                 val speedKbps = if (payloadOk) ((totalRead * 8L) / elapsedMs).toInt() else 0
                 PayloadProbeResult(
-                    dnsOk = true,
                     payloadOk = payloadOk,
                     speedKbps = speedKbps
                 )
             }
-        }.getOrDefault(PayloadProbeResult(false, false, 0))
+        }.getOrDefault(PayloadProbeResult(false, 0))
     }
 
     private fun probeTelegramHttps(client: OkHttpClient): Boolean = runCatching {
@@ -476,8 +524,8 @@ class DiagnosticsEngine(
     private fun checkDns(): Pair<DiagnosticCheckStatus, String> {
         return try {
             val start = System.currentTimeMillis()
-            val cfAddrs = InetAddress.getAllByName("cloudflare.com")
-            val engageAddrs = InetAddress.getAllByName("engage.cloudflareclient.com")
+            val cfAddrs = dnsResolver("cloudflare.com")
+            val engageAddrs = dnsResolver("engage.cloudflareclient.com")
             val elapsed = (System.currentTimeMillis() - start).coerceAtLeast(1L)
             if (cfAddrs.isNotEmpty() && engageAddrs.isNotEmpty()) {
                 DiagnosticCheckStatus.OK to "Домены резолвятся за ${elapsed} мс"
@@ -568,16 +616,13 @@ class DiagnosticsEngine(
             return DiagnosticCheckStatus.ERROR to "Некорректный формат Endpoint: $endpoint"
         }
         return try {
-            val start = System.currentTimeMillis()
-            val address = InetAddress.getByName(host)
-            DatagramSocket().use { socket ->
-                socket.soTimeout = 1500
-                socket.connect(InetSocketAddress(address, port))
-            }
-            val elapsed = (System.currentTimeMillis() - start).coerceAtLeast(1L)
-            DiagnosticCheckStatus.OK to "$endpoint (${address.hostAddress}) • UDP-сокет готов (${elapsed} мс)"
+            val addresses = dnsResolver(host)
+            val address = addresses.firstOrNull()
+                ?: throw java.net.UnknownHostException(host)
+            evaluateUdpEndpointStatus(endpoint, address.hostAddress)
         } catch (e: Exception) {
-            DiagnosticCheckStatus.ERROR to "Ошибка проверки $endpoint: ${e.localizedMessage ?: e.javaClass.simpleName}"
+            DiagnosticCheckStatus.WARNING to
+                "$endpoint • Не проверено (UDP): не удалось разрешить хост (${e.localizedMessage ?: e.javaClass.simpleName})"
         }
     }
 
@@ -703,6 +748,18 @@ class DiagnosticsEngine(
 
     companion object {
         private const val WHITELIST_PROBE_TIMEOUT_MS = 2500
+        private const val DNS_CHECK_HOST = "cloudflare.com"
+        internal const val WHITELIST_CF_HOST = "1.1.1.1"
+        internal const val WHITELIST_GOOGLE_HOST = "8.8.8.8"
+        internal val WHITELIST_RU_CONTROL_URLS = listOf(
+            "https://ya.ru/",
+            "https://gosuslugi.ru/"
+        )
+        internal val WHITELIST_FOREIGN_SMALL_URLS = listOf("https://example.com/")
+        internal const val WHITELIST_LARGE_DOWNLOAD_URL =
+            "https://speed.cloudflare.com/__down?bytes=131072"
+        private const val WHITELIST_LARGE_TARGET_BYTES = 131_072L
+        private const val WHITELIST_LARGE_MIN_BYTES = 100_000L
         private const val TELEGRAM_DC2_HOST = "149.154.167.50"
         private const val TELEGRAM_DC4_HOST = "149.154.167.91"
         private const val TELEGRAM_DC5_HOST = "91.108.56.130"
@@ -736,14 +793,69 @@ class DiagnosticsEngine(
             }
 
         /**
-         * Indirectly detects operator Whitelist Mode (режим белых списков, БС) by probing
-         * `1.1.1.1:443` and `8.8.8.8:443` concurrently when VPN is inactive and device network
-         * is available.
+         * Classifies operator filtering from probe results. Only the full pattern (RU control
+         * opens, all foreign targets and the ~128 KB download fail) is reported as a whitelist;
+         * blocking just 1.1.1.1/8.8.8.8 with working ya.ru/example.com is partial filtering.
+         */
+        internal fun classifyWhitelistProbes(probes: WhitelistProbes): WhitelistProbeResult {
+            val foreignAny = probes.exampleOk || probes.cfTcpOk || probes.googleTcpOk
+            if (!probes.ruControlOk && !foreignAny) {
+                return WhitelistProbeResult(
+                    status = DiagnosticCheckStatus.WARNING,
+                    detail = "Нет интернета: недоступны даже российские контрольные сайты (ya.ru, gosuslugi.ru) и зарубежные цели.",
+                    suspected = false
+                )
+            }
+            if (probes.ruControlOk && !foreignAny && !probes.largeDownloadOk) {
+                return WhitelistProbeResult(
+                    status = DiagnosticCheckStatus.WARNING,
+                    detail = "Вероятен полный белый список (БС): российские сайты (ya.ru/gosuslugi.ru) " +
+                        "открываются, а зарубежные цели (example.com, 1.1.1.1, 8.8.8.8) полностью " +
+                        "недоступны. AWG/WARP/Proton под полным БС не работают, пока оператор не отключит БС.",
+                    suspected = true
+                )
+            }
+            if (!probes.largeDownloadOk) {
+                return WhitelistProbeResult(
+                    status = DiagnosticCheckStatus.WARNING,
+                    detail = "Частичная фильтрация / обрыв потока (16 КБ): малые запросы проходят, " +
+                        "но скачивание ~128 КБ обрывается. Режим полного белого списка (БС) не подтверждён.",
+                    suspected = false
+                )
+            }
+            val allForeignSmallOk = probes.exampleOk && probes.cfTcpOk && probes.googleTcpOk
+            if (!probes.ruControlOk || !allForeignSmallOk) {
+                val unavailable = buildList {
+                    if (!probes.ruControlOk) add("ya.ru/gosuslugi.ru")
+                    if (!probes.exampleOk) add("example.com")
+                    if (!probes.cfTcpOk) add("1.1.1.1:443")
+                    if (!probes.googleTcpOk) add("8.8.8.8:443")
+                }.joinToString(", ")
+                return WhitelistProbeResult(
+                    status = DiagnosticCheckStatus.WARNING,
+                    detail = "Частичная фильтрация: малые запросы проходят, но часть целей недоступна " +
+                        "($unavailable). Режим полного белого списка (БС) не подтверждён.",
+                    suspected = false
+                )
+            }
+            return WhitelistProbeResult(
+                status = DiagnosticCheckStatus.OK,
+                detail = "БС не обнаружен: российские контрольные сайты (ya.ru/gosuslugi.ru) и " +
+                    "зарубежные цели доступны, крупная передача (~128 КБ) проходит.",
+                suspected = false
+            )
+        }
+
+        /**
+         * Indirectly detects operator Whitelist Mode (режим белых списков, БС): compares RU
+         * control sites against foreign targets and a ~128 KB download, only when VPN is inactive.
          */
         internal suspend fun evaluateWhitelistMode(
             vpnState: VpnConnectionState,
             networkStatus: DiagnosticCheckStatus,
-            probe: suspend (host: String, port: Int, timeoutMs: Int) -> Boolean
+            tcpProbe: suspend (host: String, port: Int, timeoutMs: Int) -> Boolean,
+            smallHttpProbe: suspend (url: String) -> Boolean,
+            largeDownloadProbe: suspend (url: String) -> Boolean
         ): WhitelistProbeResult {
             if (vpnState != VpnConnectionState.DISCONNECTED && vpnState != VpnConnectionState.ERROR) {
                 return WhitelistProbeResult(
@@ -765,33 +877,101 @@ class DiagnosticsEngine(
                 )
             }
 
-            val (cfOk, googleOk) = coroutineScope {
-                val cf = async { probe("1.1.1.1", 443, WHITELIST_PROBE_TIMEOUT_MS) }
-                val google = async { probe("8.8.8.8", 443, WHITELIST_PROBE_TIMEOUT_MS) }
-                cf.await() to google.await()
-            }
-
-            return when {
-                !cfOk && !googleOk -> WhitelistProbeResult(
-                    status = DiagnosticCheckStatus.WARNING,
-                    detail = "1.1.1.1:443 и 8.8.8.8:443 недоступны при активной сети — оператор, вероятно, включил режим белых списков (БС). Обычный WARP/AWG в этом режиме не работает, пока БС не отключат.",
-                    suspected = true
-                )
-                cfOk && googleOk -> WhitelistProbeResult(
-                    status = DiagnosticCheckStatus.OK,
-                    detail = "1.1.1.1:443 и 8.8.8.8:443 доступны — признаков режима белых списков нет",
-                    suspected = false
-                )
-                else -> {
-                    val reachable = if (cfOk) "1.1.1.1:443" else "8.8.8.8:443"
-                    val unreachable = if (cfOk) "8.8.8.8:443" else "1.1.1.1:443"
-                    WhitelistProbeResult(
-                        status = DiagnosticCheckStatus.OK,
-                        detail = "Внешний доступ есть ($reachable отвечает, $unreachable недоступен) — режим белых списков не активен",
-                        suspected = false
-                    )
+            val probes = coroutineScope {
+                val ruDeferred = WHITELIST_RU_CONTROL_URLS.map { url ->
+                    async { smallHttpProbe(url) }
                 }
+                val foreignSmallDeferred = WHITELIST_FOREIGN_SMALL_URLS.map { url ->
+                    async { smallHttpProbe(url) }
+                }
+                val cfDeferred = async {
+                    tcpProbe(WHITELIST_CF_HOST, 443, WHITELIST_PROBE_TIMEOUT_MS)
+                }
+                val googleDeferred = async {
+                    tcpProbe(WHITELIST_GOOGLE_HOST, 443, WHITELIST_PROBE_TIMEOUT_MS)
+                }
+                val largeDeferred = async {
+                    largeDownloadProbe(WHITELIST_LARGE_DOWNLOAD_URL)
+                }
+                WhitelistProbes(
+                    ruControlOk = ruDeferred.awaitAll().any { it },
+                    exampleOk = foreignSmallDeferred.awaitAll().any { it },
+                    cfTcpOk = cfDeferred.await(),
+                    googleTcpOk = googleDeferred.await(),
+                    largeDownloadOk = largeDeferred.await()
+                )
             }
+            return classifyWhitelistProbes(probes)
+        }
+
+        internal fun probeDnsResolution(
+            host: String,
+            resolver: (String) -> List<InetAddress>
+        ): Boolean = runCatching { resolver(host).isNotEmpty() }.getOrDefault(false)
+
+        private fun httpSmallProbe(client: OkHttpClient, url: String): Boolean = runCatching {
+            val req = Request.Builder()
+                .url(url)
+                .header("Cache-Control", "no-cache")
+                .header("Connection", "close")
+                .get()
+                .build()
+            client.newCall(req).execute().use { resp -> resp.code in 200..399 }
+        }.getOrDefault(false)
+
+        private fun httpLargeDownloadProbe(client: OkHttpClient, url: String): Boolean = runCatching {
+            val req = Request.Builder()
+                .url(url)
+                .header("Cache-Control", "no-cache")
+                .header("Connection", "close")
+                .get()
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@runCatching false
+                val body = resp.body ?: return@runCatching false
+                var totalRead = 0L
+                val buf = ByteArray(8192)
+                body.byteStream().use { stream ->
+                    while (totalRead < WHITELIST_LARGE_TARGET_BYTES) {
+                        val n = stream.read(buf)
+                        if (n < 0) break
+                        totalRead += n
+                    }
+                }
+                totalRead >= WHITELIST_LARGE_MIN_BYTES
+            }
+        }.getOrDefault(false)
+
+        internal fun evaluateUdpEndpointStatus(
+            endpoint: String,
+            resolvedHostAddress: String? = null
+        ): Pair<DiagnosticCheckStatus, String> {
+            val trimmed = endpoint.trim()
+            if (trimmed.isBlank()) {
+                return DiagnosticCheckStatus.WARNING to "Профиль ещё не выбран (создастся автоматически при старте)"
+            }
+            val (host, port) = when {
+                trimmed.startsWith("[") && trimmed.contains("]:") -> {
+                    trimmed.substring(1, trimmed.indexOf("]:")) to
+                        trimmed.substringAfter("]:").toIntOrNull()
+                }
+                !trimmed.startsWith("[") && trimmed.count { it == ':' } >= 2 -> trimmed to null
+                trimmed.contains(":") -> {
+                    trimmed.substringBeforeLast(":") to
+                        trimmed.substringAfterLast(":").toIntOrNull()
+                }
+                else -> trimmed to null
+            }
+            if (host.isBlank() || port == null || port !in 1..65535) {
+                return DiagnosticCheckStatus.ERROR to "Некорректный формат Endpoint: $endpoint"
+            }
+            val label = if (!resolvedHostAddress.isNullOrBlank()) {
+                "$trimmed ($resolvedHostAddress)"
+            } else {
+                trimmed
+            }
+            return DiagnosticCheckStatus.WARNING to
+                "$label • Не проверено (UDP): без ответа сервера нельзя локально подтвердить доступность UDP-порта"
         }
 
         /**
@@ -799,8 +979,8 @@ class DiagnosticsEngine(
          */
         internal fun buildSummary(report: DiagnosticReport, vpnStatus: VpnStatus): Pair<String, String> {
             if (report.whitelistSuspected) {
-                return "Возможен режим белых списков (БС)" to
-                    "Оператор, вероятно, включил режим белых списков: при активной сети недоступны 1.1.1.1:443 и 8.8.8.8:443. Обычный WARP/AWG в этом режиме не работает, пока БС не отключат."
+                return "Возможен полный режим белых списков (БС)" to
+                    "Оператор, вероятно, включил полный режим белых списков: российские сайты (ya.ru/gosuslugi.ru) открываются, а зарубежные цели полностью недоступны. AWG/WARP/Proton под полным БС не работают, пока БС не отключат."
             }
 
             val errors = report.checks.count { it.status == DiagnosticCheckStatus.ERROR }

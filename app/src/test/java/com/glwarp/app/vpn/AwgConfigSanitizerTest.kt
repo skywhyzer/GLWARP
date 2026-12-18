@@ -475,6 +475,53 @@ class AwgConfigSanitizerTest {
     }
 
     @Test
+    fun `applyJunkParameters rewrites junk lines in place and preserves endpoint SNI and AWG 3_1`() {
+        val raw = """
+            [Interface]
+            PrivateKey = 4Hleb+73PbFG1qnhrsf9+uc9lS0c1LGWHgn0sM5eyXU=
+            Address = 10.2.0.2/32
+            MTU = 1280
+            S1 = 0
+            Jc = 16
+            Jmin = 40
+            Jmax = 70
+            I1 = <b 0xc300000001013300>
+            ContentPaddingAddition = 16-64
+            RekeyAfterTime = 110-140
+
+            [Peer]
+            PublicKey = 8xx8LqTpTHCEWou3Wu43p2CaEqnO9kcKQrLb+C8fZw8=
+            Endpoint = 169.150.218.70:500
+            AllowedIPs = 0.0.0.0/0
+        """.trimIndent()
+
+        val updated = AwgConfigSanitizer.applyJunkParameters(raw, jc = 3, jmin = 8, jmax = 30)
+
+        assertTrue(updated.contains("Jc = 3"))
+        assertTrue(updated.contains("Jmin = 8"))
+        assertTrue(updated.contains("Jmax = 30"))
+        assertFalse(updated.contains("Jc = 16"))
+        assertTrue(updated.contains("I1 = <b 0xc300000001013300>"))
+        assertTrue(updated.contains("ContentPaddingAddition = 16-64"))
+        assertTrue(updated.contains("Endpoint = 169.150.218.70:500"))
+        assertEquals(1, updated.lines().count { it.trim().startsWith("Jc =") })
+        assertEquals(1, updated.lines().count { it.trim().startsWith("Jmin =") })
+        assertEquals(1, updated.lines().count { it.trim().startsWith("Jmax =") })
+    }
+
+    @Test
+    fun `applyJunkParameters inserts missing junk keys and preserves CRLF`() {
+        val raw = "[Interface]\r\nPrivateKey = abc\r\nMTU = 1280\r\n\r\n[Peer]\r\nEndpoint = 1.2.3.4:500\r\n"
+        val updated = AwgConfigSanitizer.applyJunkParameters(raw, jc = 5, jmin = 40, jmax = 70)
+
+        assertTrue(updated.contains("Jc = 5\r\n"))
+        assertTrue(updated.contains("Jmin = 40\r\n"))
+        assertTrue(updated.contains("Jmax = 70\r\n"))
+        assertTrue(updated.contains("PrivateKey = abc"))
+        assertFalse(updated.replace("\r\n", "").contains("\n"))
+    }
+
+    @Test
     fun `replacePrivateKey updates Interface PrivateKey only`() {
         val raw = """
             [Interface]

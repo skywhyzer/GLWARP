@@ -7,6 +7,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.glwarp.app.core.AssetSplitTunnelRepository
+import com.glwarp.app.core.AwgConfigValidator
 import com.glwarp.app.core.ConfigGenerator
 import com.glwarp.app.core.ConfigImporter
 import com.glwarp.app.core.DiagnosticsEngine
@@ -378,6 +379,10 @@ class GlwarpViewModel(
             _events.tryEmit(UiEvent.RequestVpnPermission(permIntent))
             return
         }
+        val existing = historyRepo.history.value.firstOrNull { it.id == config.id }
+        if (existing != null && existing != config) {
+            historyRepo.update(config)
+        }
         settingsRepo.update { it.copy(selectedConfigId = config.id) }
         connectConfigInternal(config, dismissActiveResult = true, customSuccessMessage = null)
     }
@@ -506,6 +511,7 @@ class GlwarpViewModel(
             _events.tryEmit(UiEvent.RequestVpnPermission(permIntent))
             return
         }
+        historyRepo.update(rerolled)
         settingsRepo.update { it.copy(selectedConfigId = rerolled.id) }
         val endpoint = rerolled.extractEndpoint()
         val successMsg = if (isProton) {
@@ -520,7 +526,7 @@ class GlwarpViewModel(
         connectConfigInternal(
             config = rerolled,
             dismissActiveResult = false,
-            addToHistory = true,
+            addToHistory = false,
             customSuccessMessage = successMsg,
             applyProtonPreflight = false
         )
@@ -562,6 +568,7 @@ class GlwarpViewModel(
             _events.tryEmit(UiEvent.RequestVpnPermission(permIntent))
             return
         }
+        historyRepo.update(rerolled)
         settingsRepo.update { it.copy(selectedConfigId = rerolled.id) }
         val sniLabel = rerolled.usedSniDomain
         val successMsg = if (!sniLabel.isNullOrBlank()) {
@@ -572,7 +579,7 @@ class GlwarpViewModel(
         connectConfigInternal(
             config = rerolled,
             dismissActiveResult = false,
-            addToHistory = true,
+            addToHistory = false,
             customSuccessMessage = successMsg,
             applyProtonPreflight = false
         )
@@ -581,25 +588,67 @@ class GlwarpViewModel(
     fun onCycleJunkAndReconnect() {
         cancelAutoPortPickerInternal(disconnectIfNoHandshake = false)
         cancelSettingsTunerInternal(disconnectIfNoHandshake = false)
+        val statusSnapshot = vpnManager.vpnStatus.value
+        val targetConfig = statusSnapshot.activeConfig ?: _uiState.value.selectedAwgConfig
+        if (targetConfig == null || !targetConfig.target.supportsBuiltInVpn) {
+            onToggleQuickConnect()
+            return
+        }
         if (!checkSplitTunnelReady()) return
-        val currentPreset = settingsRepo.settings.value.junkPreset
+        val currentPreset = currentJunkPresetFor(targetConfig)
         val currentIndex = JUNK_CYCLE_ORDER.indexOf(currentPreset)
         val nextPreset = JUNK_CYCLE_ORDER[(currentIndex + 1) % JUNK_CYCLE_ORDER.size]
+        val updatedContent = AwgConfigSanitizer.applyJunkParameters(
+            rawConfig = targetConfig.content,
+            jc = nextPreset.jc,
+            jmin = nextPreset.jmin,
+            jmax = nextPreset.jmax
+        )
+        val updatedConfig = targetConfig.copy(content = updatedContent)
+        runCatching {
+            AwgConfigValidator.validateOrThrow(updatedContent)
+        }.getOrElse { err ->
+            notifyMessage(
+                err.localizedMessage ?: "Профиль мусора несовместим с текущим конфигом",
+                isError = true
+            )
+            return
+        }
         settingsRepo.update { it.copy(junkPreset = nextPreset) }
 
         val permIntent = vpnManager.prepareVpnIntent(appContext)
         if (permIntent != null) {
-            pendingQuickConnect = true
-            pendingForceGenerateNew = true
-            pendingConnectConfig = null
+            pendingConnectConfig = updatedConfig
+            pendingQuickConnect = false
+            pendingForceGenerateNew = false
             pendingAutoPortPicker = false
+            pendingStartTuner = false
+            pendingConnectSavedRecipe = false
             _events.tryEmit(UiEvent.RequestVpnPermission(permIntent))
             return
         }
-        executeQuickConnect(
+        historyRepo.update(updatedConfig)
+        settingsRepo.update { it.copy(selectedConfigId = updatedConfig.id) }
+        connectConfigInternal(
+            config = updatedConfig,
+            dismissActiveResult = false,
+            addToHistory = false,
             customSuccessMessage = "Профиль мусора: ${nextPreset.label}",
-            forceGenerateNew = true
+            applyProtonPreflight = false
         )
+    }
+
+    private fun currentJunkPresetFor(config: GeneratedConfig): JunkPreset {
+        val jc = config.content.lineSequence()
+            .map { it.trim() }
+            .firstOrNull { line ->
+                line.startsWith("Jc", ignoreCase = true) && line.contains('=')
+            }
+            ?.substringAfter('=')
+            ?.trim()
+            ?.toIntOrNull()
+        return JunkPreset.entries.firstOrNull { it != JunkPreset.CUSTOM && it.jc == jc }
+            ?: settingsRepo.settings.value.junkPreset
     }
 
     fun onStartAutoPortPicker() {
@@ -912,7 +961,9 @@ class GlwarpViewModel(
                 }
 
                 if (partialFallbackConfig != null) {
-                    if (lastTriedConfig?.id != partialFallbackConfig.id) {
+                    if (lastTriedConfig?.id != partialFallbackConfig.id ||
+                        lastTriedConfig?.content != partialFallbackConfig.content
+                    ) {
                         withContext(Dispatchers.IO) {
                             vpnManager.connect(
                                 config = syncProtonPrivateKey(partialFallbackConfig),
@@ -2833,6 +2884,9 @@ class GlwarpViewModel(
             )
             val sniLabel = rerolled.usedSniDomain ?: ""
             val localPort = AwgConfigSanitizer.extractListenPort(rerolled.content)
+            if (historyRepo.history.value.any { it.id == rerolled.id }) {
+                historyRepo.update(rerolled)
+            }
             connectConfigInternal(
                 config = rerolled,
                 dismissActiveResult = false,
@@ -2850,10 +2904,14 @@ class GlwarpViewModel(
         } else {
             candidates.first()
         }
+        val rotated = target.copy(
+            content = AwgConfigSanitizer.replaceEndpointPort(target.content, nextPort)
+        )
+        if (historyRepo.history.value.any { it.id == rotated.id }) {
+            historyRepo.update(rotated)
+        }
         connectConfigInternal(
-            config = target.copy(
-                content = AwgConfigSanitizer.replaceEndpointPort(target.content, nextPort)
-            ),
+            config = rotated,
             dismissActiveResult = false,
             addToHistory = false,
             customSuccessMessage = "Порт изменён на $nextPort"

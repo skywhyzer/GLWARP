@@ -401,7 +401,7 @@ class SettingsTunerEngine(
                         excludeEndpoints = triedEndpoints
                     )
                 }
-                if (altEndpoint.isNotBlank() && altEndpoint !in triedEndpoints) {
+                if (altEndpoint != null && altEndpoint.isNotBlank() && altEndpoint !in triedEndpoints) {
                     updateStep(recipe.id) {
                         it.copy(detail = "Нет Handshake — повтор на порту $altEndpoint…")
                     }
@@ -758,7 +758,10 @@ class SettingsTunerEngine(
                 excludeEndpoints = triedEndpoints
             )
         }
-        return if (desiredEndpoint.isNotBlank() && desiredEndpoint != generated.extractEndpoint()) {
+        return if (desiredEndpoint != null &&
+            desiredEndpoint.isNotBlank() &&
+            desiredEndpoint != generated.extractEndpoint()
+        ) {
             configGenerator.replaceEndpoint(generated, desiredEndpoint)
         } else {
             generated
