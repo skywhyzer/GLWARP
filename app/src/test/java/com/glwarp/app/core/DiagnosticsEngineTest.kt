@@ -120,14 +120,14 @@ class DiagnosticsEngineTest {
     }
 
     @Test
-    fun `neutral connectivity probes use non-Telegram 204 endpoints with 4-10s timeouts`() {
+    fun `neutral connectivity probes use fast non-Telegram 204 endpoints`() {
         val probes = DiagnosticsEngine.NEUTRAL_CONNECTIVITY_PROBES
         assertTrue(probes.size >= 2)
         for ((url, timeoutSec) in probes) {
             assertTrue(url.startsWith("https://"))
             assertTrue(url.contains("generate_204"))
             assertFalse(url.contains("telegram", ignoreCase = true))
-            assertTrue(timeoutSec in 4L..10L)
+            assertTrue(timeoutSec in 2L..4L)
         }
     }
 

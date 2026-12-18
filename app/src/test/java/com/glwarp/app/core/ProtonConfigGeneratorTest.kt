@@ -450,6 +450,15 @@ class ProtonConfigGeneratorTest {
         val i1Line = remembered.content.lines().first { it.startsWith("I1 = ") }
         assertEquals("ivi.ru", QuicMaskGenerator.extractSniFromI1(i1Line))
 
+        val preferredDnevnik = generator.generateProton(
+            variant = 2,
+            settings = GeneratorSettings(),
+            wgPrivateKeyBase64 = wgKey,
+            server = server,
+            endpointMemory = com.glwarp.app.model.EndpointMemorySnapshot(preferredSni = "dnevnik.ru")
+        )
+        assertEquals("dnevnik.ru", preferredDnevnik.usedSniDomain)
+
         val fresh = generator.generateProton(
             variant = 4,
             settings = GeneratorSettings(),

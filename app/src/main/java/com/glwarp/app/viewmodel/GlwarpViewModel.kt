@@ -229,6 +229,7 @@ class GlwarpViewModel(
     private var pendingStartTuner: Boolean = false
     private var pendingTunerIgnoreWhitelist: Boolean = false
     private var pendingConnectSavedRecipe: Boolean = false
+    private var lastPersistedProtonKey: String? = null
 
     init {
         viewModelScope.launch {
@@ -244,6 +245,24 @@ class GlwarpViewModel(
         viewModelScope.launch {
             vpnManager.vpnStatus.collect { status ->
                 _uiState.update { it.copy(vpnStatus = status) }
+                val active = status.activeConfig
+                if (status.state == VpnConnectionState.CONNECTED &&
+                    status.verificationState == TunnelVerificationState.VERIFIED &&
+                    active != null &&
+                    active.provider == VpnProvider.PROTON_VPN
+                ) {
+                    val key = "${active.id}:${active.usedSniDomain}:${active.content.hashCode()}"
+                    if (key != lastPersistedProtonKey) {
+                        lastPersistedProtonKey = key
+                        viewModelScope.launch(Dispatchers.IO) {
+                            historyRepo.awaitLoaded()
+                            val stored = historyRepo.history.value.firstOrNull { it.id == active.id }
+                            if (stored != null && stored.content != active.content) {
+                                historyRepo.add(active)
+                            }
+                        }
+                    }
+                }
             }
         }
         val initialSettings = settingsRepo.settings.value
@@ -488,7 +507,8 @@ class GlwarpViewModel(
             config = rerolled,
             dismissActiveResult = false,
             addToHistory = true,
-            customSuccessMessage = successMsg
+            customSuccessMessage = successMsg,
+            applyProtonPreflight = false
         )
     }
 
@@ -539,7 +559,8 @@ class GlwarpViewModel(
             config = rerolled,
             dismissActiveResult = false,
             addToHistory = true,
-            customSuccessMessage = successMsg
+            customSuccessMessage = successMsg,
+            applyProtonPreflight = false
         )
     }
 
@@ -1532,12 +1553,17 @@ class GlwarpViewModel(
                         settingsRepo.update { it.copy(selectedConfigId = config.id) }
                         config
                     }
+                    val preparedChosen = prepareProtonConfigForConnect(
+                        config = chosen,
+                        memory = memory,
+                        settings = settingsSnapshot
+                    )
                     val rankedFallbacks = buildFallbackConfigs(
-                        primary = chosen,
+                        primary = preparedChosen,
                         history = historyRepo.history.value,
                         memory = memory
                     ).map(::syncProtonPrivateKey)
-                    chosen to rankedFallbacks
+                    preparedChosen to rankedFallbacks
                 }
                 _uiState.update {
                     it.copy(
@@ -1584,7 +1610,8 @@ class GlwarpViewModel(
         config: GeneratedConfig,
         dismissActiveResult: Boolean,
         addToHistory: Boolean = false,
-        customSuccessMessage: String?
+        customSuccessMessage: String?,
+        applyProtonPreflight: Boolean = true
     ) {
         val prevPicker = autoPortPickerJob ?: cancellingPickerJob
         val prevCancelling = cancellingPickerJob
@@ -1618,7 +1645,12 @@ class GlwarpViewModel(
                     }
                     val bucket = NetworkBucketResolver.currentBucket(appContext)
                     val memory = endpointStatsRepo.snapshot(bucket)
-                    val effectiveConfig = syncProtonPrivateKey(config)
+                    val syncedConfig = syncProtonPrivateKey(config)
+                    val effectiveConfig = if (applyProtonPreflight) {
+                        prepareProtonConfigForConnect(syncedConfig, memory, settingsSnapshot)
+                    } else {
+                        syncedConfig
+                    }
                     val fallbacks = buildFallbackConfigs(
                         primary = effectiveConfig,
                         history = historyRepo.history.value,
@@ -2740,7 +2772,8 @@ class GlwarpViewModel(
                 config = rerolled,
                 dismissActiveResult = false,
                 addToHistory = false,
-                customSuccessMessage = "Локальный порт изменён на $localPort, SNI $sniLabel"
+                customSuccessMessage = "Локальный порт изменён на $localPort, SNI $sniLabel",
+                applyProtonPreflight = false
             )
             return
         }
@@ -2893,6 +2926,58 @@ class GlwarpViewModel(
                 }
             }
             return uniqueByHost.values.toList()
+        }
+
+        /**
+         * Prepares a saved Proton profile for a fresh connect without touching the remote
+         * endpoint/port, WireGuard keys, AWG 3.1 parameters, junk or MTU:
+         * - if the current network remembers a verified RU SNI, applies it to QUIC masks;
+         * - rotates an already persisted local ListenPort so a stale/blocked 5-tuple is not reused.
+         */
+        internal fun prepareProtonConfigForConnect(
+            config: GeneratedConfig,
+            memory: EndpointMemorySnapshot,
+            settings: GeneratorSettings
+        ): GeneratedConfig {
+            if (config.provider != VpnProvider.PROTON_VPN) return config
+            val neutralLower = ConfigGenerator.neutralRuDomains
+                .map { it.trim().lowercase(Locale.US) }
+                .toSet()
+            val failedLower = memory.recentlyFailedSni
+                .map { it.trim().lowercase(Locale.US) }
+                .filter { it.isNotEmpty() }
+                .toSet()
+            val currentSni = config.resolveSniDomain()?.trim()?.lowercase(Locale.US)
+            val preferred = memory.preferredSni
+                ?.trim()
+                ?.lowercase(Locale.US)
+                ?.takeIf { it.isNotEmpty() && it in neutralLower && it !in failedLower }
+            val customI1Active = settings.customI1Enabled && settings.customI1Domain.isNotBlank()
+            val canSwapSni = !customI1Active &&
+                currentSni != null &&
+                currentSni in neutralLower &&
+                preferred != null &&
+                preferred != currentSni
+
+            var content = config.content
+            var usedSni = config.usedSniDomain
+            if (canSwapSni) {
+                content = AwgConfigSanitizer.replaceI1Line(
+                    content,
+                    QuicMaskGenerator.generateI1Line(preferred!!)
+                )
+                usedSni = preferred
+            }
+            val existingLocalPort = AwgConfigSanitizer.extractListenPort(content)
+            if (existingLocalPort != null) {
+                val freshPort = AwgConfigSanitizer.randomLocalListenPort(exclude = existingLocalPort)
+                content = AwgConfigSanitizer.replaceOrAddListenPort(content, freshPort)
+            }
+            return if (content == config.content && usedSni == config.usedSniDomain) {
+                config
+            } else {
+                config.copy(content = content, usedSniDomain = usedSni)
+            }
         }
 
         /**

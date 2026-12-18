@@ -190,42 +190,49 @@ class DiagnosticsEngine(
 
     /**
      * Neutral liveness probe for live tunnel verification in RU mobile networks: checks lightweight
-     * `generate_204` endpoints (4-5 s per probe, at most 9 s total), without using Telegram as a
-     * hard kill trigger. Returns `httpsOk = true` when at least one neutral HTTPS endpoint
-     * responds through the tunnel.
+     * `generate_204` endpoints concurrently (3 s per probe, at most ~3 s total), without using
+     * Telegram as a hard kill trigger. Returns `httpsOk = true` when at least one neutral HTTPS
+     * endpoint responds through the tunnel.
      */
     suspend fun verifyTunnelConnectivity(): TunnelTrafficCheckResult = withContext(Dispatchers.IO) {
-        for ((url, timeoutSec) in NEUTRAL_CONNECTIVITY_PROBES) {
-            val client = clientFactory().newBuilder()
-                .connectTimeout(timeoutSec, TimeUnit.SECONDS)
-                .readTimeout(timeoutSec, TimeUnit.SECONDS)
-                .callTimeout(timeoutSec, TimeUnit.SECONDS)
-                .retryOnConnectionFailure(false)
-                .build()
-            try {
-                val (ok, latencyMs) = probeNeutralHttps(client, url)
-                if (ok) {
-                    return@withContext TunnelTrafficCheckResult(
-                        httpsOk = true,
-                        telegramOk = false,
-                        warpActive = false,
-                        latencyMs = latencyMs,
-                        exitColo = null,
-                        exitCountryCode = null
-                    )
+        val probes = NEUTRAL_CONNECTIVITY_PROBES
+        val results = coroutineScope {
+            probes.map { (url, timeoutSec) ->
+                async {
+                    val client = clientFactory().newBuilder()
+                        .connectTimeout(timeoutSec, TimeUnit.SECONDS)
+                        .readTimeout(timeoutSec, TimeUnit.SECONDS)
+                        .callTimeout(timeoutSec, TimeUnit.SECONDS)
+                        .retryOnConnectionFailure(false)
+                        .build()
+                    try {
+                        probeNeutralHttps(client, url)
+                    } finally {
+                        runCatching { client.connectionPool.evictAll() }
+                    }
                 }
-            } finally {
-                runCatching { client.connectionPool.evictAll() }
-            }
+            }.awaitAll()
         }
-        TunnelTrafficCheckResult(
-            httpsOk = false,
-            telegramOk = false,
-            warpActive = false,
-            latencyMs = 0L,
-            exitColo = null,
-            exitCountryCode = null
-        )
+        val successfulLatency = results.firstOrNull { it.first }?.second
+        if (successfulLatency != null) {
+            TunnelTrafficCheckResult(
+                httpsOk = true,
+                telegramOk = false,
+                warpActive = false,
+                latencyMs = successfulLatency,
+                exitColo = null,
+                exitCountryCode = null
+            )
+        } else {
+            TunnelTrafficCheckResult(
+                httpsOk = false,
+                telegramOk = false,
+                warpActive = false,
+                latencyMs = 0L,
+                exitColo = null,
+                exitCountryCode = null
+            )
+        }
     }
 
     private fun probeNeutralHttps(client: OkHttpClient, url: String): Pair<Boolean, Long> {
@@ -704,8 +711,8 @@ class DiagnosticsEngine(
         private const val TRAFFIC_CHECK_TIMEOUT_SEC = 3L
         private const val TRAFFIC_CHECK_CALL_TIMEOUT_SEC = 4L
         internal val NEUTRAL_CONNECTIVITY_PROBES = listOf(
-            "https://connectivitycheck.gstatic.com/generate_204" to 5L,
-            "https://cp.cloudflare.com/generate_204" to 4L
+            "https://connectivitycheck.gstatic.com/generate_204" to 3L,
+            "https://cp.cloudflare.com/generate_204" to 3L
         )
         private const val DETAILED_READ_TIMEOUT_SEC = 4L
         private const val DETAILED_CALL_TIMEOUT_SEC = 5L

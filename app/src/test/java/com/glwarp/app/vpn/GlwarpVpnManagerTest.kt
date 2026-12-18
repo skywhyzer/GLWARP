@@ -1,5 +1,6 @@
 package com.glwarp.app.vpn
 
+import com.glwarp.app.core.QuicMaskGenerator
 import com.glwarp.app.model.AppSplitMode
 import com.glwarp.app.model.VpnProvider
 import org.amnezia.awg.config.Config
@@ -129,24 +130,46 @@ class GlwarpVpnManagerTest {
     fun `max recoveries and stall timeouts are conservative for Proton`() {
         assertEquals(2 + 2, GlwarpVpnManager.maxRecoveriesForProvider(VpnProvider.PROTON_VPN, 2))
         assertEquals(2 + 1, GlwarpVpnManager.maxRecoveriesForProvider(VpnProvider.CLOUDFLARE_WARP, 1))
-        assertEquals(12_000L, GlwarpVpnManager.handshakeStallTimeoutMsForProvider(VpnProvider.PROTON_VPN))
+        assertEquals(8_000L, GlwarpVpnManager.handshakeStallTimeoutMsForProvider(VpnProvider.PROTON_VPN))
         assertEquals(7_000L, GlwarpVpnManager.handshakeStallTimeoutMsForProvider(VpnProvider.CLOUDFLARE_WARP))
         assertEquals(30_000L, GlwarpVpnManager.rxStallTimeoutMsForProvider(VpnProvider.PROTON_VPN))
         assertEquals(15_000L, GlwarpVpnManager.rxStallTimeoutMsForProvider(VpnProvider.CLOUDFLARE_WARP))
     }
 
     @Test
-    fun `proton recovery SNI selection includes working RU SNI and avoids current and failed`() {
-        assertEquals("ivi.ru", GlwarpVpnManager.selectProtonRecoverySni("kopilkaurokov.ru", 1))
-        assertEquals("kopilkaurokov.ru", GlwarpVpnManager.selectProtonRecoverySni("ivi.ru", 1))
+    fun `proton recovery SNI selection prefers reliable RU SNI and avoids current and failed`() {
+        // Flaky domains such as ivi.ru/kopilkaurokov.ru must not be picked ahead of dnevnik.ru.
+        assertEquals("dnevnik.ru", GlwarpVpnManager.selectProtonRecoverySni("kopilkaurokov.ru", 1))
+        assertEquals("dnevnik.ru", GlwarpVpnManager.selectProtonRecoverySni("ivi.ru", 1))
+        assertEquals("ozon.ru", GlwarpVpnManager.selectProtonRecoverySni("dnevnik.ru", 1))
+
+        assertEquals(
+            "dnevnik.ru",
+            GlwarpVpnManager.selectProtonRecoverySni(
+                currentSni = "ivi.ru",
+                attempt = 1,
+                preferredSni = "dnevnik.ru"
+            )
+        )
+        assertEquals(
+            "ozon.ru",
+            GlwarpVpnManager.selectProtonRecoverySni(
+                currentSni = "kopilkaurokov.ru",
+                attempt = 2,
+                recentlyFailedSni = setOf("dnevnik.ru"),
+                preferredSni = "dnevnik.ru"
+            )
+        )
+
         val picked = GlwarpVpnManager.selectProtonRecoverySni(
             currentSni = "ivi.ru",
             attempt = 3,
-            recentlyFailedSni = setOf("kopilkaurokov.ru", "gosuslugi.ru")
+            recentlyFailedSni = setOf("kopilkaurokov.ru", "gosuslugi.ru", "dnevnik.ru")
         )
         assertNotEquals("ivi.ru", picked)
         assertNotEquals("kopilkaurokov.ru", picked)
         assertNotEquals("gosuslugi.ru", picked)
+        assertNotEquals("dnevnik.ru", picked)
         assertTrue(picked in GlwarpVpnManager.PROTON_RECOVERY_SNI_DOMAINS)
     }
 
@@ -186,9 +209,31 @@ class GlwarpVpnManagerTest {
         assertEquals("185.107.56.28:500", AwgConfigSanitizer.extractEndpoint(second.configText))
         assertNotEquals(mutation.localPort, second.localPort)
         assertNotEquals(mutation.sni, second.sni)
+        assertEquals("ozon.ru", second.sni)
         assertTrue(second.configText.contains("ContentPaddingAddition = 16-64"))
         assertTrue(second.configText.contains("RekeyAfterTime = 110-140"))
         assertTrue(second.configText.contains("KeepaliveTimeout = 8-14"))
+    }
+
+    @Test
+    fun `proton recovery uses remembered working SNI as first fallback`() {
+        val base = protonConfig("185.107.56.28:500")
+        val mutation = GlwarpVpnManager.buildProtonRecoveryMutation(
+            baseConfigText = base,
+            currentSni = "kopilkaurokov.ru",
+            attempt = 1,
+            currentLocalPort = null,
+            preferredSni = "dnevnik.ru"
+        )
+
+        assertEquals("dnevnik.ru", mutation.sni)
+        assertEquals("185.107.56.28:500", AwgConfigSanitizer.extractEndpoint(mutation.configText))
+        assertEquals(
+            "dnevnik.ru",
+            QuicMaskGenerator.extractSniFromI1(
+                mutation.configText.lines().first { it.startsWith("I1 = ") }
+            )
+        )
     }
 
     @Test

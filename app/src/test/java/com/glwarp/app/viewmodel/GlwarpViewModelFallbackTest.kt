@@ -1,13 +1,18 @@
 package com.glwarp.app.viewmodel
 
+import com.glwarp.app.core.QuicMaskGenerator
+import com.glwarp.app.model.AppSplitMode
 import com.glwarp.app.model.EndpointMemorySnapshot
 import com.glwarp.app.model.GeneratedConfig
+import com.glwarp.app.model.GeneratorSettings
 import com.glwarp.app.model.GeneratorTarget
 import com.glwarp.app.model.ProtonServer
 import com.glwarp.app.model.ProtonStoredCredentials
 import com.glwarp.app.model.VpnProvider
+import com.glwarp.app.vpn.AwgConfigSanitizer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -216,6 +221,123 @@ class GlwarpViewModelFallbackTest {
         assertEquals(proton, GlwarpViewModel.applyProtonPrivateKey(proton, noCert))
         assertEquals(proton, GlwarpViewModel.applyProtonPrivateKey(proton, blankKey))
         assertEquals(warp, GlwarpViewModel.applyProtonPrivateKey(warp, registered))
+    }
+
+    private fun quicProtonConfig(
+        sni: String = "kopilkaurokov.ru",
+        listenPort: Int? = 30_000,
+        customI1Enabled: Boolean = false,
+        customI1Domain: String = ""
+    ): GeneratedConfig {
+        val i1 = QuicMaskGenerator.generateI1Line(sni)
+        val portLine = if (listenPort != null) "ListenPort = $listenPort\n" else ""
+        val content = """
+            [Interface]
+            PrivateKey = oldKey
+            Address = 10.2.0.2/32
+            DNS = 1.1.1.1, 1.0.0.1
+            MTU = 1280
+            S1 = 0
+            S2 = 0
+            S3 = 0
+            S4 = 0
+            Jc = 120
+            Jmin = 25
+            Jmax = 1000
+            H1 = 1
+            H2 = 2
+            H3 = 3
+            H4 = 4
+            $portLine$i1
+            ContentPaddingAddition = 16-64
+            RekeyAfterTime = 110-140
+            KeepaliveTimeout = 8-14
+
+            [Peer]
+            PublicKey = peerKey
+            Endpoint = 185.107.56.28:500
+            AllowedIPs = 0.0.0.0/0
+        """.trimIndent()
+        return GeneratedConfig(
+            id = "p",
+            fileName = "Proton_NL_123_500.conf",
+            content = content,
+            target = GeneratorTarget.AWG_V2,
+            createdAtMillis = 100L,
+            summary = "Proton VPN • AWG 3.1",
+            usedSniDomain = sni,
+            provider = VpnProvider.PROTON_VPN,
+            serverName = "NL-FREE#123"
+        )
+    }
+
+    @Test
+    fun `prepareProtonConfigForConnect applies remembered RU SNI and rotates local ListenPort while preserving tunnel params`() {
+        val config = quicProtonConfig(sni = "kopilkaurokov.ru", listenPort = 30_000)
+        val memory = EndpointMemorySnapshot(preferredSni = "dnevnik.ru")
+        val prepared = GlwarpViewModel.prepareProtonConfigForConnect(
+            config = config,
+            memory = memory,
+            settings = GeneratorSettings()
+        )
+
+        assertEquals(config.id, prepared.id)
+        assertEquals("dnevnik.ru", prepared.usedSniDomain)
+        val i1Line = prepared.content.lines().first { it.startsWith("I1 = ") }
+        assertEquals("dnevnik.ru", QuicMaskGenerator.extractSniFromI1(i1Line))
+        assertNotEquals(30_000, AwgConfigSanitizer.extractListenPort(prepared.content))
+        assertTrue(AwgConfigSanitizer.extractListenPort(prepared.content) in 20_000..60_000)
+        assertTrue(prepared.content.contains("Jc = 120"))
+        assertTrue(prepared.content.contains("Jmin = 25"))
+        assertTrue(prepared.content.contains("Jmax = 1000"))
+        assertTrue(prepared.content.contains("MTU = 1280"))
+        assertTrue(prepared.content.contains("H1 = 1"))
+        assertTrue(prepared.content.contains("H2 = 2"))
+        assertTrue(prepared.content.contains("H3 = 3"))
+        assertTrue(prepared.content.contains("H4 = 4"))
+        assertTrue(prepared.content.contains("S1 = 0"))
+        assertTrue(prepared.content.contains("ContentPaddingAddition = 16-64"))
+        assertEquals("185.107.56.28:500", AwgConfigSanitizer.extractEndpoint(prepared.content))
+    }
+
+    @Test
+    fun `prepareProtonConfigForConnect ignores failed or non-neutral remembered SNI and keeps custom I1`() {
+        val config = quicProtonConfig(sni = "ivi.ru", listenPort = null)
+        val failedPreferred = GlwarpViewModel.prepareProtonConfigForConnect(
+            config = config,
+            memory = EndpointMemorySnapshot(
+                preferredSni = "dnevnik.ru",
+                recentlyFailedSni = setOf("dnevnik.ru")
+            ),
+            settings = GeneratorSettings()
+        )
+        assertEquals("ivi.ru", failedPreferred.usedSniDomain)
+
+        val nonNeutralPreferred = GlwarpViewModel.prepareProtonConfigForConnect(
+            config = config,
+            memory = EndpointMemorySnapshot(preferredSni = "example.com"),
+            settings = GeneratorSettings()
+        )
+        assertEquals("ivi.ru", nonNeutralPreferred.usedSniDomain)
+
+        val customConfig = quicProtonConfig(sni = "example.org", listenPort = null)
+        val customPrepared = GlwarpViewModel.prepareProtonConfigForConnect(
+            config = customConfig,
+            memory = EndpointMemorySnapshot(preferredSni = "dnevnik.ru"),
+            settings = GeneratorSettings(customI1Enabled = true, customI1Domain = "example.org")
+        )
+        assertEquals("example.org", customPrepared.usedSniDomain)
+    }
+
+    @Test
+    fun `prepareProtonConfigForConnect leaves WARP profiles untouched`() {
+        val warp = cfg("w", "warp", "8.47.69.3:894", provider = VpnProvider.CLOUDFLARE_WARP)
+        val prepared = GlwarpViewModel.prepareProtonConfigForConnect(
+            config = warp,
+            memory = EndpointMemorySnapshot(preferredSni = "dnevnik.ru"),
+            settings = GeneratorSettings()
+        )
+        assertEquals(warp, prepared)
     }
 
     @Test

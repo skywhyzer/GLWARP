@@ -791,16 +791,17 @@ class GlwarpVpnManager private constructor(private val appContext: Context) {
         if (isProton) {
             val bucket = NetworkBucketResolver.currentBucket(appContext)
             val currentSni = session.config.resolveSniDomain()
-            val recentlyFailed = runCatching {
-                endpointStatsRepo.snapshot(bucket).recentlyFailedSni
-            }.getOrDefault(emptySet())
+            val memory = runCatching { endpointStatsRepo.snapshot(bucket) }.getOrNull()
+            val recentlyFailed = memory?.recentlyFailedSni.orEmpty()
+            val preferredSni = memory?.preferredSni
             val currentLocalPort = AwgConfigSanitizer.extractListenPort(session.finalConfigText)
             val mutation = buildProtonRecoveryMutation(
                 baseConfigText = session.originalFinalConfigText,
                 currentSni = currentSni,
                 attempt = nextServerAttempt,
                 currentLocalPort = currentLocalPort,
-                recentlyFailedSni = recentlyFailed
+                recentlyFailedSni = recentlyFailed,
+                preferredSni = preferredSni
             )
             val reparsed = runCatching {
                 Config.parse(BufferedReader(StringReader(mutation.configText)))
@@ -811,7 +812,7 @@ class GlwarpVpnManager private constructor(private val appContext: Context) {
             )
             val newEndpoint = AwgConfigSanitizer.extractEndpoint(mutation.configText)
                 .ifBlank { session.endpoint }
-            val stepText = "Попытка $nextServerAttempt/$maxSameServerAttempts: SNI ${mutation.sni}, локальный порт ${mutation.localPort}"
+            val stepText = "Попытка $nextServerAttempt/$maxSameServerAttempts: SNI ${mutation.sni}"
             Log.i(
                 TAG,
                 "Proton recovery keeps endpoint ${session.endpoint}: SNI=$currentSni -> ${mutation.sni}, " +
@@ -865,42 +866,42 @@ class GlwarpVpnManager private constructor(private val appContext: Context) {
                 sessionAtStart?.appSplitMode ?: AppSplitMode.ALL
             )
 
-            var result = if (probeInsideVpn) {
+            // Wait for the handshake instead of firing long HTTPS probes into a tunnel that is
+            // still negotiating. A working Proton channel negotiates in ~1s; a blocked SNI/local
+            // port fails fast and hands over to automatic SNI/ListenPort recovery.
+            var stats = _vpnTrafficStats.value
+            val handshakeDeadline = System.currentTimeMillis() + VERIFICATION_HANDSHAKE_WAIT_MS
+            while (isActive &&
+                sessionGeneration == generation &&
+                stats.lastHandshakeMillis <= 0L &&
+                System.currentTimeMillis() < handshakeDeadline
+            ) {
+                delay(HANDSHAKE_POLL_STEP_MS)
+                if (!isActive || sessionGeneration != generation) return@launch
+                stats = _vpnTrafficStats.value
+            }
+            if (!isActive || sessionGeneration != generation) return@launch
+
+            val handshakePresent = stats.lastHandshakeMillis > 0L
+            var result = if (probeInsideVpn && handshakePresent) {
                 runCatching { diagnosticsEngine.verifyTunnelConnectivity() }.getOrNull()
             } else {
                 null
             }
             if (!isActive || sessionGeneration != generation) return@launch
-            val earlyStats = _vpnTrafficStats.value
-            if (probeInsideVpn &&
-                result?.httpsOk != true &&
-                !shouldTrustTunnelTraffic(earlyStats.lastHandshakeMillis, earlyStats.rxBytes)
-            ) {
-                delay(VERIFICATION_RETRY_DELAY_MS)
-                if (!isActive || sessionGeneration != generation) return@launch
-                result = runCatching { diagnosticsEngine.verifyTunnelConnectivity() }.getOrNull()
-                if (!isActive || sessionGeneration != generation) return@launch
-            }
 
-            var stats = _vpnTrafficStats.value
-            if (result?.httpsOk != true) {
-                val waitMs = if (probeInsideVpn) {
-                    VERIFICATION_TRAFFIC_EVIDENCE_WAIT_MS
-                } else {
-                    INCLUDE_MODE_HANDSHAKE_WAIT_MS
-                }
-                val evidenceDeadline = System.currentTimeMillis() + waitMs
+            if (probeInsideVpn && handshakePresent && result?.httpsOk != true) {
+                val evidenceDeadline = System.currentTimeMillis() + VERIFICATION_TRAFFIC_EVIDENCE_WAIT_MS
                 while (isActive &&
                     sessionGeneration == generation &&
                     System.currentTimeMillis() < evidenceDeadline
                 ) {
                     stats = _vpnTrafficStats.value
                     if (shouldTrustTunnelTraffic(stats.lastHandshakeMillis, stats.rxBytes)) break
-                    if (!probeInsideVpn && stats.lastHandshakeMillis > 0L) break
                     delay(HANDSHAKE_POLL_STEP_MS)
                 }
-                stats = _vpnTrafficStats.value
             }
+            stats = _vpnTrafficStats.value
 
             val verifiedByProbe = result?.httpsOk == true
             val verifiedByTraffic = shouldTrustTunnelTraffic(stats.lastHandshakeMillis, stats.rxBytes) ||
@@ -967,14 +968,18 @@ class GlwarpVpnManager private constructor(private val appContext: Context) {
                 )
             if (session != null) {
                 val bucket = NetworkBucketResolver.currentBucket(appContext)
-                if (stats.lastHandshakeMillis <= 0L) {
+                val isProton = session.originalConfig.provider == VpnProvider.PROTON_VPN
+                val failedSni = session.config.resolveSniDomain()?.takeIf { it.isNotBlank() }
+                if (isProton) {
+                    // Proton keeps the remote endpoint fixed: a failed attempt is attributed to
+                    // the current SNI/local port, never to the server address.
+                    failedSni?.let { sni -> endpointStatsRepo.recordFailedSni(sni, bucket) }
+                } else if (stats.lastHandshakeMillis <= 0L) {
                     if (session.endpoint.isNotBlank()) {
                         endpointStatsRepo.recordFailure(session.endpoint, bucket)
                     }
                 } else {
-                    session.config.resolveSniDomain()?.takeIf { it.isNotBlank() }?.let { sni ->
-                        endpointStatsRepo.recordFailedSni(sni, bucket)
-                    }
+                    failedSni?.let { sni -> endpointStatsRepo.recordFailedSni(sni, bucket) }
                 }
             }
             if (shouldRecover) {
@@ -1194,15 +1199,14 @@ class GlwarpVpnManager private constructor(private val appContext: Context) {
         private const val NOTIFICATION_UPDATE_INTERVAL_MS = 5000L
         internal const val VERIFIED_RX_BYTES_THRESHOLD = 2048L
         private const val NETWORK_CHANGE_DEBOUNCE_MS = 800L
-        private const val VERIFICATION_SETTLE_DELAY_MS = 400L
-        private const val HANDSHAKE_POLL_STEP_MS = 200L
-        private const val VERIFICATION_RETRY_DELAY_MS = 1_500L
-        private const val VERIFICATION_TRAFFIC_EVIDENCE_WAIT_MS = 3_000L
-        private const val INCLUDE_MODE_HANDSHAKE_WAIT_MS = 12_000L
-        private const val PROTON_HANDSHAKE_STALL_TIMEOUT_MS = 12_000L
+        private const val VERIFICATION_SETTLE_DELAY_MS = 250L
+        private const val HANDSHAKE_POLL_STEP_MS = 150L
+        private const val VERIFICATION_HANDSHAKE_WAIT_MS = 4_500L
+        private const val VERIFICATION_TRAFFIC_EVIDENCE_WAIT_MS = 600L
+        private const val PROTON_HANDSHAKE_STALL_TIMEOUT_MS = 8_000L
         private const val PROTON_RX_STALL_TIMEOUT_MS = 30_000L
-        private const val PROTON_RECOVERY_BACKOFF_BASE_MS = 2_000L
-        private const val PROTON_RECOVERY_BACKOFF_MAX_MS = 6_000L
+        private const val PROTON_RECOVERY_BACKOFF_BASE_MS = 400L
+        private const val PROTON_RECOVERY_BACKOFF_MAX_MS = 1_200L
         internal const val SAME_SERVER_MAX_ROTATIONS = 2
         internal const val PROTON_MAX_SAME_SERVER_RETRIES = 2
         internal const val MAX_FALLBACK_PROFILES = 3
@@ -1216,17 +1220,30 @@ class GlwarpVpnManager private constructor(private val appContext: Context) {
             "yandex.ru",
             "vk.com"
         )
+        /**
+         * Ordered RU/neutral SNI candidates for automatic Proton fallback. The working top RU
+         * domains come first (dnevnik.ru was verified on LTE), while historically flaky domains
+         * are kept at the tail so first-connect recovery does not pick them ahead of reliable ones.
+         */
         internal val PROTON_RECOVERY_SNI_DOMAINS = listOf(
+            "dnevnik.ru",
+            "ozon.ru",
+            "yandex.ru",
+            "vk.ru",
+            "mail.ru",
+            "gosuslugi.ru",
+            "mos.ru",
+            "rzd.ru",
+            "kinopoisk.ru",
+            "wildberries.ru",
+            "avito.ru",
+            "sberbank.ru",
+            "dzen.ru",
             "ivi.ru",
             "kopilkaurokov.ru",
-            "gosuslugi.ru",
-            "max.ru",
-            "2gis.ru",
             "is74.ru",
-            "yandex.ru",
-            "vk.com",
-            "dnevnik.ru",
-            "sberbank.ru"
+            "max.ru",
+            "2gis.ru"
         )
 
         internal data class ProtonRecoveryMutation(
@@ -1290,18 +1307,31 @@ class GlwarpVpnManager private constructor(private val appContext: Context) {
         internal fun selectProtonRecoverySni(
             currentSni: String?,
             attempt: Int,
-            recentlyFailedSni: Set<String> = emptySet()
+            recentlyFailedSni: Set<String> = emptySet(),
+            preferredSni: String? = null
         ): String {
             val current = currentSni?.trim()?.lowercase(Locale.US)
             val failed = recentlyFailedSni
                 .map { it.trim().lowercase(Locale.US) }
                 .filter { it.isNotEmpty() }
                 .toSet()
-            val candidates = PROTON_RECOVERY_SNI_DOMAINS
-                .filter { it != current && it !in failed }
+            val preferred = preferredSni
+                ?.trim()
+                ?.lowercase(Locale.US)
+                ?.takeIf { it.isNotEmpty() && it != current && it !in failed }
+            val ranked = buildList {
+                if (preferred != null) add(preferred)
+                for (domain in PROTON_RECOVERY_SNI_DOMAINS) {
+                    if (domain != current && domain !in failed && domain !in this) add(domain)
+                }
+            }
+            val candidates = ranked
                 .ifEmpty { PROTON_RECOVERY_SNI_DOMAINS.filter { it != current } }
                 .ifEmpty { PROTON_RECOVERY_SNI_DOMAINS }
-            return candidates[(attempt - 1).coerceAtLeast(0) % candidates.size]
+            // currentSni and recently failed domains are already excluded, so the best remaining
+            // ranked candidate is always first; each recovery attempt advances by recording the
+            // previous SNI as failed before the next reconnect.
+            return candidates.first()
         }
 
         internal fun nextProtonLocalPort(currentPort: Int?, attempt: Int): Int {
@@ -1323,9 +1353,10 @@ class GlwarpVpnManager private constructor(private val appContext: Context) {
             currentSni: String?,
             attempt: Int,
             currentLocalPort: Int?,
-            recentlyFailedSni: Set<String> = emptySet()
+            recentlyFailedSni: Set<String> = emptySet(),
+            preferredSni: String? = null
         ): ProtonRecoveryMutation {
-            val sni = selectProtonRecoverySni(currentSni, attempt, recentlyFailedSni)
+            val sni = selectProtonRecoverySni(currentSni, attempt, recentlyFailedSni, preferredSni)
             val localPort = nextProtonLocalPort(currentLocalPort, attempt)
             var mutatedText = AwgConfigSanitizer.replaceI1Line(
                 baseConfigText,
