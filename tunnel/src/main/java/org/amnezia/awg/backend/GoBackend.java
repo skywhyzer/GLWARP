@@ -403,20 +403,21 @@ public final class GoBackend implements Backend {
                 Log.i(TAG, "Using native Android 13+ excludeRoute for LAN exclusion");
                 sawDefaultRoute = true;
                 builder.addRoute("0.0.0.0", 0);
-                excludeRouteSafely(builder, "10.0.0.0", 8);
-                excludeRouteSafely(builder, "100.64.0.0", 10);
-                excludeRouteSafely(builder, "127.0.0.0", 8);
-                excludeRouteSafely(builder, "169.254.0.0", 16);
-                excludeRouteSafely(builder, "172.16.0.0", 12);
-                excludeRouteSafely(builder, "192.168.0.0", 16);
-                excludeRouteSafely(builder, "224.0.0.0", 4);
-                excludeRouteSafely(builder, "240.0.0.0", 4);
+                final Set<InetAddress> dnsServers = config.getInterface().getDnsServers();
+                excludeRouteSafely(builder, dnsServers, "10.0.0.0", 8);
+                excludeRouteSafely(builder, dnsServers, "100.64.0.0", 10);
+                excludeRouteSafely(builder, dnsServers, "127.0.0.0", 8);
+                excludeRouteSafely(builder, dnsServers, "169.254.0.0", 16);
+                excludeRouteSafely(builder, dnsServers, "172.16.0.0", 12);
+                excludeRouteSafely(builder, dnsServers, "192.168.0.0", 16);
+                excludeRouteSafely(builder, dnsServers, "224.0.0.0", 4);
+                excludeRouteSafely(builder, dnsServers, "240.0.0.0", 4);
 
                 if (hasIpv6Routes(config.getPeers().get(0).getAllowedIps())) {
                     builder.addRoute("::", 0);
-                    excludeRouteSafely(builder, "fc00::", 7);
-                    excludeRouteSafely(builder, "fe80::", 10);
-                    excludeRouteSafely(builder, "ff00::", 8);
+                    excludeRouteSafely(builder, dnsServers, "fc00::", 7);
+                    excludeRouteSafely(builder, dnsServers, "fe80::", 10);
+                    excludeRouteSafely(builder, dnsServers, "ff00::", 8);
                 }
             } else {
                 for (final Peer peer : config.getPeers()) {
@@ -524,6 +525,7 @@ public final class GoBackend implements Backend {
 
     private static void excludeRouteSafely(
             final VpnService.Builder builder,
+            final Set<InetAddress> dnsServers,
             final String ip,
             final int prefixLength
     ) {
@@ -531,9 +533,42 @@ public final class GoBackend implements Backend {
             return;
         }
         try {
-            builder.excludeRoute(new IpPrefix(InetAddress.getByName(ip), prefixLength));
+            final InetAddress networkAddress = InetAddress.getByName(ip);
+            final byte[] networkBytes = networkAddress.getAddress();
+            if (networkBytes != null) {
+                for (final InetAddress dns : dnsServers) {
+                    final byte[] dnsBytes = dns.getAddress();
+                    if (dnsBytes != null
+                            && dnsBytes.length == networkBytes.length
+                            && isAddressInPrefix(dnsBytes, networkBytes, prefixLength)) {
+                        Log.i(TAG, "Skipping excludeRoute " + ip + "/" + prefixLength
+                                + " because tunnel DNS " + dns.getHostAddress() + " is inside it");
+                        return;
+                    }
+                }
+            }
+            builder.excludeRoute(new IpPrefix(networkAddress, prefixLength));
         } catch (final Exception ignored) {
         }
+    }
+
+    private static boolean isAddressInPrefix(
+            final byte[] address,
+            final byte[] network,
+            final int prefixLength
+    ) {
+        final int fullBytes = prefixLength / 8;
+        final int remainingBits = prefixLength % 8;
+        for (int i = 0; i < fullBytes; ++i) {
+            if (address[i] != network[i]) {
+                return false;
+            }
+        }
+        if (remainingBits > 0) {
+            final int mask = (0xFF << (8 - remainingBits)) & 0xFF;
+            return (address[fullBytes] & mask) == (network[fullBytes] & mask);
+        }
+        return true;
     }
 
     /**
