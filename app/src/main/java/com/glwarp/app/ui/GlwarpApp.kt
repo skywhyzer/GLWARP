@@ -16,6 +16,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.NetworkCheck
 import androidx.compose.material.icons.rounded.PowerSettingsNew
@@ -59,6 +60,7 @@ import com.glwarp.app.ui.components.HelpBottomSheet
 import com.glwarp.app.ui.components.HelpIconButton
 import com.glwarp.app.ui.components.HelpTopic
 import com.glwarp.app.ui.components.ImportConfigSheet
+import com.glwarp.app.ui.components.ProjectsBottomSheet
 import com.glwarp.app.ui.screens.AppSplitTunnelScreen
 import com.glwarp.app.ui.screens.ConnectScreen
 import com.glwarp.app.ui.screens.DiagnosticsScreen
@@ -89,6 +91,7 @@ fun GlwarpApp(
     var lastSnackbarIsError by remember { mutableStateOf(false) }
     var activeHelpTopic by remember { mutableStateOf<HelpTopic?>(null) }
     var showImportSheet by remember { mutableStateOf(false) }
+    var showProjectsSheet by remember { mutableStateOf(false) }
 
     val diagnosticReport by viewModel.diagnosticReport.collectAsState()
     val installedApps by viewModel.installedApps.collectAsState()
@@ -176,6 +179,16 @@ fun GlwarpApp(
                             Icon(
                                 imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
                                 contentDescription = "Назад"
+                            )
+                        }
+                    } else if (uiState.currentRoute == AppRoute.CONNECT) {
+                        val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
+                        val heartTint = if (isDark) Color(0xFFFF6B81) else Color(0xFFE53935)
+                        IconButton(onClick = { showProjectsSheet = true }) {
+                            Icon(
+                                imageVector = Icons.Rounded.Favorite,
+                                contentDescription = "Наши проекты",
+                                tint = heartTint
                             )
                         }
                     }
@@ -477,6 +490,12 @@ fun GlwarpApp(
         HelpBottomSheet(
             topic = topic,
             onDismiss = { activeHelpTopic = null }
+        )
+    }
+
+    if (showProjectsSheet) {
+        ProjectsBottomSheet(
+            onDismiss = { showProjectsSheet = false }
         )
     }
 
