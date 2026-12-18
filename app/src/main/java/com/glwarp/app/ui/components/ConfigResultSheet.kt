@@ -373,12 +373,12 @@ fun ConfigResultSheet(
                         containerColor = if (isSnackbarError) {
                             MaterialTheme.colorScheme.errorContainer
                         } else {
-                            MaterialTheme.colorScheme.inverseSurface
+                            MaterialTheme.colorScheme.surfaceContainerHigh
                         },
                         contentColor = if (isSnackbarError) {
                             MaterialTheme.colorScheme.onErrorContainer
                         } else {
-                            MaterialTheme.colorScheme.inverseOnSurface
+                            MaterialTheme.colorScheme.onSurface
                         }
                     )
                 }

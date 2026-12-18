@@ -386,12 +386,12 @@ fun GlwarpApp(
                     containerColor = if (lastSnackbarIsError) {
                         MaterialTheme.colorScheme.errorContainer
                     } else {
-                        MaterialTheme.colorScheme.inverseSurface
+                        MaterialTheme.colorScheme.surfaceContainerHigh
                     },
                     contentColor = if (lastSnackbarIsError) {
                         MaterialTheme.colorScheme.onErrorContainer
                     } else {
-                        MaterialTheme.colorScheme.inverseOnSurface
+                        MaterialTheme.colorScheme.onSurface
                     }
                 )
             }
