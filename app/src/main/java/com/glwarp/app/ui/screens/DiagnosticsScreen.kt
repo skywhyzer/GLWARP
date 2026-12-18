@@ -1,6 +1,7 @@
 package com.glwarp.app.ui.screens
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -24,6 +25,7 @@ import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.SwapHoriz
+import androidx.compose.material.icons.rounded.TravelExplore
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.CardDefaults
@@ -31,10 +33,12 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
@@ -45,6 +49,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.glwarp.app.core.DiagnosticsEngine
+import com.glwarp.app.model.AutoPortPickerState
 import com.glwarp.app.model.DiagnosticCheckItem
 import com.glwarp.app.model.DiagnosticCheckStatus
 import com.glwarp.app.model.DiagnosticReport
@@ -60,10 +65,13 @@ import java.util.Locale
 fun DiagnosticsScreen(
     report: DiagnosticReport,
     vpnStatus: VpnStatus,
+    autoPortPickerState: AutoPortPickerState = AutoPortPickerState(),
     onRunDiagnostics: () -> Unit,
     onCopyReport: () -> Unit,
     onRerollEndpoint: () -> Unit,
     onCycleJunk: () -> Unit,
+    onAutoPickPort: () -> Unit = {},
+    onCancelAutoPickPort: () -> Unit = {},
     onShowHelp: (HelpTopic) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -93,6 +101,7 @@ fun DiagnosticsScreen(
             DiagnosticsSummaryCard(
                 report = report,
                 okGreen = okGreen,
+                warnAmber = warnAmber,
                 onShowHelp = { onShowHelp(GlwarpHelpTopics.diagnosticsOverview) }
             )
         }
@@ -158,48 +167,82 @@ fun DiagnosticsScreen(
             }
         }
 
+        item(key = "auto_port_picker") {
+            AnimatedVisibility(visible = autoPortPickerState.isRunning) {
+                AutoPortPickerProgressCard(
+                    state = autoPortPickerState,
+                    onCancel = onCancelAutoPickPort
+                )
+            }
+        }
+
         item(key = "recovery_row") {
             AnimatedVisibility(visible = showRecoveryRow) {
-                Row(
+                Column(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    OutlinedButton(
-                        onClick = onRerollEndpoint,
-                        modifier = Modifier.weight(1f),
+                    FilledTonalButton(
+                        onClick = onAutoPickPort,
+                        enabled = !autoPortPickerState.isRunning,
+                        modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(14.dp),
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 11.dp)
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.SwapHoriz,
+                            imageVector = Icons.Rounded.TravelExplore,
                             contentDescription = null,
                             modifier = Modifier.size(18.dp)
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = "Сменить порт",
+                            text = "Автоподбор порта",
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
                     }
 
-                    OutlinedButton(
-                        onClick = onCycleJunk,
-                        modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(14.dp),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 11.dp)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.AutoFixHigh,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = "Сменить мусор",
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                        OutlinedButton(
+                            onClick = onRerollEndpoint,
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(14.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 11.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.SwapHoriz,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Сменить порт",
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+
+                        OutlinedButton(
+                            onClick = onCycleJunk,
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(14.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 11.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.AutoFixHigh,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Сменить мусор",
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
                 }
             }
@@ -224,6 +267,7 @@ fun DiagnosticsScreen(
 private fun DiagnosticsSummaryCard(
     report: DiagnosticReport,
     okGreen: Color,
+    warnAmber: Color,
     onShowHelp: () -> Unit
 ) {
     val headerTitle = report.summaryTitle.ifBlank {
@@ -266,6 +310,37 @@ private fun DiagnosticsSummaryCard(
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+            }
+
+            if (report.whitelistSuspected) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    color = warnAmber.copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, warnAmber.copy(alpha = 0.35f))
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.Top,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.WarningAmber,
+                            contentDescription = null,
+                            tint = warnAmber,
+                            modifier = Modifier
+                                .padding(top = 1.dp)
+                                .size(20.dp)
+                        )
+                        Text(
+                            text = "Вероятен режим белых списков (БС): при активной сети недоступны 1.1.1.1:443 и 8.8.8.8:443. Обычный WARP/AWG не работает, пока оператор не отключит БС.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                }
             }
 
             if (!report.exitIp.isNullOrBlank()) {
@@ -325,6 +400,64 @@ private fun DiagnosticsSummaryCard(
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AutoPortPickerProgressCard(
+    state: AutoPortPickerState,
+    onCancel: () -> Unit
+) {
+    ElevatedCard(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.elevatedCardColors(
+            containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f)
+        )
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "Автоподбор порта (${state.currentStep}/${state.totalSteps})",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.weight(1f)
+                )
+                TextButton(
+                    onClick = onCancel,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                ) {
+                    Text("Отмена")
+                }
+            }
+            if (state.totalSteps > 0) {
+                LinearProgressIndicator(
+                    progress = {
+                        (state.currentStep.toFloat() / state.totalSteps.toFloat()).coerceIn(0f, 1f)
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
+            } else {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            }
+            if (state.statusText.isNotBlank()) {
+                Text(
+                    text = state.statusText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
         }
     }

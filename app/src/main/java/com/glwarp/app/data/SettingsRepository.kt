@@ -130,7 +130,7 @@ class SettingsRepository(context: Context) {
             customJmin = obj.optStringOrDefault("customJmin", defaults.customJmin),
             customJmax = obj.optStringOrDefault("customJmax", defaults.customJmax),
             customEndpoint = obj.optStringOrDefault("customEndpoint", defaults.customEndpoint),
-            quickConnectVariant = obj.optInt("quickConnectVariant", defaults.quickConnectVariant).coerceIn(1, 3),
+            quickConnectVariant = obj.optInt("quickConnectVariant", defaults.quickConnectVariant).coerceIn(1, 4),
             themeMode = AppThemeMode.fromName(obj.optStringOrDefault("themeMode", defaults.themeMode.name)),
             dynamicColor = obj.optBoolean("dynamicColor", defaults.dynamicColor),
             selectedConfigId = if (obj.has("selectedConfigId") && !obj.isNull("selectedConfigId")) {

@@ -137,6 +137,7 @@ class HistoryRepository(context: Context) {
         put("target", config.target.name)
         put("createdAtMillis", config.createdAtMillis)
         put("summary", config.summary)
+        put("usedSniDomain", config.usedSniDomain ?: JSONObject.NULL)
     }
 
     private fun fromJson(obj: JSONObject): GeneratedConfig? {
@@ -145,13 +146,19 @@ class HistoryRepository(context: Context) {
         val content = obj.optString("content")
         if (id.isBlank() || fileName.isBlank()) return null
         val target = GeneratorTarget.fromNameOrNull(obj.optString("target")) ?: return null
+        val usedSniDomain = if (obj.has("usedSniDomain") && !obj.isNull("usedSniDomain")) {
+            obj.optString("usedSniDomain").takeIf { it.isNotBlank() && it != "null" }
+        } else {
+            null
+        }
         return GeneratedConfig(
             id = id,
             fileName = fileName,
             content = content,
             target = target,
             createdAtMillis = obj.optLong("createdAtMillis", 0L),
-            summary = obj.optString("summary", "")
+            summary = obj.optString("summary", ""),
+            usedSniDomain = usedSniDomain
         )
     }
 

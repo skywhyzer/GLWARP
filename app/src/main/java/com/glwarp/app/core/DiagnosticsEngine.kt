@@ -14,6 +14,7 @@ import com.glwarp.app.model.extractEndpoint
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import okhttp3.Dns
 import okhttp3.OkHttpClient
@@ -22,6 +23,7 @@ import java.net.DatagramSocket
 import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.Socket
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 
@@ -31,7 +33,8 @@ import java.util.concurrent.TimeUnit
  */
 class DiagnosticsEngine(
     private val appContext: Context,
-    private val clientFactory: () -> OkHttpClient = { buildFreshClient() }
+    private val clientFactory: () -> OkHttpClient = { buildFreshClient() },
+    private val tcpProbe: (host: String, port: Int, timeoutMs: Int) -> Boolean = ::defaultTcpProbe
 ) {
 
     suspend fun runFullDiagnostics(
@@ -44,6 +47,7 @@ class DiagnosticsEngine(
         try {
             val initialChecks = listOf(
                 DiagnosticCheckItem("network", "Сеть устройства", DiagnosticCheckStatus.RUNNING, "Проверка подключения…"),
+                DiagnosticCheckItem("whitelist", "Режим белых списков (БС)", DiagnosticCheckStatus.PENDING, "Ожидание…"),
                 DiagnosticCheckItem("dns", "DNS-резолвер", DiagnosticCheckStatus.PENDING, "Ожидание…"),
                 DiagnosticCheckItem("mirrors", "Серверы ключей WARP", DiagnosticCheckStatus.PENDING, "Ожидание…"),
                 DiagnosticCheckItem("tunnel", "Туннель и Handshake", DiagnosticCheckStatus.PENDING, "Ожидание…"),
@@ -67,6 +71,14 @@ class DiagnosticsEngine(
             // 1. Network
             val networkCheck = checkNetwork()
             updateCheck("network", networkCheck.first, networkCheck.second)
+
+            // 1a. Indirect Whitelist Mode (БС) check
+            updateCheck("whitelist", DiagnosticCheckStatus.RUNNING, "Проверка 1.1.1.1:443 и 8.8.8.8:443…")
+            val whitelistResult = evaluateWhitelistMode(vpnStatus.state, networkCheck.first) { host, port, timeoutMs ->
+                withContext(Dispatchers.IO) { tcpProbe(host, port, timeoutMs) }
+            }
+            report = report.copy(whitelistSuspected = whitelistResult.suspected)
+            updateCheck("whitelist", whitelistResult.status, whitelistResult.detail)
 
             // 2. DNS
             updateCheck("dns", DiagnosticCheckStatus.RUNNING, "Резолв cloudflare.com…")
@@ -320,28 +332,6 @@ class DiagnosticsEngine(
         )
     }
 
-    private fun buildSummary(report: DiagnosticReport, vpnStatus: VpnStatus): Pair<String, String> {
-        val errors = report.checks.count { it.status == DiagnosticCheckStatus.ERROR }
-        val warnings = report.checks.count { it.status == DiagnosticCheckStatus.WARNING }
-        val tunnelWarn = report.checks.firstOrNull { it.id == "tunnel" }?.status == DiagnosticCheckStatus.WARNING
-
-        return when {
-            errors == 0 && warnings == 0 -> {
-                if (vpnStatus.state == VpnConnectionState.CONNECTED) {
-                    "Всё работает отлично" to "Туннель активен, Handshake подтверждён, соединение стабильно."
-                } else {
-                    "Сеть готова к подключению" to "Ошибок не найдено. Можно нажимать кнопку подключения на главном экране."
-                }
-            }
-            tunnelWarn && vpnStatus.state == VpnConnectionState.CONNECTED ->
-                "Туннель не получает ответ" to "Нажмите «Сменить порт» или «Сменить мусор» — провайдер, вероятно, режет текущий UDP-порт или профиль обфускации."
-            errors > 0 ->
-                "Обнаружены проблемы ($errors)" to "Проверьте пункты с красным значком ниже и при активном VPN попробуйте сменить порт или мусор."
-            else ->
-                "Есть замечания ($warnings)" to "Обратите внимание на пункты с жёлтым значком."
-        }
-    }
-
     private fun splitHostPort(endpoint: String): Pair<String, Int?> {
         val trimmed = endpoint.trim()
         return when {
@@ -374,6 +364,9 @@ class DiagnosticsEngine(
         if (report.summaryTitle.isNotBlank()) {
             appendLine("Итог: ${report.summaryTitle}")
         }
+        if (report.whitelistSuspected) {
+            appendLine("Внимание: вероятен режим белых списков (БС)")
+        }
         if (!report.exitIp.isNullOrBlank()) {
             appendLine("Выход: ${report.exitIp} (${formatCountry(report.exitCountryCode)}, colo=${report.exitColo ?: "-"}, warp=${report.warpState ?: "-"})")
         }
@@ -384,6 +377,112 @@ class DiagnosticsEngine(
     }.trim()
 
     companion object {
+        private const val WHITELIST_PROBE_TIMEOUT_MS = 2500
+
+        internal data class WhitelistProbeResult(
+            val status: DiagnosticCheckStatus,
+            val detail: String,
+            val suspected: Boolean
+        )
+
+        /**
+         * Attempts a direct TCP connection to [host]:[port] within [timeoutMs] and returns
+         * `true` if the handshake succeeds, or `false` on any error/timeout.
+         */
+        fun defaultTcpProbe(host: String, port: Int, timeoutMs: Int): Boolean =
+            try {
+                Socket().use { socket ->
+                    socket.connect(InetSocketAddress(host, port), timeoutMs)
+                    true
+                }
+            } catch (_: Exception) {
+                false
+            }
+
+        /**
+         * Indirectly detects operator Whitelist Mode (режим белых списков, БС) by probing
+         * `1.1.1.1:443` and `8.8.8.8:443` concurrently when VPN is inactive and device network
+         * is available.
+         */
+        internal suspend fun evaluateWhitelistMode(
+            vpnState: VpnConnectionState,
+            networkStatus: DiagnosticCheckStatus,
+            probe: suspend (host: String, port: Int, timeoutMs: Int) -> Boolean
+        ): WhitelistProbeResult {
+            if (vpnState != VpnConnectionState.DISCONNECTED && vpnState != VpnConnectionState.ERROR) {
+                return WhitelistProbeResult(
+                    status = DiagnosticCheckStatus.OK,
+                    detail = "Проверка пропускается при активном VPN (отключите VPN для проверки БС)",
+                    suspected = false
+                )
+            }
+            if (networkStatus == DiagnosticCheckStatus.ERROR) {
+                return WhitelistProbeResult(
+                    status = DiagnosticCheckStatus.WARNING,
+                    detail = "Нет активной сети — невозможно проверить режим белых списков",
+                    suspected = false
+                )
+            }
+
+            val (cfOk, googleOk) = coroutineScope {
+                val cf = async { probe("1.1.1.1", 443, WHITELIST_PROBE_TIMEOUT_MS) }
+                val google = async { probe("8.8.8.8", 443, WHITELIST_PROBE_TIMEOUT_MS) }
+                cf.await() to google.await()
+            }
+
+            return when {
+                !cfOk && !googleOk -> WhitelistProbeResult(
+                    status = DiagnosticCheckStatus.WARNING,
+                    detail = "1.1.1.1:443 и 8.8.8.8:443 недоступны при активной сети — оператор, вероятно, включил режим белых списков (БС). Обычный WARP/AWG в этом режиме не работает, пока БС не отключат.",
+                    suspected = true
+                )
+                cfOk && googleOk -> WhitelistProbeResult(
+                    status = DiagnosticCheckStatus.OK,
+                    detail = "1.1.1.1:443 и 8.8.8.8:443 доступны — признаков режима белых списков нет",
+                    suspected = false
+                )
+                else -> {
+                    val reachable = if (cfOk) "1.1.1.1:443" else "8.8.8.8:443"
+                    val unreachable = if (cfOk) "8.8.8.8:443" else "1.1.1.1:443"
+                    WhitelistProbeResult(
+                        status = DiagnosticCheckStatus.OK,
+                        detail = "Внешний доступ есть ($reachable отвечает, $unreachable недоступен) — режим белых списков не активен",
+                        suspected = false
+                    )
+                }
+            }
+        }
+
+        /**
+         * Builds the user-facing summary title and advice for a finished [DiagnosticReport].
+         */
+        internal fun buildSummary(report: DiagnosticReport, vpnStatus: VpnStatus): Pair<String, String> {
+            if (report.whitelistSuspected) {
+                return "Возможен режим белых списков (БС)" to
+                    "Оператор, вероятно, включил режим белых списков: при активной сети недоступны 1.1.1.1:443 и 8.8.8.8:443. Обычный WARP/AWG в этом режиме не работает, пока БС не отключат."
+            }
+
+            val errors = report.checks.count { it.status == DiagnosticCheckStatus.ERROR }
+            val warnings = report.checks.count { it.status == DiagnosticCheckStatus.WARNING }
+            val tunnelWarn = report.checks.firstOrNull { it.id == "tunnel" }?.status == DiagnosticCheckStatus.WARNING
+
+            return when {
+                errors == 0 && warnings == 0 -> {
+                    if (vpnStatus.state == VpnConnectionState.CONNECTED) {
+                        "Всё работает отлично" to "Туннель активен, Handshake подтверждён, соединение стабильно."
+                    } else {
+                        "Сеть готова к подключению" to "Ошибок не найдено. Можно нажимать кнопку подключения на главном экране."
+                    }
+                }
+                tunnelWarn && vpnStatus.state == VpnConnectionState.CONNECTED ->
+                    "Туннель не получает ответ" to "Нажмите «Сменить порт» или «Сменить мусор» — провайдер, вероятно, режет текущий UDP-порт или профиль обфускации."
+                errors > 0 ->
+                    "Обнаружены проблемы ($errors)" to "Проверьте пункты с красным значком ниже и при активном VPN попробуйте сменить порт или мусор."
+                else ->
+                    "Есть замечания ($warnings)" to "Обратите внимание на пункты с жёлтым значком."
+            }
+        }
+
         fun formatCountry(code: String?): String {
             val upper = code?.trim()?.uppercase(Locale.US).orEmpty()
             if (upper.isBlank()) return "Страна неизвестна"

@@ -38,6 +38,7 @@ import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.NetworkCheck
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.SwapHoriz
+import androidx.compose.material.icons.rounded.TravelExplore
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -47,6 +48,7 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -71,8 +73,10 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.glwarp.app.model.AppSplitMode
+import com.glwarp.app.model.AutoPortPickerState
 import com.glwarp.app.model.GeneratedConfig
 import com.glwarp.app.model.GeneratorSettings
+import com.glwarp.app.model.GeneratorTarget
 import com.glwarp.app.model.VpnConnectionState
 import com.glwarp.app.model.VpnStatus
 import com.glwarp.app.model.VpnTrafficStats
@@ -91,11 +95,14 @@ fun ConnectScreen(
     selectedConfig: GeneratedConfig?,
     history: List<GeneratedConfig>,
     settings: GeneratorSettings,
+    autoPortPickerState: AutoPortPickerState = AutoPortPickerState(),
     onToggleConnect: () -> Unit,
     onSelectConfig: (GeneratedConfig) -> Unit,
     onConnectConfig: (GeneratedConfig) -> Unit,
     onRerollEndpoint: () -> Unit,
     onCycleJunk: () -> Unit,
+    onAutoPickPort: () -> Unit = {},
+    onCancelAutoPickPort: () -> Unit = {},
     onOpenMyConfigs: () -> Unit,
     onOpenGenerator: () -> Unit,
     onOpenSettings: () -> Unit,
@@ -149,9 +156,18 @@ fun ConnectScreen(
             onOpenGenerator = onOpenGenerator
         )
 
+        AnimatedVisibility(visible = autoPortPickerState.isRunning) {
+            AutoPortPickerCard(
+                state = autoPortPickerState,
+                onCancel = onCancelAutoPickPort
+            )
+        }
+
         AnimatedVisibility(visible = isDisconnected) {
             QuickActionsCard(
                 selectedConfig = selectedConfig,
+                autoPickRunning = autoPortPickerState.isRunning,
+                onAutoPickPort = onAutoPickPort,
                 onOpenSettings = onOpenSettings,
                 onOpenAppSplitTunnel = onOpenAppSplitTunnel,
                 onOpenDiagnostics = onOpenDiagnostics,
@@ -173,6 +189,8 @@ fun ConnectScreen(
         AnimatedVisibility(visible = isConnected || isError) {
             QuickRecoveryCard(
                 isTransitioning = isTransitioning,
+                autoPickRunning = autoPortPickerState.isRunning,
+                onAutoPickPort = onAutoPickPort,
                 onRerollEndpoint = onRerollEndpoint,
                 onCycleJunk = onCycleJunk,
                 onOpenGenerator = onOpenGenerator,
@@ -404,7 +422,13 @@ private fun ActiveProfileCard(
 ) {
     val profileTitle = selectedConfig?.fileName ?: "Автоматический профиль"
     val variantLabel = selectedConfig?.target?.displayTitle
-        ?: "Вариант ${settings.quickConnectVariant}"
+        ?: when (settings.quickConnectVariant) {
+            1 -> GeneratorTarget.AWG_V1.displayTitle
+            2 -> GeneratorTarget.AWG_V2.displayTitle
+            3 -> GeneratorTarget.AWG_V3.displayTitle
+            4 -> GeneratorTarget.AWG_V4.displayTitle
+            else -> "Вариант ${settings.quickConnectVariant}"
+        }
 
     ElevatedCard(
         onClick = onOpenPicker,
@@ -548,8 +572,68 @@ private fun ProfileMetaColumn(
 }
 
 @Composable
+private fun AutoPortPickerCard(
+    state: AutoPortPickerState,
+    onCancel: () -> Unit
+) {
+    ElevatedCard(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.elevatedCardColors(
+            containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f)
+        )
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "Автоподбор порта (${state.currentStep}/${state.totalSteps})",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.weight(1f)
+                )
+                TextButton(
+                    onClick = onCancel,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                ) {
+                    Text("Отмена")
+                }
+            }
+            if (state.totalSteps > 0) {
+                LinearProgressIndicator(
+                    progress = {
+                        (state.currentStep.toFloat() / state.totalSteps.toFloat()).coerceIn(0f, 1f)
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
+            } else {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            }
+            if (state.statusText.isNotBlank()) {
+                Text(
+                    text = state.statusText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun QuickActionsCard(
     selectedConfig: GeneratedConfig?,
+    autoPickRunning: Boolean,
+    onAutoPickPort: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenAppSplitTunnel: () -> Unit,
     onOpenDiagnostics: () -> Unit,
@@ -582,6 +666,25 @@ private fun QuickActionsCard(
                 HelpIconButton(
                     onClick = onShowHelp,
                     modifier = Modifier.size(34.dp)
+                )
+            }
+
+            FilledTonalButton(
+                onClick = onAutoPickPort,
+                enabled = !autoPickRunning,
+                modifier = Modifier.fillMaxWidth(),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.TravelExplore,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = "Автоподбор рабочего порта",
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
 
@@ -672,6 +775,25 @@ private fun QuickActionsCard(
                     text = "При первом нажатии на кнопку подключения профиль создастся автоматически.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            FilledTonalButton(
+                onClick = onAutoPickPort,
+                enabled = !autoPickRunning,
+                modifier = Modifier.fillMaxWidth(),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.TravelExplore,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = "Автоподбор рабочего порта",
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
         }
@@ -810,6 +932,8 @@ private fun VpnLiveStatsCard(
 @Composable
 private fun QuickRecoveryCard(
     isTransitioning: Boolean,
+    autoPickRunning: Boolean,
+    onAutoPickPort: () -> Unit,
     onRerollEndpoint: () -> Unit,
     onCycleJunk: () -> Unit,
     onOpenGenerator: () -> Unit,
@@ -842,6 +966,25 @@ private fun QuickRecoveryCard(
                 HelpIconButton(
                     onClick = onShowHelp,
                     modifier = Modifier.size(34.dp)
+                )
+            }
+
+            FilledTonalButton(
+                onClick = onAutoPickPort,
+                enabled = !isTransitioning && !autoPickRunning,
+                modifier = Modifier.fillMaxWidth(),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.TravelExplore,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = "Автоподбор порта",
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
 

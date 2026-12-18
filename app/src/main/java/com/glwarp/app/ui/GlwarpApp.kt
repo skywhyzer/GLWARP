@@ -93,6 +93,7 @@ fun GlwarpApp(
     val diagnosticReport by viewModel.diagnosticReport.collectAsState()
     val installedApps by viewModel.installedApps.collectAsState()
     val isLoadingApps by viewModel.isLoadingApps.collectAsState()
+    val autoPortPickerState by viewModel.autoPortPickerState.collectAsState()
 
     LaunchedEffect(viewModel) {
         viewModel.events.collect { event ->
@@ -151,6 +152,13 @@ fun GlwarpApp(
         {
             onEnsureNotificationPermission()
             viewModel.onCycleJunkAndReconnect()
+        }
+    }
+
+    val handleAutoPickPort = remember(viewModel) {
+        {
+            onEnsureNotificationPermission()
+            viewModel.onStartAutoPortPicker()
         }
     }
 
@@ -327,11 +335,14 @@ fun GlwarpApp(
                 selectedConfig = selectedAwgConfig,
                 history = uiState.history,
                 settings = uiState.settings,
+                autoPortPickerState = autoPortPickerState,
                 onToggleConnect = handleToggleQuickConnect,
                 onSelectConfig = viewModel::onSelectConfig,
                 onConnectConfig = handleConnectConfig,
                 onRerollEndpoint = handleRerollEndpoint,
                 onCycleJunk = handleCycleJunk,
+                onAutoPickPort = handleAutoPickPort,
+                onCancelAutoPickPort = viewModel::onCancelAutoPortPicker,
                 onOpenMyConfigs = { viewModel.navigateTo(AppRoute.CONFIGS) },
                 onOpenGenerator = { viewModel.navigateTo(AppRoute.GENERATOR) },
                 onOpenSettings = { viewModel.navigateTo(AppRoute.SETTINGS) },
@@ -346,6 +357,7 @@ fun GlwarpApp(
                 activeConfigId = uiState.vpnStatus.activeConfig?.id,
                 selectedConfigId = uiState.settings.selectedConfigId,
                 hasCachedKeys = uiState.hasCachedKeys,
+                cachedKeySource = uiState.cachedKeySource,
                 isVpnConnected = isVpnConnected,
                 isVpnTransitioning = isVpnTransitioning,
                 onCreateConfig = { viewModel.navigateTo(AppRoute.GENERATOR) },
@@ -365,6 +377,7 @@ fun GlwarpApp(
                 settings = uiState.settings,
                 loadingTarget = uiState.loadingTarget,
                 hasCachedKeys = uiState.hasCachedKeys,
+                cachedKeySource = uiState.cachedKeySource,
                 onGenerateClick = viewModel::onGenerateClick,
                 onRefreshKeys = viewModel::onRefreshKeys,
                 onOpenSettingsFor = viewModel::onOpenSettingsFor,
@@ -402,6 +415,7 @@ fun GlwarpApp(
             AppRoute.DIAGNOSTICS -> DiagnosticsScreen(
                 report = diagnosticReport,
                 vpnStatus = uiState.vpnStatus,
+                autoPortPickerState = autoPortPickerState,
                 onRunDiagnostics = viewModel::onRunDiagnostics,
                 onCopyReport = {
                     val txt = viewModel.buildDiagnosticReportText()
@@ -409,6 +423,8 @@ fun GlwarpApp(
                 },
                 onRerollEndpoint = handleRerollEndpoint,
                 onCycleJunk = handleCycleJunk,
+                onAutoPickPort = handleAutoPickPort,
+                onCancelAutoPickPort = viewModel::onCancelAutoPortPicker,
                 onShowHelp = { activeHelpTopic = it },
                 modifier = contentModifier
             )

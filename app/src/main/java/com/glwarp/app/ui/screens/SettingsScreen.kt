@@ -27,6 +27,7 @@ import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.RestartAlt
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ElevatedCard
@@ -51,6 +52,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
@@ -252,6 +255,13 @@ private fun AwgGeneralSettingsContent(
                             modifier = Modifier.weight(1f)
                         )
                     }
+                }
+
+                AnimatedVisibility(visible = settings.hasJunkMtuConflict) {
+                    JunkMtuWarningBanner(
+                        jmax = settings.effectiveJmax,
+                        mtu = settings.resolvedMtu
+                    )
                 }
             }
         }
@@ -470,6 +480,13 @@ private fun AwgGeneralSettingsContent(
                                         label = { Text(presetLabel) }
                                     )
                                 }
+                            }
+
+                            AnimatedVisibility(visible = settings.hasJunkMtuConflict) {
+                                JunkMtuWarningBanner(
+                                    jmax = settings.effectiveJmax,
+                                    mtu = settings.resolvedMtu
+                                )
                             }
 
                             SwitchSettingRow(
@@ -744,11 +761,48 @@ private fun junkPresetDescription(preset: JunkPreset): String = when (preset) {
 private fun dnsOptionDescription(option: DnsOption): String = when (option) {
     DnsOption.CLOUDFLARE -> "1.1.1.1 — быстрый публичный DNS Cloudflare по умолчанию."
     DnsOption.GOOGLE -> "8.8.8.8 — стабильный публичный DNS от Google."
-    DnsOption.TRANSIT -> "4.2.2.1 — транзитный DNS на случай, если провайдер режет DNS Cloudflare."
+    DnsOption.TRANSIT -> "4.2.2.1, 4.2.2.2, 74.82.42.42, 129.250.35.250, 64.6.64.6 — пул транзитных DNS, если провайдер режет DNS Cloudflare."
     DnsOption.MALW -> "dns.malw.link — DNS с разблокировкой сервисов (блокирующий режим)."
     DnsOption.BEZMEZHAU -> "bezmezhau.com — DNS с разблокировкой отдельных сервисов."
     DnsOption.GEOHIDE -> "geohide.ru — DNS с разблокировкой сервисов (блокирующий режим)."
     DnsOption.GEODEMA -> "dns.geodema.love — DNS с разблокировкой отдельных сервисов."
+}
+
+@Composable
+private fun JunkMtuWarningBanner(
+    jmax: Int,
+    mtu: Int
+) {
+    val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
+    val warnColor = if (isDark) Color(0xFFFFB74D) else Color(0xFFEF6C00)
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(12.dp),
+        color = warnColor.copy(alpha = 0.14f),
+        border = BorderStroke(1.dp, warnColor.copy(alpha = 0.35f))
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.Top,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.WarningAmber,
+                contentDescription = null,
+                tint = warnColor,
+                modifier = Modifier
+                    .padding(top = 1.dp)
+                    .size(18.dp)
+            )
+            Text(
+                text = "Jmax ($jmax) ≥ MTU ($mtu): фрагментированный мусор хуже проходит DPI. Рекомендуем снизить Jmax или увеличить MTU.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+        }
+    }
 }
 
 @Composable

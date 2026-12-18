@@ -1,12 +1,14 @@
 package com.glwarp.app.core
 
 import com.glwarp.app.model.DnsOption
+import com.glwarp.app.model.EndpointMemorySnapshot
 import com.glwarp.app.model.GeneratedConfig
 import com.glwarp.app.model.GeneratorSettings
 import com.glwarp.app.model.GeneratorTarget
 import com.glwarp.app.model.ServerOption
 import com.glwarp.app.model.SplitTunnelSite
 import com.glwarp.app.model.WarpCredentials
+import com.glwarp.app.model.extractEndpoint
 import java.net.URLEncoder
 import java.util.Locale
 import java.util.UUID
@@ -23,24 +25,34 @@ class ConfigGenerator(
 
     /**
      * Generates an AmneziaWG `.conf` configuration for [variant] (1 = static I1, 2 = QUIC mask,
-     * 3 = SIP I1+I2).
+     * 3 = SIP I1+I2, 4 = combined QUIC I1 + I2 + I3).
      */
     fun generateAmneziaWg(
         variant: Int,
         settings: GeneratorSettings,
         creds: WarpCredentials,
-        customI1Override: String? = null
+        customI1Override: String? = null,
+        endpointMemory: EndpointMemorySnapshot = EndpointMemorySnapshot()
     ): GeneratedConfig {
-        require(variant in 1..3) { "Unsupported AmneziaWG variant: $variant" }
+        require(variant in 1..4) { "Unsupported AmneziaWG variant: $variant" }
 
         val randomNumber = random.nextInt(10, 100)
-        val endpoint = generateEndpoint(settings)
+        val endpoint = generateEndpoint(settings, endpointMemory)
+        val hasCustomI1 = settings.customI1Enabled && settings.customI1Domain.isNotBlank()
+        val selectedSni: String? = when {
+            hasCustomI1 -> settings.customI1Domain.trim()
+            variant == 2 || variant == 4 -> selectQuicSniDomain(endpointMemory.preferredSni)
+            else -> null
+        }
         val i1Value = when {
-            settings.customI1Enabled && settings.customI1Domain.isNotBlank() ->
-                customI1Override ?: QuicMaskGenerator.generateI1Line(settings.customI1Domain.trim())
+            hasCustomI1 -> {
+                val baseI1 = customI1Override ?: QuicMaskGenerator.generateI1Line(selectedSni!!)
+                if (variant == 4) "$baseI1\n$AWG_V4_I2\n$AWG_V4_I3" else baseI1
+            }
             variant == 1 -> AWG_V1_I1
-            variant == 2 -> QuicMaskGenerator.generateI1Line(wiresockDomains.random(random))
-            else -> "$AWG_V3_I1\n$AWG_V3_I2"
+            variant == 2 -> QuicMaskGenerator.generateI1Line(selectedSni!!)
+            variant == 3 -> "$AWG_V3_I1\n$AWG_V3_I2"
+            else -> "${QuicMaskGenerator.generateI1Line(selectedSni!!)}\n$AWG_V4_I2\n$AWG_V4_I3"
         }
 
         val address = if (settings.ipv6Enabled) {
@@ -86,7 +98,8 @@ class ConfigGenerator(
         val target = when (variant) {
             1 -> GeneratorTarget.AWG_V1
             2 -> GeneratorTarget.AWG_V2
-            else -> GeneratorTarget.AWG_V3
+            3 -> GeneratorTarget.AWG_V3
+            else -> GeneratorTarget.AWG_V4
         }
         val fileName = buildConfigFilename("WARPv$variant", randomNumber, settings)
         return GeneratedConfig(
@@ -95,8 +108,25 @@ class ConfigGenerator(
             content = content,
             target = target,
             createdAtMillis = System.currentTimeMillis(),
-            summary = "AWG 2.0 • ${settings.server.label}"
+            summary = "AWG 2.0 • ${settings.server.label}",
+            usedSniDomain = selectedSni
         )
+    }
+
+    /**
+     * Selects a clean QUIC SNI domain, prioritizing [preferredSni] when valid and not blocked,
+     * otherwise choosing 70% from [priorityCloudflareDomains] and 30% from [neutralRuDomains].
+     */
+    internal fun selectQuicSniDomain(preferredSni: String? = null): String {
+        val preferred = preferredSni?.trim()?.takeIf {
+            it.isNotBlank() && it.lowercase(Locale.US) !in BLOCKED_SNI_DOMAINS
+        }
+        if (preferred != null) return preferred
+        return if (random.nextInt(100) < 70) {
+            priorityCloudflareDomains.random(random)
+        } else {
+            neutralRuDomains.random(random)
+        }
     }
 
     /**
@@ -140,7 +170,7 @@ class ConfigGenerator(
                 add("mtu=${encodeUriComponent(it)}")
             }
             add("enable_amnezia=true")
-            listOf("jc", "jmin", "jmax", "h1", "h2", "h3", "h4", "i1").forEach { key ->
+            listOf("jc", "jmin", "jmax", "h1", "h2", "h3", "h4", "i1", "i2", "i3").forEach { key ->
                 interfaceParams[key]?.takeIf { it.isNotBlank() }?.let {
                     add("$key=${encodeUriComponent(it)}")
                 }
@@ -160,34 +190,142 @@ class ConfigGenerator(
 
     /**
      * Rerolls the peer endpoint (or port when a custom endpoint is configured) on an existing
-     * `.conf` configuration while preserving keys, obfuscation parameters, and keepalive lines.
+     * `.conf` configuration while preserving keys, obfuscation parameters, SNI metadata, and
+     * keepalive lines.
      */
-    fun rerollEndpoint(config: GeneratedConfig, settings: GeneratorSettings): GeneratedConfig {
-        val currentEndpoint = ENDPOINT_LINE_REGEX.find(config.content)?.groupValues?.get(1)?.trim()
+    fun rerollEndpoint(
+        config: GeneratedConfig,
+        settings: GeneratorSettings,
+        endpointMemory: EndpointMemorySnapshot = EndpointMemorySnapshot(),
+        excludeEndpoints: Set<String> = emptySet()
+    ): GeneratedConfig {
+        val currentEndpoint = config.extractEndpoint()
+        val effectiveExclusions = buildSet {
+            addAll(excludeEndpoints)
+            if (currentEndpoint != null) add(currentEndpoint)
+        }
         val newEndpoint = if (settings.customEndpoint.isNotBlank()) {
             val host = extractHost(settings.customEndpoint.trim())
-            val currentPort = currentEndpoint?.substringAfterLast(":", "")?.toIntOrNull()
-            val candidatePorts = if (currentPort != null && ports.size > 1) {
-                ports.filter { it != currentPort }
+            val verifiedMatch = endpointMemory.verifiedEndpoints.firstOrNull {
+                extractHost(it).equals(host, ignoreCase = true) &&
+                    it !in effectiveExclusions &&
+                    it !in endpointMemory.recentlyFailedEndpoints
+            }
+            if (verifiedMatch != null) {
+                verifiedMatch
             } else {
-                ports
+                val candidatePorts = ports.filter { port ->
+                    val candidate = "$host:$port"
+                    candidate !in effectiveExclusions &&
+                        candidate !in endpointMemory.recentlyFailedEndpoints
+                }.ifEmpty {
+                    val currentPort = currentEndpoint?.substringAfterLast(":", "")?.toIntOrNull()
+                    if (currentPort != null && ports.size > 1) {
+                        ports.filter { it != currentPort }
+                    } else {
+                        ports
+                    }
+                }
+                "$host:${candidatePorts.random(random)}"
             }
-            "$host:${candidatePorts.random(random)}"
         } else {
-            var candidate = generateEndpoint(settings)
-            if (candidate == currentEndpoint) {
-                candidate = generateEndpoint(settings)
-            }
-            candidate
+            generateEndpoint(settings, endpointMemory, effectiveExclusions)
         }
 
-        val updatedContent = ENDPOINT_LINE_REGEX.replaceFirst(config.content, "Endpoint = $newEndpoint")
+        return replaceEndpoint(config, newEndpoint)
+    }
+
+    /**
+     * Replaces the `Endpoint` line in [config] with [newEndpoint], preserving all other fields
+     * including [GeneratedConfig.usedSniDomain].
+     */
+    fun replaceEndpoint(config: GeneratedConfig, newEndpoint: String): GeneratedConfig {
+        val cleanEndpoint = newEndpoint.trim()
+        val updatedContent = if (ENDPOINT_LINE_REGEX.containsMatchIn(config.content)) {
+            ENDPOINT_LINE_REGEX.replaceFirst(config.content, "Endpoint = $cleanEndpoint")
+        } else {
+            "${config.content.trimEnd()}\nEndpoint = $cleanEndpoint"
+        }
         return config.copy(
             id = UUID.randomUUID().toString(),
             content = updatedContent,
             createdAtMillis = System.currentTimeMillis(),
-            summary = "${config.target.displayTitle} • $newEndpoint"
+            summary = "${config.target.displayTitle} • $cleanEndpoint"
         )
+    }
+
+    /**
+     * Generates up to [count] unique candidate endpoints spanning diverse subnets and ports,
+     * prioritizing up to 2 verified matching endpoints and avoiding [currentEndpoint] and
+     * recently failed endpoints.
+     */
+    fun generateCandidateEndpoints(
+        settings: GeneratorSettings,
+        count: Int = 6,
+        currentEndpoint: String? = null,
+        endpointMemory: EndpointMemorySnapshot = EndpointMemorySnapshot()
+    ): List<String> {
+        if (count <= 0) return emptyList()
+        val excluded = buildSet {
+            currentEndpoint?.trim()?.takeIf { it.isNotBlank() }?.let(::add)
+            addAll(endpointMemory.recentlyFailedEndpoints)
+        }
+        val candidates = LinkedHashSet<String>()
+
+        if (settings.customEndpoint.isNotBlank()) {
+            val host = extractHost(settings.customEndpoint.trim())
+            endpointMemory.verifiedEndpoints
+                .asSequence()
+                .filter { extractHost(it).equals(host, ignoreCase = true) && it !in excluded }
+                .take(2)
+                .forEach { if (candidates.size < count) candidates.add(it) }
+
+            for (port in ports.shuffled(random)) {
+                if (candidates.size >= count) break
+                val endpoint = "$host:$port"
+                if (endpoint !in excluded) {
+                    candidates.add(endpoint)
+                }
+            }
+            return candidates.toList()
+        }
+
+        endpointMemory.verifiedEndpoints
+            .asSequence()
+            .filter { endpointMatchesServer(it, settings.server) && it !in excluded }
+            .take(2)
+            .forEach { if (candidates.size < count) candidates.add(it) }
+
+        if (settings.server == ServerOption.DEFAULT) {
+            val shuffledPrefixes = prefixes.shuffled(random)
+            val shuffledPorts = ports.shuffled(random)
+            var prefixIndex = 0
+            var portIndex = 0
+            var attempts = 0
+            val maxAttempts = maxOf(count * 8, prefixes.size * 2)
+            while (candidates.size < count && attempts < maxAttempts) {
+                val prefix = shuffledPrefixes[prefixIndex % shuffledPrefixes.size]
+                val port = shuffledPorts[portIndex % shuffledPorts.size]
+                val candidate = formatEndpointForPrefix(prefix, port)
+                prefixIndex++
+                portIndex++
+                attempts++
+                if (candidate !in excluded) {
+                    candidates.add(candidate)
+                }
+            }
+        } else {
+            val host = settings.server.host ?: "pl.llimonix.pw"
+            for (port in ports.shuffled(random)) {
+                if (candidates.size >= count) break
+                val candidate = "$host:$port"
+                if (candidate !in excluded) {
+                    candidates.add(candidate)
+                }
+            }
+        }
+
+        return candidates.toList()
     }
 
     /**
@@ -227,9 +365,15 @@ class ConfigGenerator(
 
     /**
      * Resolves an endpoint using [GeneratorSettings.customEndpoint] when provided (appending a
-     * random WARP port if missing), or generates a random endpoint for [GeneratorSettings.server].
+     * verified or random WARP port if missing), or prioritizes verified seeds from [endpointMemory]
+     * before falling back to a random endpoint for [GeneratorSettings.server], avoiding
+     * [excludeEndpoints] and recently failed endpoints.
      */
-    fun generateEndpoint(settings: GeneratorSettings): String {
+    fun generateEndpoint(
+        settings: GeneratorSettings,
+        endpointMemory: EndpointMemorySnapshot = EndpointMemorySnapshot(),
+        excludeEndpoints: Set<String> = emptySet()
+    ): String {
         val custom = settings.customEndpoint.trim()
         if (custom.isNotEmpty()) {
             val hasPort = if (custom.startsWith("[")) {
@@ -237,10 +381,58 @@ class ConfigGenerator(
             } else {
                 custom.contains(":")
             }
-            return if (hasPort) custom else "$custom:${ports.random(random)}"
+            if (hasPort) return custom
+
+            val verifiedCustom = endpointMemory.verifiedEndpoints.firstOrNull {
+                extractHost(it).equals(custom, ignoreCase = true) &&
+                    it !in excludeEndpoints &&
+                    it !in endpointMemory.recentlyFailedEndpoints
+            }
+            if (verifiedCustom != null) return verifiedCustom
+
+            val availablePorts = ports.filter { port ->
+                val candidate = "$custom:$port"
+                candidate !in excludeEndpoints && candidate !in endpointMemory.recentlyFailedEndpoints
+            }.ifEmpty { ports }
+            return "$custom:${availablePorts.random(random)}"
         }
-        return generateRandomEndpoint(settings.server)
+
+        val verified = endpointMemory.verifiedEndpoints.firstOrNull {
+            endpointMatchesServer(it, settings.server) &&
+                it !in excludeEndpoints &&
+                it !in endpointMemory.recentlyFailedEndpoints
+        }
+        if (verified != null) return verified
+
+        var candidate = generateRandomEndpoint(settings.server)
+        repeat(24) {
+            if (candidate !in excludeEndpoints && candidate !in endpointMemory.recentlyFailedEndpoints) {
+                return candidate
+            }
+            candidate = generateRandomEndpoint(settings.server)
+        }
+        return candidate
     }
+
+    private fun endpointMatchesServer(endpoint: String, server: ServerOption): Boolean {
+        val host = extractHost(endpoint)
+        if (server != ServerOption.DEFAULT) {
+            return server.host != null && host.equals(server.host, ignoreCase = true)
+        }
+        val nonDefaultHosts = ServerOption.entries.mapNotNull { it.host?.lowercase(Locale.US) }.toSet()
+        if (host.lowercase(Locale.US) in nonDefaultHosts) return false
+        return prefixes.any { prefix ->
+            if (prefix.endsWith(".")) host.startsWith(prefix) else host.equals(prefix, ignoreCase = true)
+        } || host.startsWith("162.159.")
+    }
+
+    private fun formatEndpointForPrefix(prefix: String, port: Int): String =
+        if (!prefix.endsWith(".")) {
+            "$prefix:$port"
+        } else {
+            val octet = random.nextInt(1, 11)
+            "$prefix$octet:$port"
+        }
 
     private fun extractHost(endpoint: String): String {
         return when {
@@ -256,12 +448,7 @@ class ConfigGenerator(
         val port = ports.random(random)
         if (server == ServerOption.DEFAULT) {
             val prefix = prefixes.random(random)
-            return if (!prefix.endsWith(".")) {
-                "$prefix:$port"
-            } else {
-                val octet = random.nextInt(1, 11)
-                "$prefix$octet:$port"
-            }
+            return formatEndpointForPrefix(prefix, port)
         }
         val host = server.host ?: "pl.llimonix.pw"
         return "$host:$port"
@@ -302,49 +489,50 @@ class ConfigGenerator(
     companion object {
         private val ENDPOINT_LINE_REGEX = Regex("(?m)^Endpoint\\s*=\\s*([^\\r\\n]*)")
 
-        val wiresockDomains = listOf(
-            "akbars.ru",
-            "babyblog.ru",
+        private val BLOCKED_SNI_DOMAINS = setOf(
+            "youtube.com",
+            "chatgpt.com",
+            "openai.com",
+            "claude.ai",
+            "claude.com",
+            "grok.com",
+            "vimeo.com",
+            "hcaptcha.com",
             "deepseek.com",
+            "4pda.to"
+        )
+
+        val priorityCloudflareDomains = listOf(
+            "about.gitlab.com",
+            "osu.ppy.sh",
+            "code.blender.org",
+            "cdnjs.cloudflare.com",
+            "speed.cloudflare.com"
+        )
+
+        val neutralRuDomains = listOf(
+            "ozon.ru",
+            "yandex.ru",
+            "mail.ru",
+            "vk.ru",
+            "dzen.ru",
+            "akbars.ru",
+            "ivi.ru",
             "dnevnik.ru",
             "edimdoma.ru",
             "is74.ru",
-            "ivi.ru",
             "kopilkaurokov.ru",
             "naked-science.ru",
             "nplus1.ru",
             "obrazovaka.ru",
-            "pypi.org",
             "sdamgia.ru",
             "skyeng.ru",
             "uchi.ru",
             "videouroki.net",
-            "cdnjs.cloudflare.com",
-            "speed.cloudflare.com",
-            "cloudflare.com",
-            "microsoft.com",
-            "youtube.com",
-            "apple.com",
-            "mail.ru",
-            "ozon.ru",
-            "dzen.ru",
-            "wikipedia.org",
-            "yandex.ru",
-            "4pda.to",
-            "cloudflare-dns.com",
-            "vimeo.com",
-            "chatgpt.com",
-            "openai.com",
-            "sourceforge.net",
-            "hcaptcha.com",
-            "claude.ai",
-            "claude.com",
-            "jquery.com",
-            "grok.com",
-            "about.gitlab.com",
-            "osu.ppy.sh",
-            "code.blender.org"
+            "babyblog.ru"
         )
+
+        val wiresockDomains: List<String> = priorityCloudflareDomains + neutralRuDomains
 
         val ports = listOf(
             500, 854, 859, 864, 878, 880, 890, 891, 894, 903,
@@ -388,5 +576,8 @@ class ConfigGenerator(
 
         const val AWG_V3_I1 = "I1 = $AWG_V3_I1_TAG"
         const val AWG_V3_I2 = "I2 = $AWG_V3_I2_TAG"
+
+        const val AWG_V4_I2 = "I2 = <b 0xc00000000108><r 24>"
+        const val AWG_V4_I3 = "I3 = <r 53>"
     }
 }

@@ -1,0 +1,166 @@
+package com.glwarp.app.data
+
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+
+class EndpointStatsRepositoryTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    @Test
+    fun `recordSuccess and recordFailure track counts and running latency average`() = runTest {
+        var now = 1_000L
+        val file = File(tempFolder.root, "endpoint_stats.json")
+        val repo = EndpointStatsRepository(file) { now }
+        repo.awaitLoaded()
+
+        repo.recordSuccess("162.159.192.1:2408", handshakeLatencyMs = 100L)
+        now = 2_000L
+        repo.recordSuccess("162.159.192.1:2408", handshakeLatencyMs = 200L)
+        now = 3_000L
+        repo.recordFailure("162.159.192.1:2408")
+
+        val entry = repo.stats.value["162.159.192.1:2408"]!!
+        assertEquals(2, entry.successCount)
+        assertEquals(1, entry.failureCount)
+        assertEquals(2_000L, entry.lastSuccessMillis)
+        assertEquals(3_000L, entry.lastFailureMillis)
+        assertEquals(150L, entry.avgHandshakeLatencyMs)
+    }
+
+    @Test
+    fun `snapshot ranks verified endpoints and excludes recently failed within cooldown`() = runTest {
+        var now = 10_000_000L
+        val file = File(tempFolder.root, "endpoint_stats.json")
+        val repo = EndpointStatsRepository(file) { now }
+        repo.awaitLoaded()
+
+        // Best: net +3, low latency, lastSuccess > lastFailure
+        repo.recordSuccess("162.159.192.1:2408", 80L)
+        repo.recordSuccess("162.159.192.1:2408", 100L)
+        repo.recordSuccess("162.159.192.1:2408", 90L)
+
+        // Second: same net +2 vs another net +2, lower latency wins
+        repo.recordSuccess("162.159.192.2:854", 120L)
+        repo.recordSuccess("162.159.192.2:854", 120L)
+
+        // Third: net +2, no latency recorded (treated as MAX_VALUE)
+        repo.recordSuccess("162.159.192.3:500", null)
+        repo.recordSuccess("162.159.192.3:500", null)
+
+        // Recently failed: had success earlier, then failed recently -> excluded from verified
+        now = 10_001_000L
+        repo.recordSuccess("162.159.192.4:1701", 50L)
+        now = 10_002_000L
+        repo.recordFailure("162.159.192.4:1701")
+
+        // Never succeeded, only failed -> in recentlyFailed, not verified
+        now = 10_003_000L
+        repo.recordFailure("162.159.192.5:4500")
+
+        val snap = repo.snapshot()
+        assertEquals(
+            listOf(
+                "162.159.192.1:2408",
+                "162.159.192.2:854",
+                "162.159.192.3:500"
+            ),
+            snap.verifiedEndpoints
+        )
+        assertEquals(
+            setOf("162.159.192.4:1701", "162.159.192.5:4500"),
+            snap.recentlyFailedEndpoints
+        )
+
+        // Advance clock past 30-minute cooldown
+        now += EndpointStatsRepository.RECENT_FAILURE_COOLDOWN_MS + 1L
+        val afterCooldown = repo.snapshot()
+        assertTrue(afterCooldown.recentlyFailedEndpoints.isEmpty())
+        assertTrue("162.159.192.4:1701" in afterCooldown.verifiedEndpoints)
+        assertFalse("162.159.192.5:4500" in afterCooldown.verifiedEndpoints)
+    }
+
+    @Test
+    fun `snapshot prioritizes endpoints whose lastSuccessMillis exceeds lastFailureMillis`() = runTest {
+        var now = 1_000L
+        val file = File(tempFolder.root, "endpoint_stats.json")
+        val repo = EndpointStatsRepository(file) { now }
+        repo.awaitLoaded()
+
+        // Endpoint A: 4 successes, then 1 failure long ago (outside cooldown)
+        repo.recordSuccess("162.159.192.1:2408", 50L)
+        repo.recordSuccess("162.159.192.1:2408", 50L)
+        repo.recordSuccess("162.159.192.1:2408", 50L)
+        repo.recordSuccess("162.159.192.1:2408", 50L)
+        now = 2_000L
+        repo.recordFailure("162.159.192.1:2408")
+
+        // Endpoint B: 1 success with no failures
+        now = 3_000L
+        repo.recordSuccess("162.159.192.2:854", 120L)
+
+        // Move past cooldown so Endpoint A is no longer recentlyFailed
+        now += EndpointStatsRepository.RECENT_FAILURE_COOLDOWN_MS + 10_000L
+        val snap = repo.snapshot()
+        assertEquals(
+            listOf("162.159.192.2:854", "162.159.192.1:2408"),
+            snap.verifiedEndpoints
+        )
+    }
+
+    @Test
+    fun `recordSuccessfulSni trims value, ignores blanks, and persists across reload`() = runTest {
+        var now = 5_000L
+        val file = File(tempFolder.root, "endpoint_stats.json")
+        val repo = EndpointStatsRepository(file) { now }
+        repo.awaitLoaded()
+
+        assertNull(repo.getPreferredSni())
+        repo.recordSuccessfulSni("   ")
+        assertNull(repo.getPreferredSni())
+
+        repo.recordSuccessfulSni("  about.gitlab.com  ")
+        repo.recordSuccess("162.159.192.10:2408", 110L)
+        now = 6_000L
+        repo.recordFailure("162.159.192.11:854")
+        repo.awaitIdleForTest()
+
+        val reloaded = EndpointStatsRepository(file) { now }
+        reloaded.awaitLoaded()
+
+        assertEquals("about.gitlab.com", reloaded.getPreferredSni())
+        assertEquals("about.gitlab.com", reloaded.preferredSni.value)
+        val snap = reloaded.snapshot()
+        assertEquals("about.gitlab.com", snap.preferredSni)
+        assertEquals(listOf("162.159.192.10:2408"), snap.verifiedEndpoints)
+        assertEquals(setOf("162.159.192.11:854"), snap.recentlyFailedEndpoints)
+    }
+
+    @Test
+    fun `stats map is capped at MAX_ENTRIES`() = runTest {
+        var now = 1_000L
+        val file = File(tempFolder.root, "endpoint_stats.json")
+        val repo = EndpointStatsRepository(file) { now }
+        repo.awaitLoaded()
+
+        for (i in 1..120) {
+            now += 10L
+            repo.recordSuccess("162.159.192.$i:2408", handshakeLatencyMs = 100L + i)
+        }
+        repo.awaitIdleForTest()
+
+        assertEquals(EndpointStatsRepository.MAX_ENTRIES, repo.stats.value.size)
+
+        val reloaded = EndpointStatsRepository(file) { now }
+        reloaded.awaitLoaded()
+        assertEquals(EndpointStatsRepository.MAX_ENTRIES, reloaded.stats.value.size)
+    }
+}

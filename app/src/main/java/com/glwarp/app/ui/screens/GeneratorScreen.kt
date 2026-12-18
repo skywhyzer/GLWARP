@@ -43,6 +43,7 @@ import androidx.compose.ui.unit.dp
 import com.glwarp.app.model.GeneratorSettings
 import com.glwarp.app.model.GeneratorTarget
 import com.glwarp.app.model.SettingsSection
+import com.glwarp.app.model.WarpKeySource
 import com.glwarp.app.ui.components.GlwarpHelpTopics
 import com.glwarp.app.ui.components.HelpIconButton
 import com.glwarp.app.ui.components.HelpTopic
@@ -52,6 +53,7 @@ fun GeneratorScreen(
     settings: GeneratorSettings,
     loadingTarget: GeneratorTarget?,
     hasCachedKeys: Boolean,
+    cachedKeySource: WarpKeySource? = null,
     onGenerateClick: (GeneratorTarget) -> Unit,
     onRefreshKeys: () -> Unit,
     onOpenSettingsFor: (SettingsSection) -> Unit,
@@ -108,6 +110,15 @@ fun GeneratorScreen(
                         isPrimary = false,
                         onClick = { onGenerateClick(GeneratorTarget.AWG_V3) }
                     )
+                    GeneratorActionButton(
+                        title = "4 вариант · Комби (I1–I3)",
+                        recommendedBadge = "I1–I3",
+                        subtitle = "Комбинированная обфускация: короткий QUIC-пакет (I1), фрагмент заголовка (I2) и энтропия <r 53> (I3) для жёсткого DPI.",
+                        isLoading = loadingTarget == GeneratorTarget.AWG_V4,
+                        enabled = !isBusy,
+                        isPrimary = false,
+                        onClick = { onGenerateClick(GeneratorTarget.AWG_V4) }
+                    )
                 }
             }
         }
@@ -115,6 +126,7 @@ fun GeneratorScreen(
         item(key = "warp_keys") {
             WarpKeysCard(
                 hasCachedKeys = hasCachedKeys,
+                cachedKeySource = cachedKeySource,
                 enabled = !isBusy,
                 onRefreshKeys = onRefreshKeys,
                 onHelpClick = { onShowHelp(GlwarpHelpTopics.warpKeys) }
@@ -407,6 +419,7 @@ private fun ButtonInnerContent(
 @Composable
 private fun WarpKeysCard(
     hasCachedKeys: Boolean,
+    cachedKeySource: WarpKeySource? = null,
     enabled: Boolean,
     onRefreshKeys: () -> Unit,
     onHelpClick: () -> Unit
@@ -452,7 +465,11 @@ private fun WarpKeysCard(
                         )
                         Text(
                             text = if (hasCachedKeys) {
-                                "Регистрация Cloudflare в кэше"
+                                when (cachedKeySource) {
+                                    WarpKeySource.LOCAL_CLOUDFLARE -> "Ключи созданы локально • в кэше"
+                                    WarpKeySource.MIRROR -> "Ключи через зеркало • в кэше"
+                                    null -> "Регистрация Cloudflare в кэше"
+                                }
                             } else {
                                 "Ключи ещё не сохранены"
                             },
@@ -469,7 +486,7 @@ private fun WarpKeysCard(
             }
 
             Text(
-                text = "Приложение кэширует регистрацию Cloudflare, чтобы новые профили создавались мгновенно. Обновите ключи, если хотите получить новую пару ключей и внутренний адрес.",
+                text = "Приложение создаёт ключи локально на устройстве (с резервным переключением на зеркала) и кэширует регистрацию Cloudflare, чтобы новые профили создавались мгновенно. Обновите ключи, если хотите получить новую пару ключей и внутренний адрес.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )

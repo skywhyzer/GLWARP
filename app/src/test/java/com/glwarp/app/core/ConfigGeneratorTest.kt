@@ -1,18 +1,24 @@
 package com.glwarp.app.core
 
 import com.glwarp.app.model.DnsOption
+import com.glwarp.app.model.EndpointMemorySnapshot
 import com.glwarp.app.model.GeneratorSettings
 import com.glwarp.app.model.GeneratorTarget
 import com.glwarp.app.model.JunkPreset
 import com.glwarp.app.model.ServerOption
 import com.glwarp.app.model.SplitTunnelSite
 import com.glwarp.app.model.WarpCredentials
+import org.amnezia.awg.config.Config
+import org.amnezia.awg.crypto.KeyPair
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.BufferedReader
+import java.io.StringReader
 import kotlin.random.Random
 
 class ConfigGeneratorTest {
@@ -211,7 +217,7 @@ class ConfigGeneratorTest {
 
         assertTrue(result.fileName.startsWith("trWARPv1_"))
         assertFalse(result.fileName.endsWith("-"))
-        assertTrue(result.content.contains("DNS = 4.2.2.1, 4.2.2.2, 64.6.64.6, 64.6.65.6"))
+        assertTrue(result.content.contains("DNS = 4.2.2.1, 4.2.2.2, 74.82.42.42, 129.250.35.250, 64.6.64.6"))
     }
 
     @Test
@@ -266,5 +272,135 @@ class ConfigGeneratorTest {
         assertTrue(nonNullUri.contains("public_key="))
         assertTrue(nonNullUri.contains("persistent_keepalive_interval=25"))
         assertTrue(nonNullUri.endsWith("#${awgConfig.fileName.substringBeforeLast(".")}"))
+    }
+
+    @Test
+    fun `wiresockDomains excludes blocked domains and combines priority and neutral pools`() {
+        val blocked = listOf(
+            "youtube.com",
+            "chatgpt.com",
+            "openai.com",
+            "claude.ai",
+            "claude.com",
+            "grok.com",
+            "vimeo.com",
+            "hcaptcha.com",
+            "deepseek.com",
+            "4pda.to"
+        )
+        blocked.forEach { domain ->
+            assertFalse("Blocked domain $domain should not be in wiresockDomains", domain in ConfigGenerator.wiresockDomains)
+        }
+        assertEquals(
+            ConfigGenerator.priorityCloudflareDomains + ConfigGenerator.neutralRuDomains,
+            ConfigGenerator.wiresockDomains
+        )
+    }
+
+    @Test
+    fun `preferredSni is prioritized in Variant 2 and 4 and recorded in usedSniDomain`() {
+        val memory = EndpointMemorySnapshot(preferredSni = "about.gitlab.com")
+
+        val v2 = generator.generateAmneziaWg(2, GeneratorSettings(), warpCreds, endpointMemory = memory)
+        assertEquals("about.gitlab.com", v2.usedSniDomain)
+
+        val v4 = generator.generateAmneziaWg(4, GeneratorSettings(), warpCreds, endpointMemory = memory)
+        assertEquals("about.gitlab.com", v4.usedSniDomain)
+
+        val v1 = generator.generateAmneziaWg(1, GeneratorSettings(), warpCreds, endpointMemory = memory)
+        assertNull(v1.usedSniDomain)
+
+        val blockedMemory = EndpointMemorySnapshot(preferredSni = "youtube.com")
+        val v2Fallback = generator.generateAmneziaWg(2, GeneratorSettings(), warpCreds, endpointMemory = blockedMemory)
+        assertNotEquals("youtube.com", v2Fallback.usedSniDomain)
+        assertTrue(v2Fallback.usedSniDomain in ConfigGenerator.wiresockDomains)
+    }
+
+    @Test
+    fun `generateEndpoint and rerollEndpoint prioritize verified seeds and avoid failed endpoints`() {
+        val memory = EndpointMemorySnapshot(
+            verifiedEndpoints = listOf(
+                "162.159.192.9:2408",
+                "188.114.96.4:854"
+            ),
+            recentlyFailedEndpoints = setOf("162.159.192.1:500")
+        )
+        val defaultSettings = GeneratorSettings(server = ServerOption.DEFAULT)
+
+        assertEquals("162.159.192.9:2408", generator.generateEndpoint(defaultSettings, memory))
+
+        val config = generator.generateAmneziaWg(2, defaultSettings, warpCreds, endpointMemory = memory)
+        assertTrue(config.content.contains("Endpoint = 162.159.192.9:2408"))
+
+        val rerolled = generator.rerollEndpoint(config, defaultSettings, memory)
+        assertTrue(rerolled.content.contains("Endpoint = 188.114.96.4:854"))
+        assertEquals(config.usedSniDomain, rerolled.usedSniDomain)
+
+        val replaced = generator.replaceEndpoint(config, "162.159.195.2:908")
+        assertTrue(replaced.content.contains("Endpoint = 162.159.195.2:908"))
+        assertEquals(config.usedSniDomain, replaced.usedSniDomain)
+        assertTrue(replaced.summary.contains("162.159.195.2:908"))
+    }
+
+    @Test
+    fun `generateCandidateEndpoints returns diverse subnets and ports while avoiding failed and current`() {
+        val memory = EndpointMemorySnapshot(
+            verifiedEndpoints = listOf(
+                "162.159.192.5:2408",
+                "188.114.96.2:854",
+                "162.159.195.3:500",
+                "fi.llimonix.pw:2408"
+            ),
+            recentlyFailedEndpoints = setOf("188.114.96.2:854")
+        )
+        val candidates = generator.generateCandidateEndpoints(
+            settings = GeneratorSettings(server = ServerOption.DEFAULT),
+            count = 6,
+            currentEndpoint = "162.159.195.3:500",
+            endpointMemory = memory
+        )
+
+        assertEquals(6, candidates.size)
+        assertEquals(6, candidates.distinct().size)
+        assertEquals("162.159.192.5:2408", candidates.first())
+        assertFalse("188.114.96.2:854" in candidates)
+        assertFalse("162.159.195.3:500" in candidates)
+        assertFalse("fi.llimonix.pw:2408" in candidates)
+        val distinctHosts = candidates.map { it.substringBeforeLast(":") }.distinct()
+        assertTrue(distinctHosts.size >= 5)
+    }
+
+    @Test
+    fun `generateAmneziaWg variant 4 includes I1 I2 I3 and parses cleanly with amneziawg Config`() {
+        val clientKeyPair = KeyPair()
+        val peerKeyPair = KeyPair()
+        val realCreds = WarpCredentials(
+            privKey = clientKeyPair.privateKey.toBase64(),
+            peerPub = peerKeyPair.publicKey.toBase64(),
+            clientIpv4 = "172.16.0.2/32",
+            clientIpv6 = "2606:4700:110:8a36:df8f:3b7f:214c:1234/128"
+        )
+        val result = generator.generateAmneziaWg(
+            variant = 4,
+            settings = GeneratorSettings(),
+            creds = realCreds,
+            endpointMemory = EndpointMemorySnapshot(preferredSni = "osu.ppy.sh")
+        )
+
+        assertEquals(GeneratorTarget.AWG_V4, result.target)
+        assertEquals("osu.ppy.sh", result.usedSniDomain)
+        assertTrue(result.fileName.matches(Regex("^WARPv4_\\d{2}\\.conf$")))
+        assertTrue(result.content.contains(ConfigGenerator.AWG_V4_I2))
+        assertTrue(result.content.contains("I3 = <r 53>"))
+
+        val parsed = Config.parse(BufferedReader(StringReader(result.content)))
+        assertEquals(1, parsed.peers.size)
+        assertTrue(parsed.`interface`.keyPair.privateKey.toBase64() == realCreds.privKey)
+
+        val uri = generator.toWgUri(result)
+        assertNotNull(uri)
+        assertTrue(uri!!.contains("i1="))
+        assertTrue(uri.contains("i2="))
+        assertTrue(uri.contains("i3="))
     }
 }

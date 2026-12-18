@@ -48,6 +48,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.glwarp.app.model.GeneratedConfig
+import com.glwarp.app.model.WarpKeySource
 import com.glwarp.app.model.extractEndpoint
 import com.glwarp.app.ui.components.GlwarpHelpTopics
 import com.glwarp.app.ui.components.HelpIconButton
@@ -62,6 +63,7 @@ fun HistoryScreen(
     activeConfigId: String?,
     selectedConfigId: String?,
     hasCachedKeys: Boolean,
+    cachedKeySource: WarpKeySource? = null,
     isVpnConnected: Boolean,
     isVpnTransitioning: Boolean,
     onCreateConfig: () -> Unit,
@@ -137,6 +139,7 @@ fun HistoryScreen(
 
             WarpKeysStrip(
                 hasCachedKeys = hasCachedKeys,
+                cachedKeySource = cachedKeySource,
                 onRefreshKeys = onRefreshKeys,
                 onShowHelp = { onShowHelp(GlwarpHelpTopics.warpKeys) }
             )
@@ -283,6 +286,7 @@ fun HistoryScreen(
 @Composable
 private fun WarpKeysStrip(
     hasCachedKeys: Boolean,
+    cachedKeySource: WarpKeySource? = null,
     onRefreshKeys: () -> Unit,
     onShowHelp: () -> Unit
 ) {
@@ -323,7 +327,11 @@ private fun WarpKeysStrip(
                 )
                 Text(
                     text = if (hasCachedKeys) {
-                        "Ключи в кэше — создание мгновенное"
+                        when (cachedKeySource) {
+                            WarpKeySource.LOCAL_CLOUDFLARE -> "Ключи созданы локально — создание мгновенное"
+                            WarpKeySource.MIRROR -> "Ключи через зеркало — создание мгновенное"
+                            null -> "Ключи в кэше — создание мгновенное"
+                        }
                     } else {
                         "При создании будут получены новые ключи"
                     },

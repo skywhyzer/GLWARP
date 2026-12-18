@@ -52,7 +52,7 @@ enum class DnsOption(
     TRANSIT(
         id = "transit",
         label = "Транзитный (4.2.2.1)",
-        servers = "4.2.2.1, 4.2.2.2, 64.6.64.6, 64.6.65.6",
+        servers = "4.2.2.1, 4.2.2.2, 74.82.42.42, 129.250.35.250, 64.6.64.6",
         filenamePrefix = "tr",
         isBlocking = false
     );
@@ -235,13 +235,25 @@ data class GeneratorSettings(
         } else {
             junkPreset.jmax
         }
+
+    val resolvedMtu: Int
+        get() = mtu.trim().toIntOrNull()?.takeIf { it > 0 } ?: 1280
+
+    val hasJunkMtuConflict: Boolean
+        get() = effectiveJmax >= resolvedMtu
+}
+
+enum class WarpKeySource(val displayLabel: String) {
+    LOCAL_CLOUDFLARE("Ключи созданы локально"),
+    MIRROR("Ключи получены через зеркало")
 }
 
 data class WarpCredentials(
     val privKey: String,
     val peerPub: String,
     val clientIpv4: String,
-    val clientIpv6: String
+    val clientIpv6: String,
+    val source: WarpKeySource = WarpKeySource.MIRROR
 )
 
 enum class ConfigFormat(val extension: String, val mimeType: String) {
@@ -256,6 +268,7 @@ enum class GeneratorTarget(
     AWG_V1("1 вариант · Статическая", "AmneziaWG", ConfigFormat.CONF),
     AWG_V2("2 вариант · QUIC", "AmneziaWG", ConfigFormat.CONF),
     AWG_V3("3 вариант · SIP", "AmneziaWG", ConfigFormat.CONF),
+    AWG_V4("4 вариант · Комби (I1–I3)", "AmneziaWG", ConfigFormat.CONF),
     IMPORTED("Свой конфиг", "Импорт", ConfigFormat.CONF);
 
     val supportsBuiltInVpn: Boolean
@@ -274,7 +287,8 @@ data class GeneratedConfig(
     val content: String,
     val target: GeneratorTarget,
     val createdAtMillis: Long,
-    val summary: String
+    val summary: String,
+    val usedSniDomain: String? = null
 )
 
 fun GeneratedConfig.extractEndpoint(): String? =
@@ -332,7 +346,32 @@ data class DiagnosticReport(
     val exitColo: String? = null,
     val warpState: String? = null,
     val summaryTitle: String = "",
-    val summaryAdvice: String = ""
+    val summaryAdvice: String = "",
+    val whitelistSuspected: Boolean = false
+)
+
+data class EndpointStats(
+    val endpoint: String,
+    val successCount: Int = 0,
+    val failureCount: Int = 0,
+    val lastSuccessMillis: Long = 0L,
+    val lastFailureMillis: Long = 0L,
+    val avgHandshakeLatencyMs: Long = 0L
+)
+
+data class EndpointMemorySnapshot(
+    val verifiedEndpoints: List<String> = emptyList(),
+    val recentlyFailedEndpoints: Set<String> = emptySet(),
+    val preferredSni: String? = null
+)
+
+data class AutoPortPickerState(
+    val isRunning: Boolean = false,
+    val currentStep: Int = 0,
+    val totalSteps: Int = 0,
+    val currentEndpoint: String = "",
+    val statusText: String = "",
+    val foundEndpoint: String? = null
 )
 
 data class InstalledAppInfo(

@@ -5,6 +5,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.VpnService
 import androidx.core.content.ContextCompat
+import com.glwarp.app.data.EndpointStatsRepository
 import com.glwarp.app.model.AppSplitMode
 import com.glwarp.app.model.GeneratedConfig
 import com.glwarp.app.model.VpnConnectionState
@@ -37,6 +38,7 @@ class GlwarpVpnManager private constructor(private val appContext: Context) {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mutex = Mutex()
+    private val endpointStatsRepo = EndpointStatsRepository.getInstance(appContext)
 
     private val _vpnStatus = MutableStateFlow(VpnStatus())
     val vpnStatus: StateFlow<VpnStatus> = _vpnStatus.asStateFlow()
@@ -147,7 +149,12 @@ class GlwarpVpnManager private constructor(private val appContext: Context) {
                     subtitle = "Подключено"
                 )
 
-                startStatsPolling(displayLabel)
+                startStatsPolling(
+                    config = config,
+                    endpoint = endpoint,
+                    displayLabel = displayLabel,
+                    connectStartedAtMillis = connectedAt
+                )
                 Result.success(Unit)
             } catch (e: CancellationException) {
                 statsJob?.cancel()
@@ -163,12 +170,16 @@ class GlwarpVpnManager private constructor(private val appContext: Context) {
                 runCatching { goBackend.setState(tunnel, Tunnel.State.DOWN, null) }
                 stopTunnelService()
                 _vpnTrafficStats.value = VpnTrafficStats()
+                val failedEndpoint = AwgConfigSanitizer.extractEndpoint(config.content)
+                if (failedEndpoint.isNotBlank()) {
+                    endpointStatsRepo.recordFailure(failedEndpoint)
+                }
                 val readableError = e.localizedMessage?.takeIf { it.isNotBlank() }
                     ?: e.javaClass.simpleName
                 _vpnStatus.value = VpnStatus(
                     state = VpnConnectionState.ERROR,
                     activeConfig = config,
-                    endpoint = AwgConfigSanitizer.extractEndpoint(config.content),
+                    endpoint = failedEndpoint,
                     errorMessage = readableError
                 )
                 Result.failure(e)
@@ -201,13 +212,19 @@ class GlwarpVpnManager private constructor(private val appContext: Context) {
         }
     }
 
-    private fun startStatsPolling(displayLabel: String) {
+    private fun startStatsPolling(
+        config: GeneratedConfig,
+        endpoint: String,
+        displayLabel: String,
+        connectStartedAtMillis: Long
+    ) {
         statsJob?.cancel()
         statsJob = scope.launch {
             var lastNotificationUpdateMillis = 0L
             var lastSubtitle = ""
+            var handshakeRecorded = false
             while (isActive) {
-                delay(STATS_POLL_INTERVAL_MS)
+                delay(if (handshakeRecorded) STATS_POLL_INTERVAL_MS else HANDSHAKE_POLL_INTERVAL_MS)
                 if (_vpnStatus.value.state != VpnConnectionState.CONNECTED) continue
                 val stats = runCatching { goBackend.getStatistics(tunnel) }.getOrNull() ?: continue
                 val rx = stats.totalRx()
@@ -217,6 +234,17 @@ class GlwarpVpnManager private constructor(private val appContext: Context) {
                     ?: 0L
 
                 if (_vpnStatus.value.state != VpnConnectionState.CONNECTED) continue
+
+                if (!handshakeRecorded && latestHandshake > 0L) {
+                    handshakeRecorded = true
+                    val latencyMs = (System.currentTimeMillis() - connectStartedAtMillis).coerceAtLeast(1L)
+                    if (endpoint.isNotBlank()) {
+                        endpointStatsRepo.recordSuccess(endpoint, latencyMs)
+                    }
+                    config.usedSniDomain?.takeIf { it.isNotBlank() }?.let { sni ->
+                        endpointStatsRepo.recordSuccessfulSni(sni)
+                    }
+                }
 
                 _vpnTrafficStats.update { current ->
                     val nextHandshake = maxOf(current.lastHandshakeMillis, latestHandshake)
@@ -306,6 +334,7 @@ class GlwarpVpnManager private constructor(private val appContext: Context) {
     }
 
     companion object {
+        private const val HANDSHAKE_POLL_INTERVAL_MS = 1000L
         private const val STATS_POLL_INTERVAL_MS = 2000L
         private const val NOTIFICATION_UPDATE_INTERVAL_MS = 5000L
 
