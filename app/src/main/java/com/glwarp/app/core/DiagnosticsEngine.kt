@@ -7,6 +7,7 @@ import com.glwarp.app.model.DiagnosticCheckItem
 import com.glwarp.app.model.DiagnosticCheckStatus
 import com.glwarp.app.model.DiagnosticReport
 import com.glwarp.app.model.GeneratedConfig
+import com.glwarp.app.model.TunerGoal
 import com.glwarp.app.model.VpnConnectionState
 import com.glwarp.app.model.VpnStatus
 import com.glwarp.app.model.VpnTrafficStats
@@ -102,7 +103,7 @@ class DiagnosticsEngine(
             updateCheck("endpoint", endpointCheck.first, endpointCheck.second)
 
             // 5a. Telegram DC TCP reachability check
-            updateCheck("telegram", DiagnosticCheckStatus.RUNNING, "Проверка серверов Telegram (DC2 / DC5)…")
+            updateCheck("telegram", DiagnosticCheckStatus.RUNNING, "Проверка серверов Telegram (DC2 / DC4 / DC5)…")
             val telegramCheck = checkTelegramServers()
             updateCheck("telegram", telegramCheck.first, telegramCheck.second)
 
@@ -134,10 +135,26 @@ class DiagnosticsEngine(
     data class TunnelTrafficCheckResult(
         val httpsOk: Boolean,
         val telegramOk: Boolean,
-        val warpActive: Boolean
+        val warpActive: Boolean,
+        val payload48kOk: Boolean = false,
+        val dnsOk: Boolean = false,
+        val latencyMs: Long = 0L,
+        val exitColo: String? = null,
+        val speedKbps: Int = 0
     ) {
         val isFullyWorking: Boolean get() = httpsOk && telegramOk
+
+        fun matchesGoal(goal: TunerGoal): Boolean = when (goal) {
+            TunerGoal.TELEGRAM_AND_WEB -> httpsOk && payload48kOk && telegramOk
+            TunerGoal.WEB_ONLY -> httpsOk && payload48kOk
+        }
     }
+
+    data class WhitelistProbeResult(
+        val status: DiagnosticCheckStatus,
+        val detail: String,
+        val suspected: Boolean
+    )
 
     /**
      * Runs a fast concurrent liveness check through the active tunnel: HTTPS Cloudflare trace
@@ -152,14 +169,16 @@ class DiagnosticsEngine(
             .build()
         try {
             coroutineScope {
-                val httpsDeferred = async { probeCloudflareHttps(client) }
+                val httpsDeferred = async { probeCloudflareHttpsDetailed(client) }
                 val tgDeferred = async { probeTelegramReachability() }
-                val (httpsOk, warpActive) = httpsDeferred.await()
+                val trace = httpsDeferred.await()
                 val telegramOk = tgDeferred.await()
                 TunnelTrafficCheckResult(
-                    httpsOk = httpsOk,
+                    httpsOk = trace.httpsOk,
                     telegramOk = telegramOk,
-                    warpActive = warpActive
+                    warpActive = trace.warpActive,
+                    latencyMs = trace.latencyMs,
+                    exitColo = trace.exitColo
                 )
             }
         } finally {
@@ -167,44 +186,193 @@ class DiagnosticsEngine(
         }
     }
 
-    private fun probeCloudflareHttps(client: OkHttpClient): Pair<Boolean, Boolean> = runCatching {
+    /**
+     * Runs an extended tunnel verification checking Cloudflare trace (with latency + colo),
+     * 48 KB HTTPS download over DNS (detects MTU blackholes and 16 KB DPI throttling), and
+     * Telegram DC TCP:443 + HTTPS reachability when [requireTelegram] is true.
+     */
+    suspend fun verifyTunnelTrafficDetailed(requireTelegram: Boolean = true): TunnelTrafficCheckResult =
+        withContext(Dispatchers.IO) {
+            val client = clientFactory().newBuilder()
+                .connectTimeout(TRAFFIC_CHECK_TIMEOUT_SEC, TimeUnit.SECONDS)
+                .readTimeout(DETAILED_READ_TIMEOUT_SEC, TimeUnit.SECONDS)
+                .callTimeout(DETAILED_CALL_TIMEOUT_SEC, TimeUnit.SECONDS)
+                .followRedirects(false)
+                .retryOnConnectionFailure(false)
+                .build()
+            try {
+                coroutineScope {
+                    val traceDeferred = async { probeCloudflareHttpsDetailed(client) }
+                    val payloadDeferred = async { probePayload48k(client) }
+                    val tgDcDeferred = if (requireTelegram) {
+                        async { probeTelegramReachability() }
+                    } else {
+                        null
+                    }
+                    val tgHttpsDeferred = if (requireTelegram) {
+                        async { probeTelegramHttps(client) }
+                    } else {
+                        null
+                    }
+
+                    val trace = traceDeferred.await()
+                    val payload = payloadDeferred.await()
+                    val telegramOk = if (requireTelegram) {
+                        val dcOk = tgDcDeferred?.await() == true
+                        val tgHttpsOk = tgHttpsDeferred?.await() == true
+                        dcOk && tgHttpsOk
+                    } else {
+                        true
+                    }
+
+                    TunnelTrafficCheckResult(
+                        httpsOk = trace.httpsOk,
+                        telegramOk = telegramOk,
+                        warpActive = trace.warpActive,
+                        payload48kOk = payload.payloadOk,
+                        dnsOk = payload.dnsOk,
+                        latencyMs = trace.latencyMs,
+                        exitColo = trace.exitColo,
+                        speedKbps = payload.speedKbps
+                    )
+                }
+            } finally {
+                runCatching { client.connectionPool.evictAll() }
+            }
+        }
+
+    /**
+     * Runs the Whitelist Mode (БС) preflight probe on the direct operator network.
+     */
+    internal suspend fun runWhitelistPreflight(): WhitelistProbeResult = withContext(Dispatchers.IO) {
+        val networkCheck = checkNetwork()
+        evaluateWhitelistMode(
+            vpnState = VpnConnectionState.DISCONNECTED,
+            networkStatus = networkCheck.first
+        ) { host, port, timeoutMs ->
+            withContext(Dispatchers.IO) { tcpProbe(host, port, timeoutMs) }
+        }
+    }
+
+    private data class DetailedTraceProbe(
+        val httpsOk: Boolean,
+        val warpActive: Boolean,
+        val latencyMs: Long,
+        val exitColo: String?
+    )
+
+    private fun probeCloudflareHttpsDetailed(client: OkHttpClient): DetailedTraceProbe {
+        val start = System.currentTimeMillis()
+        return runCatching {
+            val req = Request.Builder()
+                .url("https://1.1.1.1/cdn-cgi/trace")
+                .header("Cache-Control", "no-cache")
+                .header("Connection", "close")
+                .get()
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    return@runCatching DetailedTraceProbe(false, false, 0L, null)
+                }
+                val body = resp.body?.string().orEmpty()
+                val latency = (System.currentTimeMillis() - start).coerceAtLeast(1L)
+                var warpLine: String? = null
+                var colo: String? = null
+                for (line in body.lineSequence()) {
+                    val idx = line.indexOf('=')
+                    if (idx <= 0) continue
+                    val key = line.substring(0, idx).trim().lowercase(Locale.US)
+                    val value = line.substring(idx + 1).trim()
+                    when (key) {
+                        "warp" -> warpLine = value.lowercase(Locale.US)
+                        "colo" -> colo = value.takeIf { it.isNotBlank() }
+                    }
+                }
+                DetailedTraceProbe(
+                    httpsOk = true,
+                    warpActive = warpLine == "on" || warpLine == "plus",
+                    latencyMs = latency,
+                    exitColo = colo
+                )
+            }
+        }.getOrDefault(DetailedTraceProbe(false, false, 0L, null))
+    }
+
+    private data class PayloadProbeResult(
+        val dnsOk: Boolean,
+        val payloadOk: Boolean,
+        val speedKbps: Int
+    )
+
+    private fun probePayload48k(client: OkHttpClient): PayloadProbeResult {
+        val start = System.currentTimeMillis()
+        return runCatching {
+            val req = Request.Builder()
+                .url(PAYLOAD_PROBE_URL)
+                .header("Cache-Control", "no-cache")
+                .header("Connection", "close")
+                .get()
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@runCatching PayloadProbeResult(false, false, 0)
+                val body = resp.body ?: return@runCatching PayloadProbeResult(true, false, 0)
+                var totalRead = 0L
+                val buf = ByteArray(8192)
+                body.byteStream().use { stream ->
+                    while (totalRead < PAYLOAD_TARGET_BYTES) {
+                        val n = stream.read(buf)
+                        if (n < 0) break
+                        totalRead += n
+                    }
+                }
+                val elapsedMs = (System.currentTimeMillis() - start).coerceAtLeast(1L)
+                val payloadOk = totalRead >= MIN_PAYLOAD_BYTES
+                val speedKbps = if (payloadOk) ((totalRead * 8L) / elapsedMs).toInt() else 0
+                PayloadProbeResult(
+                    dnsOk = true,
+                    payloadOk = payloadOk,
+                    speedKbps = speedKbps
+                )
+            }
+        }.getOrDefault(PayloadProbeResult(false, false, 0))
+    }
+
+    private fun probeTelegramHttps(client: OkHttpClient): Boolean = runCatching {
         val req = Request.Builder()
-            .url("https://1.1.1.1/cdn-cgi/trace")
+            .url(TELEGRAM_HTTPS_URL)
             .header("Cache-Control", "no-cache")
             .header("Connection", "close")
             .get()
             .build()
         client.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) return@runCatching false to false
-            val body = resp.body?.string().orEmpty()
-            val warpLine = body.lineSequence()
-                .firstOrNull { it.startsWith("warp=", ignoreCase = true) }
-                ?.substringAfter('=')
-                ?.trim()
-                ?.lowercase(Locale.US)
-            true to (warpLine == "on" || warpLine == "plus")
+            resp.code in 200..499
         }
-    }.getOrDefault(false to false)
+    }.getOrDefault(false)
 
     private suspend fun probeTelegramReachability(): Boolean = coroutineScope {
         val dc2 = async { tcpProbe(TELEGRAM_DC2_HOST, TELEGRAM_PORT, TELEGRAM_PROBE_TIMEOUT_MS) }
+        val dc4 = async { tcpProbe(TELEGRAM_DC4_HOST, TELEGRAM_PORT, TELEGRAM_PROBE_TIMEOUT_MS) }
         val dc5 = async { tcpProbe(TELEGRAM_DC5_HOST, TELEGRAM_PORT, TELEGRAM_PROBE_TIMEOUT_MS) }
-        dc2.await() || dc5.await()
+        dc2.await() || dc4.await() || dc5.await()
     }
 
     private suspend fun checkTelegramServers(): Pair<DiagnosticCheckStatus, String> = coroutineScope {
-        val (dc2Ok, dc5Ok) = withContext(Dispatchers.IO) {
+        val (dc2Ok, dc4Ok, dc5Ok) = withContext(Dispatchers.IO) {
             val dc2 = async { tcpProbe(TELEGRAM_DC2_HOST, TELEGRAM_PORT, TELEGRAM_PROBE_TIMEOUT_MS) }
+            val dc4 = async { tcpProbe(TELEGRAM_DC4_HOST, TELEGRAM_PORT, TELEGRAM_PROBE_TIMEOUT_MS) }
             val dc5 = async { tcpProbe(TELEGRAM_DC5_HOST, TELEGRAM_PORT, TELEGRAM_PROBE_TIMEOUT_MS) }
-            dc2.await() to dc5.await()
+            Triple(dc2.await(), dc4.await(), dc5.await())
+        }
+        val reachableLabels = buildList {
+            if (dc2Ok) add("DC2")
+            if (dc4Ok) add("DC4")
+            if (dc5Ok) add("DC5")
         }
         when {
-            dc2Ok && dc5Ok ->
-                DiagnosticCheckStatus.OK to "Серверы Telegram доступны (DC2 и DC5 отвечают)"
-            dc2Ok || dc5Ok -> {
-                val reachable = if (dc2Ok) "DC2 ($TELEGRAM_DC2_HOST)" else "DC5 ($TELEGRAM_DC5_HOST)"
-                DiagnosticCheckStatus.OK to "Telegram доступен (отвечает $reachable)"
-            }
+            reachableLabels.size == 3 ->
+                DiagnosticCheckStatus.OK to "Серверы Telegram доступны (DC2, DC4 и DC5 отвечают)"
+            reachableLabels.isNotEmpty() ->
+                DiagnosticCheckStatus.OK to "Telegram доступен (отвечают: ${reachableLabels.joinToString(", ")})"
             else ->
                 DiagnosticCheckStatus.ERROR to "Серверы Telegram не отвечают — попробуйте «Сменить SNI» или «Автоподбор порта и SNI»"
         }
@@ -465,17 +633,18 @@ class DiagnosticsEngine(
     companion object {
         private const val WHITELIST_PROBE_TIMEOUT_MS = 2500
         private const val TELEGRAM_DC2_HOST = "149.154.167.50"
+        private const val TELEGRAM_DC4_HOST = "149.154.167.91"
         private const val TELEGRAM_DC5_HOST = "91.108.56.130"
         private const val TELEGRAM_PORT = 443
         private const val TELEGRAM_PROBE_TIMEOUT_MS = 3000
         private const val TRAFFIC_CHECK_TIMEOUT_SEC = 3L
         private const val TRAFFIC_CHECK_CALL_TIMEOUT_SEC = 4L
-
-        internal data class WhitelistProbeResult(
-            val status: DiagnosticCheckStatus,
-            val detail: String,
-            val suspected: Boolean
-        )
+        private const val DETAILED_READ_TIMEOUT_SEC = 4L
+        private const val DETAILED_CALL_TIMEOUT_SEC = 5L
+        private const val PAYLOAD_PROBE_URL = "https://speed.cloudflare.com/__down?bytes=131072"
+        private const val TELEGRAM_HTTPS_URL = "https://api.telegram.org/"
+        private const val MIN_PAYLOAD_BYTES = 32_768L
+        private const val PAYLOAD_TARGET_BYTES = 131_072L
 
         /**
          * Attempts a direct TCP connection to [host]:[port] within [timeoutMs] and returns

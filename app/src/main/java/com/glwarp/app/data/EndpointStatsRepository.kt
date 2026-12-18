@@ -4,6 +4,7 @@ import android.content.Context
 import com.glwarp.app.model.EndpointMemorySnapshot
 import com.glwarp.app.model.EndpointStats
 import com.glwarp.app.model.NetworkBucket
+import com.glwarp.app.model.SavedNetworkRecipe
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -47,6 +48,8 @@ class EndpointStatsRepository internal constructor(
         EnumMap(NetworkBucket::class.java)
     private val failedSniByBucket: EnumMap<NetworkBucket, MutableMap<String, Long>> =
         EnumMap(NetworkBucket::class.java)
+    private val savedRecipesByProfile: MutableMap<String, SavedNetworkRecipe> = LinkedHashMap()
+    private val clearedRecipesBeforeLoad = mutableSetOf<String>()
 
     private val _stats = MutableStateFlow<Map<String, EndpointStats>>(emptyMap())
     val stats: StateFlow<Map<String, EndpointStats>> = _stats.asStateFlow()
@@ -57,7 +60,8 @@ class EndpointStatsRepository internal constructor(
     private data class LoadedStats(
         val endpointsByBucket: Map<NetworkBucket, Map<String, EndpointStats>>,
         val preferredSniByBucket: Map<NetworkBucket, String>,
-        val failedSniByBucket: Map<NetworkBucket, Map<String, Long>>
+        val failedSniByBucket: Map<NetworkBucket, Map<String, Long>>,
+        val savedRecipesByProfile: Map<String, SavedNetworkRecipe>
     )
 
     init {
@@ -95,6 +99,18 @@ class EndpointStatsRepository internal constructor(
                             }
                         }
                     }
+
+                    if (loaded.savedRecipesByProfile.isNotEmpty()) {
+                        for ((key, diskRecipe) in loaded.savedRecipesByProfile) {
+                            if (key in clearedRecipesBeforeLoad) continue
+                            val existing = savedRecipesByProfile[key]
+                            if (existing == null || diskRecipe.savedAtMillis > existing.savedAtMillis) {
+                                savedRecipesByProfile[key] = diskRecipe
+                            }
+                        }
+                        capSavedRecipesLocked()
+                    }
+                    clearedRecipesBeforeLoad.clear()
                     syncLegacyFlowsLocked()
                 }
             } finally {
@@ -251,6 +267,58 @@ class EndpointStatsRepository internal constructor(
         synchronized(lock) { preferredSniByBucket[bucket] }
 
     /**
+     * Persists a verified [SavedNetworkRecipe] keyed by [SavedNetworkRecipe.profileKey].
+     */
+    fun saveNetworkRecipe(recipe: SavedNetworkRecipe) {
+        val cleanKey = recipe.profileKey.trim()
+        if (cleanKey.isBlank()) return
+        val normalized = recipe.copy(profileKey = cleanKey)
+        synchronized(lock) {
+            if (!initialLoadCompleted) {
+                clearedRecipesBeforeLoad.remove(cleanKey)
+            }
+            savedRecipesByProfile[cleanKey] = normalized
+            capSavedRecipesLocked()
+            scheduleSaveLocked()
+        }
+    }
+
+    /**
+     * Returns the saved working recipe for [profileKey], or `null` if none is stored.
+     */
+    fun getNetworkRecipe(profileKey: String): SavedNetworkRecipe? {
+        val cleanKey = profileKey.trim()
+        if (cleanKey.isBlank()) return null
+        return synchronized(lock) { savedRecipesByProfile[cleanKey] }
+    }
+
+    /**
+     * Removes any saved working recipe for [profileKey].
+     */
+    fun clearNetworkRecipe(profileKey: String) {
+        val cleanKey = profileKey.trim()
+        if (cleanKey.isBlank()) return
+        synchronized(lock) {
+            if (!initialLoadCompleted) {
+                clearedRecipesBeforeLoad.add(cleanKey)
+            }
+            if (savedRecipesByProfile.remove(cleanKey) != null) {
+                scheduleSaveLocked()
+            }
+        }
+    }
+
+    private fun capSavedRecipesLocked() {
+        if (savedRecipesByProfile.size <= MAX_SAVED_RECIPES) return
+        val kept = savedRecipesByProfile.values
+            .sortedByDescending { it.savedAtMillis }
+            .take(MAX_SAVED_RECIPES)
+            .associateBy { it.profileKey }
+        savedRecipesByProfile.clear()
+        savedRecipesByProfile.putAll(kept)
+    }
+
+    /**
      * Builds an immutable [EndpointMemorySnapshot] for [bucket] with ranked verified seeds,
      * recently failed endpoints/SNIs within the cooldown window, and preferred SNI.
      */
@@ -400,18 +468,19 @@ class EndpointStatsRepository internal constructor(
         for ((bucket, map) in failedSniByBucket) {
             snapshotFailedSni[bucket] = map.toMap()
         }
+        val snapshotRecipes = savedRecipesByProfile.toMap()
         ioScope.launch {
-            save(snapshotEndpoints, snapshotSni, snapshotFailedSni)
+            save(snapshotEndpoints, snapshotSni, snapshotFailedSni, snapshotRecipes)
         }
     }
 
     private fun load(): LoadedStats {
         if (!statsFile.exists()) {
-            return LoadedStats(emptyMap(), emptyMap(), emptyMap())
+            return LoadedStats(emptyMap(), emptyMap(), emptyMap(), emptyMap())
         }
         return try {
             val raw = statsFile.readText(Charsets.UTF_8)
-            if (raw.isBlank()) return LoadedStats(emptyMap(), emptyMap(), emptyMap())
+            if (raw.isBlank()) return LoadedStats(emptyMap(), emptyMap(), emptyMap(), emptyMap())
             val root = JSONObject(raw)
 
             val loadedEndpoints = EnumMap<NetworkBucket, Map<String, EndpointStats>>(NetworkBucket::class.java)
@@ -476,13 +545,26 @@ class EndpointStatsRepository internal constructor(
                 }
             }
 
+            val loadedRecipes = LinkedHashMap<String, SavedNetworkRecipe>()
+            val recipesObj = root.optJSONObject("savedRecipesByProfile")
+            if (recipesObj != null) {
+                val keys = recipesObj.keys()
+                while (keys.hasNext()) {
+                    val key = keys.next().trim()
+                    val obj = recipesObj.optJSONObject(key) ?: continue
+                    val parsed = recipeFromJson(key, obj) ?: continue
+                    loadedRecipes[parsed.profileKey] = parsed
+                }
+            }
+
             LoadedStats(
                 endpointsByBucket = loadedEndpoints,
                 preferredSniByBucket = loadedSni,
-                failedSniByBucket = loadedFailedSni
+                failedSniByBucket = loadedFailedSni,
+                savedRecipesByProfile = loadedRecipes
             )
         } catch (_: Exception) {
-            LoadedStats(emptyMap(), emptyMap(), emptyMap())
+            LoadedStats(emptyMap(), emptyMap(), emptyMap(), emptyMap())
         }
     }
 
@@ -499,7 +581,8 @@ class EndpointStatsRepository internal constructor(
     private fun save(
         endpoints: Map<NetworkBucket, List<EndpointStats>>,
         preferredSni: Map<NetworkBucket, String>,
-        failedSni: Map<NetworkBucket, Map<String, Long>>
+        failedSni: Map<NetworkBucket, Map<String, Long>>,
+        savedRecipes: Map<String, SavedNetworkRecipe>
     ) {
         val tempFile = File(statsFile.parentFile, "${statsFile.name}.tmp")
         try {
@@ -550,6 +633,16 @@ class EndpointStatsRepository internal constructor(
                         }
                     }
                 )
+                if (savedRecipes.isNotEmpty()) {
+                    put(
+                        "savedRecipesByProfile",
+                        JSONObject().apply {
+                            for ((key, recipe) in savedRecipes) {
+                                put(key, recipeToJson(recipe))
+                            }
+                        }
+                    )
+                }
             }
             val bytes = root.toString().toByteArray(Charsets.UTF_8)
             FileOutputStream(tempFile).use { fos ->
@@ -605,9 +698,58 @@ class EndpointStatsRepository internal constructor(
         )
     }
 
+    private fun recipeToJson(recipe: SavedNetworkRecipe): JSONObject = JSONObject().apply {
+        put("profileKey", recipe.profileKey)
+        put("networkLabel", recipe.networkLabel)
+        put("recipeName", recipe.recipeName)
+        put("variant", recipe.variant)
+        put("junkPresetId", recipe.junkPresetId)
+        put("awg3ModeId", recipe.awg3ModeId)
+        put("mtu", recipe.mtu)
+        put("ipv6Enabled", recipe.ipv6Enabled)
+        put("keepaliveEnabled", recipe.keepaliveEnabled)
+        put("keepaliveSeconds", recipe.keepaliveSeconds)
+        put("serverId", recipe.serverId)
+        put("dnsId", recipe.dnsId)
+        put("endpoint", recipe.endpoint)
+        put("sni", recipe.sni ?: JSONObject.NULL)
+        put("latencyMs", recipe.latencyMs)
+        put("savedAtMillis", recipe.savedAtMillis)
+    }
+
+    private fun recipeFromJson(key: String, obj: JSONObject): SavedNetworkRecipe? {
+        val profileKey = obj.optString("profileKey").trim().ifBlank { key }
+        val endpoint = obj.optString("endpoint").trim()
+        if (profileKey.isBlank() || endpoint.isBlank()) return null
+        val rawSni = if (obj.has("sni") && !obj.isNull("sni")) {
+            obj.optString("sni").trim().takeIf { it.isNotBlank() && it != "null" }
+        } else {
+            null
+        }
+        return SavedNetworkRecipe(
+            profileKey = profileKey,
+            networkLabel = obj.optString("networkLabel", profileKey),
+            recipeName = obj.optString("recipeName", "Рецепт"),
+            variant = obj.optInt("variant", 2).coerceIn(1, 4),
+            junkPresetId = obj.optString("junkPresetId", "std"),
+            awg3ModeId = obj.optString("awg3ModeId", "standard"),
+            mtu = obj.optString("mtu", ""),
+            ipv6Enabled = obj.optBoolean("ipv6Enabled", false),
+            keepaliveEnabled = obj.optBoolean("keepaliveEnabled", false),
+            keepaliveSeconds = obj.optString("keepaliveSeconds", ""),
+            serverId = obj.optString("serverId", "def"),
+            dnsId = obj.optString("dnsId", "cf"),
+            endpoint = endpoint,
+            sni = rawSni,
+            latencyMs = obj.optLong("latencyMs", 0L).coerceAtLeast(0L),
+            savedAtMillis = obj.optLong("savedAtMillis", 0L).coerceAtLeast(0L)
+        )
+    }
+
     companion object {
         private const val FILE_NAME = "endpoint_stats.json"
         internal const val MAX_ENTRIES = 100
+        internal const val MAX_SAVED_RECIPES = 16
         internal const val RECENT_FAILURE_COOLDOWN_MS = 30 * 60 * 1000L
 
         @Volatile

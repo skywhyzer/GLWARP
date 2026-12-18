@@ -68,6 +68,7 @@ import com.glwarp.app.ui.screens.DiagnosticsScreen
 import com.glwarp.app.ui.screens.GeneratorScreen
 import com.glwarp.app.ui.screens.HistoryScreen
 import com.glwarp.app.ui.screens.SettingsScreen
+import com.glwarp.app.ui.screens.SettingsTunerScreen
 import com.glwarp.app.viewmodel.GlwarpUiState
 import com.glwarp.app.viewmodel.GlwarpViewModel
 import com.glwarp.app.viewmodel.UiEvent
@@ -105,6 +106,7 @@ fun GlwarpApp(
     val installedApps by viewModel.installedApps.collectAsState()
     val isLoadingApps by viewModel.isLoadingApps.collectAsState()
     val autoPortPickerState by viewModel.autoPortPickerState.collectAsState()
+    val tunerState by viewModel.tunerState.collectAsState()
 
     LaunchedEffect(uiState.activeResult == null) {
         if (uiState.activeResult == null) {
@@ -203,6 +205,20 @@ fun GlwarpApp(
         }
     }
 
+    val handleStartTuner = remember(viewModel) {
+        { ignoreWhitelist: Boolean ->
+            onEnsureNotificationPermission()
+            viewModel.onStartSettingsTuner(ignoreWhitelist = ignoreWhitelist)
+        }
+    }
+
+    val handleConnectSavedRecipe = remember(viewModel) {
+        {
+            onEnsureNotificationPermission()
+            viewModel.onConnectSavedNetworkRecipe()
+        }
+    }
+
     val selectedAwgConfig = uiState.selectedAwgConfig
     val isVpnConnected = uiState.vpnStatus.state == VpnConnectionState.CONNECTED
     val isVpnTransitioning = uiState.vpnStatus.state == VpnConnectionState.CONNECTING ||
@@ -291,6 +307,11 @@ fun GlwarpApp(
                             text = "Приложения для VPN",
                             style = MaterialTheme.typography.titleLarge
                         )
+
+                        AppRoute.SETTINGS_TUNER -> Text(
+                            text = "Подбор настроек",
+                            style = MaterialTheme.typography.titleLarge
+                        )
                     }
                 },
                 actions = {
@@ -309,6 +330,7 @@ fun GlwarpApp(
                         AppRoute.SETTINGS -> GlwarpHelpTopics.settingsOverview
                         AppRoute.DIAGNOSTICS -> GlwarpHelpTopics.diagnosticsOverview
                         AppRoute.APP_SPLIT_TUNNEL -> GlwarpHelpTopics.appSplitTunnelHelp
+                        AppRoute.SETTINGS_TUNER -> GlwarpHelpTopics.settingsTunerOverview
                     }
                     HelpIconButton(
                         onClick = { activeHelpTopic = overviewTopic },
@@ -400,6 +422,7 @@ fun GlwarpApp(
                 onOpenSettings = { viewModel.navigateTo(AppRoute.SETTINGS) },
                 onOpenAppSplitTunnel = { viewModel.navigateTo(AppRoute.APP_SPLIT_TUNNEL) },
                 onOpenDiagnostics = { viewModel.navigateTo(AppRoute.DIAGNOSTICS) },
+                onOpenSettingsTuner = { viewModel.navigateTo(AppRoute.SETTINGS_TUNER) },
                 onShowHelp = { activeHelpTopic = it },
                 modifier = contentModifier
             )
@@ -435,6 +458,21 @@ fun GlwarpApp(
                 onRefreshKeys = viewModel::onRefreshKeys,
                 onOpenSettingsFor = viewModel::onOpenSettingsFor,
                 onShowHelp = { activeHelpTopic = it },
+                protonSessionActive = uiState.protonSessionActive,
+                protonSessionExpiresAtMillis = uiState.protonSessionExpiresAtMillis,
+                protonServers = uiState.protonServers,
+                protonSelectedServerId = uiState.protonSelectedServerId,
+                protonSelectedCountry = uiState.protonSelectedCountry,
+                protonServersLoading = uiState.protonLoading,
+                protonStatusText = uiState.protonStatusText,
+                onProviderSelected = viewModel::onProviderSelected,
+                onProtonLoadServers = viewModel::onProtonLoadServers,
+                onProtonResetAndRefresh = viewModel::onProtonResetAndRefresh,
+                onProtonCountrySelected = viewModel::onProtonCountrySelected,
+                onProtonServerSelected = viewModel::onProtonServerSelected,
+                onProtonPortSelected = viewModel::onProtonPortSelected,
+                onProtonVariantSelected = viewModel::onProtonVariantSelected,
+                onGenerateProtonClick = viewModel::onGenerateProtonClick,
                 modifier = contentModifier
             )
 
@@ -488,6 +526,7 @@ fun GlwarpApp(
                 onCycleJunk = handleCycleJunk,
                 onAutoPickPort = handleAutoPickPort,
                 onCancelAutoPickPort = viewModel::onCancelAutoPortPicker,
+                onOpenSettingsTuner = { viewModel.navigateTo(AppRoute.SETTINGS_TUNER) },
                 onShowHelp = { activeHelpTopic = it },
                 modifier = contentModifier
             )
@@ -507,6 +546,29 @@ fun GlwarpApp(
                     viewModel.onReconnectActiveVpn()
                 },
                 onLoadApps = { viewModel.loadInstalledApps() },
+                onShowHelp = { activeHelpTopic = it },
+                modifier = contentModifier
+            )
+
+            AppRoute.SETTINGS_TUNER -> SettingsTunerScreen(
+                state = tunerState,
+                onRefreshNetwork = viewModel::onRefreshTunerNetwork,
+                onGoalSelected = viewModel::onTunerGoalSelected,
+                onModeSelected = viewModel::onTunerModeSelected,
+                onAllowLteRelaysChanged = viewModel::onTunerAllowLteRelaysChanged,
+                onStartTuning = handleStartTuner,
+                onSearchFasterDeep = {
+                    onEnsureNotificationPermission()
+                    viewModel.onStartDeepSearchFromCurrent()
+                },
+                onSelectCandidate = { candidate ->
+                    onEnsureNotificationPermission()
+                    viewModel.onSelectTunerCandidate(candidate)
+                },
+                onCancelTuning = viewModel::onCancelSettingsTuner,
+                onApplyToDefaults = viewModel::onApplyTunerWinnerToDefaults,
+                onConnectSavedRecipe = handleConnectSavedRecipe,
+                onGoToConnect = { viewModel.onSelectBottomTab(AppRoute.CONNECT) },
                 onShowHelp = { activeHelpTopic = it },
                 modifier = contentModifier
             )

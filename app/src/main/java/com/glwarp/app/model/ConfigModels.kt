@@ -129,7 +129,8 @@ enum class AppRoute {
     GENERATOR,
     SETTINGS,
     DIAGNOSTICS,
-    APP_SPLIT_TUNNEL
+    APP_SPLIT_TUNNEL,
+    SETTINGS_TUNER
 }
 
 object AppBackStack {
@@ -190,6 +191,7 @@ enum class JunkPreset(
     HEAVY("heavy", "Большой (120/25/1000)", 120, 25, 1000),
     LIGHT("light", "МГТС/МТС (5/40/70)", 5, 40, 70),
     MINIMAL("min", "Мин (3/1/3)", 3, 1, 3),
+    NONE("none", "Без мусора (0)", 0, 0, 0),
     CUSTOM("custom", "Свой", 6, 10, 50);
 
     companion object {
@@ -233,25 +235,30 @@ data class GeneratorSettings(
     val dynamicColor: Boolean = true,
     val selectedConfigId: String? = null,
     val appSplitMode: AppSplitMode = AppSplitMode.ALL,
-    val splitAppPackages: Set<String> = emptySet()
+    val splitAppPackages: Set<String> = emptySet(),
+    val provider: VpnProvider = VpnProvider.CLOUDFLARE_WARP,
+    val protonPort: Int = ProtonDefaults.DEFAULT_PORT,
+    val protonVariant: Int = 2
 ) {
     val effectiveJc: Int
         get() = if (junkPreset == JunkPreset.CUSTOM) {
-            customJc.toIntOrNull()?.coerceIn(1, 128) ?: 6
+            customJc.toIntOrNull()?.coerceIn(0, 128) ?: 6
         } else {
             junkPreset.jc
         }
 
     val effectiveJmin: Int
         get() = if (junkPreset == JunkPreset.CUSTOM) {
-            customJmin.toIntOrNull()?.coerceIn(1, 1280) ?: 10
+            val minBound = if (effectiveJc == 0) 0 else 1
+            customJmin.toIntOrNull()?.coerceIn(minBound, 1280) ?: 10
         } else {
             junkPreset.jmin
         }
 
     val effectiveJmax: Int
         get() = if (junkPreset == JunkPreset.CUSTOM) {
-            customJmax.toIntOrNull()?.coerceIn(effectiveJmin, 1280) ?: maxOf(effectiveJmin, 50)
+            val minBound = if (effectiveJc == 0) maxOf(effectiveJmin, 0) else maxOf(effectiveJmin, 1)
+            customJmax.toIntOrNull()?.coerceIn(minBound, 1280) ?: maxOf(minBound, 50)
         } else {
             junkPreset.jmax
         }
@@ -367,8 +374,16 @@ data class GeneratedConfig(
     val target: GeneratorTarget,
     val createdAtMillis: Long,
     val summary: String,
-    val usedSniDomain: String? = null
+    val usedSniDomain: String? = null,
+    val provider: VpnProvider = VpnProvider.CLOUDFLARE_WARP,
+    val serverName: String? = null
 )
+
+val GeneratedConfig.categoryLabel: String
+    get() = if (provider == VpnProvider.PROTON_VPN) "Proton VPN" else target.category
+
+val GeneratedConfig.isProton: Boolean
+    get() = provider == VpnProvider.PROTON_VPN
 
 fun GeneratedConfig.resolveSniDomain(): String? =
     usedSniDomain?.trim()?.takeIf { it.isNotBlank() }

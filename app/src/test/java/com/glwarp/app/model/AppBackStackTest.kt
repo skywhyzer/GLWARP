@@ -114,4 +114,21 @@ class AppBackStackTest {
         )
         assertNull(withoutEndpoint.extractEndpoint())
     }
+
+    @Test
+    fun `navigating to SETTINGS_TUNER from CONNECT and DIAGNOSTICS pops back cleanly`() {
+        var fromConnect = AppBackStack.navigateTo(AppBackStack.INITIAL, AppRoute.SETTINGS_TUNER)
+        assertEquals(listOf(AppRoute.CONNECT, AppRoute.SETTINGS_TUNER), fromConnect)
+        fromConnect = AppBackStack.popBack(fromConnect)
+        assertEquals(listOf(AppRoute.CONNECT), fromConnect)
+
+        var fromDiagnostics = AppBackStack.navigateTo(AppBackStack.INITIAL, AppRoute.DIAGNOSTICS)
+        fromDiagnostics = AppBackStack.navigateTo(fromDiagnostics, AppRoute.SETTINGS_TUNER)
+        assertEquals(
+            listOf(AppRoute.CONNECT, AppRoute.DIAGNOSTICS, AppRoute.SETTINGS_TUNER),
+            fromDiagnostics
+        )
+        fromDiagnostics = AppBackStack.popBack(fromDiagnostics)
+        assertEquals(listOf(AppRoute.CONNECT, AppRoute.DIAGNOSTICS), fromDiagnostics)
+    }
 }

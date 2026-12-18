@@ -4,6 +4,7 @@ import android.content.Context
 import com.glwarp.app.core.QuicMaskGenerator
 import com.glwarp.app.model.GeneratedConfig
 import com.glwarp.app.model.GeneratorTarget
+import com.glwarp.app.model.VpnProvider
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -185,6 +186,8 @@ class HistoryRepository internal constructor(
         put("createdAtMillis", config.createdAtMillis)
         put("summary", config.summary)
         put("usedSniDomain", config.usedSniDomain ?: JSONObject.NULL)
+        put("provider", config.provider.id)
+        put("serverName", config.serverName ?: JSONObject.NULL)
     }
 
     private fun fromJson(obj: JSONObject): GeneratedConfig? {
@@ -198,6 +201,16 @@ class HistoryRepository internal constructor(
         } else {
             null
         } ?: QuicMaskGenerator.extractSniFromConfig(content)
+        val providerRaw = if (obj.has("provider") && !obj.isNull("provider")) {
+            obj.optString("provider")
+        } else {
+            null
+        }
+        val serverName = if (obj.has("serverName") && !obj.isNull("serverName")) {
+            obj.optString("serverName").takeIf { it.isNotBlank() && it != "null" }
+        } else {
+            null
+        }
         return GeneratedConfig(
             id = id,
             fileName = fileName,
@@ -205,7 +218,9 @@ class HistoryRepository internal constructor(
             target = target,
             createdAtMillis = obj.optLong("createdAtMillis", 0L),
             summary = obj.optString("summary", ""),
-            usedSniDomain = usedSniDomain
+            usedSniDomain = usedSniDomain,
+            provider = VpnProvider.fromId(providerRaw),
+            serverName = serverName
         )
     }
 

@@ -7,8 +7,10 @@ import com.glwarp.app.model.Awg3Mode
 import com.glwarp.app.model.DnsOption
 import com.glwarp.app.model.GeneratorSettings
 import com.glwarp.app.model.JunkPreset
+import com.glwarp.app.model.ProtonDefaults
 import com.glwarp.app.model.ServerOption
 import com.glwarp.app.model.SplitTunnelSite
+import com.glwarp.app.model.VpnProvider
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -98,6 +100,12 @@ class SettingsRepository(context: Context) {
         put("splitAppPackages", JSONArray().apply {
             s.splitAppPackages.sorted().forEach { put(it) }
         })
+        put("provider", s.provider.id)
+        put(
+            "protonPort",
+            s.protonPort.takeIf { it in ProtonDefaults.PORTS } ?: ProtonDefaults.DEFAULT_PORT
+        )
+        put("protonVariant", s.protonVariant.coerceIn(1, 4))
     }
 
     private fun fromJson(obj: JSONObject): GeneratorSettings {
@@ -148,7 +156,12 @@ class SettingsRepository(context: Context) {
                 null
             },
             appSplitMode = AppSplitMode.fromId(obj.optStringOrDefault("appSplitMode", defaults.appSplitMode.id)),
-            splitAppPackages = splitApps
+            splitAppPackages = splitApps,
+            provider = VpnProvider.fromId(obj.optStringOrDefault("provider", defaults.provider.id)),
+            protonPort = obj.optInt("protonPort", defaults.protonPort)
+                .takeIf { it in ProtonDefaults.PORTS }
+                ?: ProtonDefaults.DEFAULT_PORT,
+            protonVariant = obj.optInt("protonVariant", defaults.protonVariant).coerceIn(1, 4)
         )
     }
 

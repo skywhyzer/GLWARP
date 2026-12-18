@@ -734,4 +734,81 @@ class ConfigGeneratorTest {
         assertFalse("ozon.ru" in candidates)
         assertTrue(candidates.first() in ConfigGenerator.neutralRuDomains)
     }
+
+    @Test
+    fun `extractWarpCredentials parses IPv4 plus IPv6, IPv4-only, and rejects incomplete configs`() {
+        val fullConf = """
+            [Interface]
+            PrivateKey = my_priv_key=
+            Address = 172.16.0.2/32, 2606:4700:110::2/128
+            MTU = 1280
+
+            [Peer]
+            PublicKey = peer_pub_key=
+            Endpoint = 162.159.192.1:2408
+        """.trimIndent()
+        val parsedFull = generator.extractWarpCredentials(fullConf)
+        assertNotNull(parsedFull)
+        assertEquals("my_priv_key=", parsedFull!!.privKey)
+        assertEquals("peer_pub_key=", parsedFull.peerPub)
+        assertEquals("172.16.0.2/32", parsedFull.clientIpv4)
+        assertEquals("2606:4700:110::2/128", parsedFull.clientIpv6)
+
+        val ipv4OnlyConf = """
+            [Interface]
+            PrivateKey = my_priv_key=
+            Address = 172.16.0.2/32
+
+            [Peer]
+            PublicKey = peer_pub_key=
+        """.trimIndent()
+        val parsedV4 = generator.extractWarpCredentials(ipv4OnlyConf)
+        assertNotNull(parsedV4)
+        assertEquals("172.16.0.2/32", parsedV4!!.clientIpv4)
+        assertEquals("", parsedV4.clientIpv6)
+
+        val regenerated = generator.generateAmneziaWg(
+            variant = 2,
+            settings = GeneratorSettings(ipv6Enabled = true),
+            creds = parsedV4
+        )
+        assertTrue(regenerated.content.contains("Address = 172.16.0.2/32\n") || regenerated.content.contains("Address = 172.16.0.2/32\r\n"))
+        assertFalse(regenerated.content.contains("Address = 172.16.0.2/32, "))
+
+        assertNull(generator.extractWarpCredentials("[Interface]\nPrivateKey = only_priv="))
+    }
+
+    @Test
+    fun `generateEndpointForSubnets picks from requested subnet prefixes`() {
+        val subnets = listOf("188.114.", "8.39.")
+        val endpoint = generator.generateEndpointForSubnets(
+            settings = GeneratorSettings(),
+            preferredSubnets = subnets
+        )
+        assertTrue(
+            "Expected endpoint in 188.114.* or 8.39.*, got $endpoint",
+            endpoint.startsWith("188.114.") || endpoint.startsWith("8.39.")
+        )
+    }
+
+    @Test
+    fun `JunkPreset NONE generates Jc equals 0 and parses cleanly via Config_parse`() {
+        val realCreds = WarpCredentials(
+            privKey = KeyPair().privateKey.toBase64(),
+            peerPub = KeyPair().publicKey.toBase64(),
+            clientIpv4 = "172.16.0.2/32",
+            clientIpv6 = "2606:4700:110::2/128"
+        )
+        val settings = GeneratorSettings(junkPreset = JunkPreset.NONE)
+        assertFalse(settings.hasJunkMtuConflict)
+        val generated = generator.generateAmneziaWg(
+            variant = 2,
+            settings = settings,
+            creds = realCreds
+        )
+        assertTrue(generated.content.contains("Jc = 0"))
+        assertTrue(generated.content.contains("Jmin = 0"))
+        assertTrue(generated.content.contains("Jmax = 0"))
+        Config.parse(BufferedReader(StringReader(generated.content)))
+    }
 }

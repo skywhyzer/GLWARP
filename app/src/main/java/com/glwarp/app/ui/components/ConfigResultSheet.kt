@@ -54,6 +54,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.glwarp.app.model.GeneratedConfig
+import com.glwarp.app.model.categoryLabel
 import com.glwarp.app.model.formatAddedDateTime
 import com.glwarp.app.model.resolveSniDomain
 
@@ -111,7 +112,7 @@ fun ConfigResultSheet(
                             shape = RoundedCornerShape(8.dp)
                         ) {
                             Text(
-                                text = config.target.category,
+                                text = config.categoryLabel,
                                 style = MaterialTheme.typography.labelMedium,
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                             )

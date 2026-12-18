@@ -6,11 +6,16 @@ import com.glwarp.app.model.GeneratedConfig
 import com.glwarp.app.model.GeneratorSettings
 import com.glwarp.app.model.GeneratorTarget
 import com.glwarp.app.model.NetworkBucket
+import com.glwarp.app.model.ProtonDefaults
+import com.glwarp.app.model.ProtonServer
 import com.glwarp.app.model.ServerOption
 import com.glwarp.app.model.SplitTunnelSite
+import com.glwarp.app.model.VpnProvider
 import com.glwarp.app.model.WarpCredentials
+import com.glwarp.app.model.WarpKeySource
 import com.glwarp.app.model.extractEndpoint
 import com.glwarp.app.model.resolveSniDomain
+import java.net.InetAddress
 import java.net.URLEncoder
 import java.util.Locale
 import java.util.UUID
@@ -41,6 +46,178 @@ class ConfigGenerator(
 
         val randomNumber = random.nextInt(10, 100)
         val endpoint = generateEndpoint(settings, endpointMemory)
+        val (i1Value, selectedSni) = resolveI1Value(
+            variant = variant,
+            settings = settings,
+            customI1Override = customI1Override,
+            endpointMemory = endpointMemory,
+            preferFreshSni = preferFreshSni
+        )
+
+        val address = if (settings.ipv6Enabled && creds.clientIpv6.isNotBlank()) {
+            "${creds.clientIpv4}, ${creds.clientIpv6}"
+        } else {
+            creds.clientIpv4
+        }
+        val dns = resolveDns(settings.dns, settings.ipv6Enabled)
+        val mtuVal = resolveMtu(settings.mtu)
+        val allowedIps = resolveAllowedIps(settings)
+        val persistentKeepalive = resolvePersistentKeepalive(
+            settings.keepaliveEnabled,
+            settings.keepaliveSeconds
+        )
+
+        val content = buildString {
+            appendInterfaceBlock(
+                privateKey = creds.privKey,
+                address = address,
+                dns = dns,
+                mtuVal = mtuVal,
+                settings = settings,
+                i1Value = i1Value
+            )
+            appendLine()
+            appendLine()
+            appendLine("[Peer]")
+            appendLine("PublicKey = ${creds.peerPub}")
+            appendLine("AllowedIPs = $allowedIps")
+            append("Endpoint = $endpoint")
+            append(persistentKeepalive)
+        }
+
+        val target = variantToTarget(variant)
+        val fileName = buildConfigFilename("WARPv$variant", randomNumber, settings)
+        val awgLabel = if (settings.isAwg3Enabled) "AWG 3.1" else "AWG 2.0"
+        return GeneratedConfig(
+            id = UUID.randomUUID().toString(),
+            fileName = fileName,
+            content = content,
+            target = target,
+            createdAtMillis = System.currentTimeMillis(),
+            summary = "$awgLabel • ${settings.server.label}",
+            usedSniDomain = selectedSni
+        )
+    }
+
+    /**
+     * Generates an AmneziaWG `.conf` configuration preconfigured for a Proton VPN WireGuard
+     * server, reusing the same obfuscation, SNI selection, AWG 3.x, split-tunneling, MTU, and
+     * keepalive rules as [generateAmneziaWg].
+     */
+    fun generateProton(
+        variant: Int,
+        settings: GeneratorSettings,
+        wgPrivateKeyBase64: String,
+        server: ProtonServer,
+        port: Int = ProtonDefaults.DEFAULT_PORT,
+        customI1Override: String? = null,
+        endpointMemory: EndpointMemorySnapshot = EndpointMemorySnapshot(),
+        preferFreshSni: Boolean = false
+    ): GeneratedConfig {
+        require(variant in 1..4) { "Неподдерживаемый вариант AmneziaWG: $variant" }
+        require(wgPrivateKeyBase64.isNotBlank()) { "Не указан приватный ключ WireGuard" }
+        require(server.entryIp.isNotBlank() && server.publicKey.isNotBlank()) {
+            "Не указаны данные сервера Proton VPN"
+        }
+
+        val effectivePort = if (port in 1..65535) port else ProtonDefaults.DEFAULT_PORT
+        val (i1Value, selectedSni) = resolveI1Value(
+            variant = variant,
+            settings = settings,
+            customI1Override = customI1Override,
+            endpointMemory = endpointMemory,
+            preferFreshSni = preferFreshSni
+        )
+
+        val address = if (settings.ipv6Enabled) {
+            "${ProtonDefaults.ADDRESS_V4}, ${ProtonDefaults.ADDRESS_V6}"
+        } else {
+            ProtonDefaults.ADDRESS_V4
+        }
+        // Proton's internal 10.2.0.1 DNS is not reachable on all servers; use the user's
+        // selected DNS option (Cloudflare 1.1.1.1 by default) routed through the tunnel.
+        val dns = resolveDns(settings.dns, settings.ipv6Enabled)
+        val mtuVal = resolveMtu(settings.mtu)
+        val allowedIps = resolveProtonAllowedIps(settings, dns)
+        val persistentKeepalive = resolvePersistentKeepalive(
+            settings.keepaliveEnabled,
+            settings.keepaliveSeconds
+        )
+        val entryIp = server.entryIp.trim()
+        val endpointHost = if (entryIp.contains(':') && !entryIp.startsWith("[")) {
+            "[$entryIp]"
+        } else {
+            entryIp
+        }
+
+        val content = buildString {
+            appendInterfaceBlock(
+                privateKey = wgPrivateKeyBase64.trim(),
+                address = address,
+                dns = dns,
+                mtuVal = mtuVal,
+                settings = settings,
+                i1Value = i1Value
+            )
+            appendLine()
+            appendLine()
+            appendLine("[Peer]")
+            appendLine("# Server: ${server.name}")
+            appendLine("PublicKey = ${server.publicKey.trim()}")
+            appendLine("Endpoint = $endpointHost:$effectivePort")
+            append("AllowedIPs = $allowedIps")
+            append(persistentKeepalive)
+        }
+
+        val country = server.exitCountry.trim().uppercase(Locale.US).ifEmpty { "XX" }
+        val cityPart = sanitizeConfigFilePart(server.city)
+        val serverToken = protonServerNameToken(server.name, country)
+        val fileName = buildList {
+            add("Proton")
+            add(country)
+            if (cityPart.isNotBlank()) add(cityPart)
+            if (serverToken.isNotBlank()) add(serverToken)
+            add(effectivePort.toString())
+        }.joinToString("_") + ".conf"
+
+        val awgLabel = if (settings.isAwg3Enabled) "AWG 3.1" else "AWG 2.0"
+        val location = listOf(server.exitCountry.trim(), server.city.trim())
+            .filter { it.isNotBlank() }
+            .joinToString(", ")
+        val summary = buildString {
+            append("Proton VPN • $awgLabel")
+            if (location.isNotEmpty()) append(" • $location")
+            val serverLabel = server.name.trim()
+            if (serverLabel.isNotEmpty()) append(" • $serverLabel")
+        }
+
+        return GeneratedConfig(
+            id = UUID.randomUUID().toString(),
+            fileName = fileName,
+            content = content,
+            target = variantToTarget(variant),
+            createdAtMillis = System.currentTimeMillis(),
+            summary = summary,
+            usedSniDomain = selectedSni,
+            provider = VpnProvider.PROTON_VPN,
+            serverName = server.name
+        )
+    }
+
+    private fun variantToTarget(variant: Int): GeneratorTarget = when (variant) {
+        1 -> GeneratorTarget.AWG_V1
+        2 -> GeneratorTarget.AWG_V2
+        3 -> GeneratorTarget.AWG_V3
+        else -> GeneratorTarget.AWG_V4
+    }
+
+    private fun resolveI1Value(
+        variant: Int,
+        settings: GeneratorSettings,
+        customI1Override: String?,
+        endpointMemory: EndpointMemorySnapshot,
+        preferFreshSni: Boolean
+    ): Pair<String, String?> {
         val hasCustomI1 = settings.customI1Enabled && settings.customI1Domain.isNotBlank()
         val selectedSni: String? = when {
             hasCustomI1 -> settings.customI1Domain.trim()
@@ -65,75 +242,45 @@ class ConfigGenerator(
             variant == 3 -> "$AWG_V3_I1\n$AWG_V3_I2"
             else -> "${QuicMaskGenerator.generateI1Line(selectedSni!!)}\n$AWG_V4_I2\n$AWG_V4_I3"
         }
+        return i1Value to selectedSni
+    }
 
-        val address = if (settings.ipv6Enabled) {
-            "${creds.clientIpv4}, ${creds.clientIpv6}"
-        } else {
-            creds.clientIpv4
-        }
-        val dns = resolveDns(settings.dns, settings.ipv6Enabled)
-        val mtuVal = resolveMtu(settings.mtu)
-        val allowedIps = resolveAllowedIps(settings)
-        val persistentKeepalive = resolvePersistentKeepalive(
-            settings.keepaliveEnabled,
-            settings.keepaliveSeconds
-        )
-
-        val content = buildString {
-            appendLine("[Interface]")
-            appendLine("PrivateKey = ${creds.privKey}")
-            appendLine("Address = $address")
-            appendLine("DNS = $dns")
-            appendLine("MTU = $mtuVal")
-            appendLine("S1 = 0")
-            appendLine("S2 = 0")
-            appendLine("S3 = 0")
-            appendLine("S4 = 0")
-            appendLine("Jc = ${settings.effectiveJc}")
-            appendLine("Jmin = ${settings.effectiveJmin}")
-            appendLine("Jmax = ${settings.effectiveJmax}")
-            appendLine("H1 = 1")
-            appendLine("H2 = 2")
-            appendLine("H3 = 3")
-            appendLine("H4 = 4")
-            append(i1Value)
-            if (settings.isAwg3Enabled) {
-                settings.effectiveContentPadding?.let { append("\nContentPaddingAddition = $it") }
-                settings.effectiveRekeyAfterTime?.let { append("\nRekeyAfterTime = $it") }
-                settings.effectiveRekeyTimeout?.let { append("\nRekeyTimeout = $it") }
-                settings.effectiveRejectAfterTime?.let { append("\nRejectAfterTime = $it") }
-                settings.effectiveKeepaliveTimeout?.let { append("\nKeepaliveTimeout = $it") }
-                settings.effectiveMaxHandshakeAttempts?.let { append("\nMaxHandshakeAttempts = $it") }
-                if (settings.effectiveDisableCookies) {
-                    append("\nDisableCookies = 1")
-                }
+    private fun StringBuilder.appendInterfaceBlock(
+        privateKey: String,
+        address: String,
+        dns: String,
+        mtuVal: String,
+        settings: GeneratorSettings,
+        i1Value: String
+    ) {
+        appendLine("[Interface]")
+        appendLine("PrivateKey = $privateKey")
+        appendLine("Address = $address")
+        appendLine("DNS = $dns")
+        appendLine("MTU = $mtuVal")
+        appendLine("S1 = 0")
+        appendLine("S2 = 0")
+        appendLine("S3 = 0")
+        appendLine("S4 = 0")
+        appendLine("Jc = ${settings.effectiveJc}")
+        appendLine("Jmin = ${settings.effectiveJmin}")
+        appendLine("Jmax = ${settings.effectiveJmax}")
+        appendLine("H1 = 1")
+        appendLine("H2 = 2")
+        appendLine("H3 = 3")
+        appendLine("H4 = 4")
+        append(i1Value)
+        if (settings.isAwg3Enabled) {
+            settings.effectiveContentPadding?.let { append("\nContentPaddingAddition = $it") }
+            settings.effectiveRekeyAfterTime?.let { append("\nRekeyAfterTime = $it") }
+            settings.effectiveRekeyTimeout?.let { append("\nRekeyTimeout = $it") }
+            settings.effectiveRejectAfterTime?.let { append("\nRejectAfterTime = $it") }
+            settings.effectiveKeepaliveTimeout?.let { append("\nKeepaliveTimeout = $it") }
+            settings.effectiveMaxHandshakeAttempts?.let { append("\nMaxHandshakeAttempts = $it") }
+            if (settings.effectiveDisableCookies) {
+                append("\nDisableCookies = 1")
             }
-            appendLine()
-            appendLine()
-            appendLine("[Peer]")
-            appendLine("PublicKey = ${creds.peerPub}")
-            appendLine("AllowedIPs = $allowedIps")
-            append("Endpoint = $endpoint")
-            append(persistentKeepalive)
         }
-
-        val target = when (variant) {
-            1 -> GeneratorTarget.AWG_V1
-            2 -> GeneratorTarget.AWG_V2
-            3 -> GeneratorTarget.AWG_V3
-            else -> GeneratorTarget.AWG_V4
-        }
-        val fileName = buildConfigFilename("WARPv$variant", randomNumber, settings)
-        val awgLabel = if (settings.isAwg3Enabled) "AWG 3.1" else "AWG 2.0"
-        return GeneratedConfig(
-            id = UUID.randomUUID().toString(),
-            fileName = fileName,
-            content = content,
-            target = target,
-            createdAtMillis = System.currentTimeMillis(),
-            summary = "$awgLabel • ${settings.server.label}",
-            usedSniDomain = selectedSni
-        )
     }
 
     /**
@@ -592,6 +739,114 @@ class ConfigGenerator(
         return candidate
     }
 
+    /**
+     * Picks an endpoint from [preferredSubnets] (e.g. `188.114.`, `8.39.`) when using
+     * [ServerOption.DEFAULT], prioritizing [resilientLtePorts] and avoiding [excludeEndpoints]
+     * and recently failed endpoints.
+     */
+    fun generateEndpointForSubnets(
+        settings: GeneratorSettings,
+        preferredSubnets: List<String>,
+        endpointMemory: EndpointMemorySnapshot = EndpointMemorySnapshot(),
+        excludeEndpoints: Set<String> = emptySet()
+    ): String {
+        if (settings.server != ServerOption.DEFAULT || preferredSubnets.isEmpty()) {
+            return generateEndpoint(settings, endpointMemory, excludeEndpoints)
+        }
+        val matchingPrefixes = prefixes.filter { prefix ->
+            preferredSubnets.any { subnet -> prefix.startsWith(subnet) }
+        }
+        if (matchingPrefixes.isEmpty()) {
+            return generateEndpoint(settings, endpointMemory, excludeEndpoints)
+        }
+
+        val excluded = excludeEndpoints + endpointMemory.recentlyFailedEndpoints
+        val shuffledPrefixes = matchingPrefixes.shuffled(random)
+        val prioritizedPorts = resilientLtePorts.shuffled(random) +
+            ports.filter { it !in resilientLtePorts }.shuffled(random)
+        val maxAttempts = maxOf(shuffledPrefixes.size * 6, 24)
+        for (attempt in 0 until maxAttempts) {
+            val prefix = shuffledPrefixes[attempt % shuffledPrefixes.size]
+            val port = prioritizedPorts[(attempt + attempt / shuffledPrefixes.size) % prioritizedPorts.size]
+            val candidate = formatEndpointForPrefix(prefix, port)
+            if (candidate !in excluded) {
+                return candidate
+            }
+        }
+        return formatEndpointForPrefix(shuffledPrefixes.first(), prioritizedPorts.first())
+    }
+
+    /**
+     * Picks a direct WARP endpoint prioritizing [resilientLtePorts] (`500`, `4500`, `1701`,
+     * `2408`, etc.) before falling back to the full [ports] list.
+     */
+    fun generateResilientEndpoint(
+        settings: GeneratorSettings,
+        endpointMemory: EndpointMemorySnapshot = EndpointMemorySnapshot(),
+        excludeEndpoints: Set<String> = emptySet()
+    ): String {
+        if (settings.server != ServerOption.DEFAULT || settings.customEndpoint.isNotBlank()) {
+            return generateEndpoint(settings, endpointMemory, excludeEndpoints)
+        }
+        val excluded = excludeEndpoints + endpointMemory.recentlyFailedEndpoints
+        val shuffledPrefixes = prefixes.shuffled(random)
+        val prioritizedPorts = resilientLtePorts.shuffled(random) +
+            ports.filter { it !in resilientLtePorts }.shuffled(random)
+        val maxAttempts = maxOf(shuffledPrefixes.size * 4, 32)
+        for (attempt in 0 until maxAttempts) {
+            val prefix = shuffledPrefixes[attempt % shuffledPrefixes.size]
+            val port = prioritizedPorts[(attempt + attempt / shuffledPrefixes.size) % prioritizedPorts.size]
+            val candidate = formatEndpointForPrefix(prefix, port)
+            if (candidate !in excluded) {
+                return candidate
+            }
+        }
+        return generateEndpoint(settings, endpointMemory, excludeEndpoints)
+    }
+
+    /**
+     * Extracts [WarpCredentials] (`PrivateKey`, `Address`, `PublicKey`) from an existing
+     * AmneziaWG/WireGuard `.conf` content so presets can be rebuilt locally without network calls.
+     */
+    fun extractWarpCredentials(configContent: String): WarpCredentials? {
+        var section = ""
+        var privKey = ""
+        var peerPub = ""
+        var addressRaw = ""
+
+        for (rawLine in configContent.lineSequence()) {
+            val line = rawLine.trim()
+            if (line.isEmpty() || line.startsWith("#") || line.startsWith(";")) continue
+            if (line.startsWith("[") && line.endsWith("]")) {
+                section = line.substring(1, line.length - 1).trim().lowercase(Locale.US)
+                continue
+            }
+            val eqIdx = line.indexOf('=')
+            if (eqIdx <= 0) continue
+            val key = line.substring(0, eqIdx).trim().lowercase(Locale.US)
+            val value = line.substring(eqIdx + 1).trim()
+            when {
+                section == "interface" && key == "privatekey" -> privKey = value
+                section == "interface" && key == "address" -> addressRaw = value
+                section == "peer" && key == "publickey" -> peerPub = value
+            }
+        }
+
+        if (privKey.isBlank() || peerPub.isBlank() || addressRaw.isBlank()) return null
+
+        val parts = addressRaw.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+        val ipv4 = parts.firstOrNull { !it.contains(':') } ?: return null
+        val ipv6 = parts.firstOrNull { it.contains(':') }.orEmpty()
+
+        return WarpCredentials(
+            privKey = privKey,
+            peerPub = peerPub,
+            clientIpv4 = ipv4,
+            clientIpv6 = ipv6,
+            source = WarpKeySource.LOCAL_CLOUDFLARE
+        )
+    }
+
     private fun endpointMatchesServer(endpoint: String, server: ServerOption): Boolean {
         val host = extractHost(endpoint)
         if (server != ServerOption.DEFAULT) {
@@ -716,6 +971,81 @@ class ConfigGenerator(
         }
     }
 
+    private fun resolveProtonAllowedIps(settings: GeneratorSettings, dnsServers: String): String {
+        val tokens = resolveAllowedIps(settings)
+            .split(',')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .toMutableList()
+        // Keep configured DNS servers reachable through the tunnel even with split tunneling
+        // ("Без LAN" or selected sites) enabled.
+        dnsServers.split(',')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && (settings.ipv6Enabled || !it.contains(':')) }
+            .forEach { server ->
+                if (!isIpCoveredByCidrs(server, tokens)) {
+                    val suffix = if (server.contains(':')) 128 else 32
+                    tokens.add("$server/$suffix")
+                }
+            }
+        return tokens.joinToString(", ")
+    }
+
+    private fun isIpCoveredByCidrs(ip: String, cidrs: List<String>): Boolean {
+        val address = runCatching { InetAddress.getByName(ip) }.getOrNull() ?: return false
+        val addressBytes = address.address
+        for (cidr in cidrs) {
+            val slashIdx = cidr.indexOf('/')
+            if (slashIdx <= 0) continue
+            val network = runCatching {
+                InetAddress.getByName(cidr.substring(0, slashIdx))
+            }.getOrNull() ?: continue
+            val networkBytes = network.address
+            if (networkBytes.size != addressBytes.size) continue
+            val prefixLength = cidr.substring(slashIdx + 1).toIntOrNull() ?: continue
+            if (prefixLength !in 0..(addressBytes.size * 8)) continue
+            val fullBytes = prefixLength / 8
+            val remainingBits = prefixLength % 8
+            var matches = true
+            for (i in 0 until fullBytes) {
+                if (addressBytes[i] != networkBytes[i]) {
+                    matches = false
+                    break
+                }
+            }
+            if (matches && remainingBits > 0) {
+                val mask = (0xFF shl (8 - remainingBits)) and 0xFF
+                matches = (addressBytes[fullBytes].toInt() and mask) ==
+                    (networkBytes[fullBytes].toInt() and mask)
+            }
+            if (matches) return true
+        }
+        return false
+    }
+
+    private fun sanitizeConfigFilePart(raw: String): String =
+        raw.trim()
+            .replace(Regex("[^A-Za-z0-9._-]+"), "_")
+            .replace(Regex("_+"), "_")
+            .trim('_', '-', '.')
+            .take(40)
+
+    private fun protonServerNameToken(serverName: String, countryCode: String): String {
+        val hashPart = serverName.substringAfter('#', "").trim()
+        if (hashPart.isNotEmpty()) return sanitizeConfigFilePart(hashPart)
+        val tokens = serverName
+            .split(Regex("[-_\\s#]+"))
+            .filter { it.isNotBlank() }
+            .filterNot { token ->
+                token.equals("FREE", ignoreCase = true) ||
+                    token.equals("PROTON", ignoreCase = true) ||
+                    token.equals(countryCode, ignoreCase = true)
+            }
+        val joined = tokens.joinToString("_")
+        val fallback = joined.ifBlank { serverName }
+        return sanitizeConfigFilePart(fallback)
+    }
+
     private fun resolveAllowedIps(settings: GeneratorSettings): String {
         val raw = when {
             settings.excludeLan -> splitTunnelProvider.getExcludeLanCidrs()
@@ -825,8 +1155,13 @@ class ConfigGenerator(
             8319, 8742, 8854, 8886
         )
 
+        val resilientLtePorts = listOf(
+            500, 4500, 1701, 2408, 854, 894, 7156, 859, 908, 1180
+        )
+
         val prefixes = listOf(
             "162.159.192.",
+            "162.159.193.",
             "162.159.195.",
             "engage.cloudflareclient.com",
             "8.39.125.125",

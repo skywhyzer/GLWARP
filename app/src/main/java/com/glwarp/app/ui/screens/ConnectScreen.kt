@@ -113,6 +113,7 @@ fun ConnectScreen(
     onOpenSettings: () -> Unit,
     onOpenAppSplitTunnel: () -> Unit,
     onOpenDiagnostics: () -> Unit,
+    onOpenSettingsTuner: () -> Unit = {},
     onShowHelp: (HelpTopic) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -173,6 +174,7 @@ fun ConnectScreen(
                 selectedConfig = selectedConfig,
                 autoPickRunning = autoPortPickerState.isRunning,
                 onAutoPickPort = onAutoPickPort,
+                onOpenSettingsTuner = onOpenSettingsTuner,
                 onOpenSettings = onOpenSettings,
                 onOpenAppSplitTunnel = onOpenAppSplitTunnel,
                 onOpenDiagnostics = onOpenDiagnostics,
@@ -196,6 +198,7 @@ fun ConnectScreen(
                 isTransitioning = isTransitioning,
                 autoPickRunning = autoPortPickerState.isRunning,
                 onAutoPickPort = onAutoPickPort,
+                onOpenSettingsTuner = onOpenSettingsTuner,
                 onRerollEndpoint = onRerollEndpoint,
                 onRerollSni = onRerollSni,
                 onCycleJunk = onCycleJunk,
@@ -667,6 +670,7 @@ private fun QuickActionsCard(
     selectedConfig: GeneratedConfig?,
     autoPickRunning: Boolean,
     onAutoPickPort: () -> Unit,
+    onOpenSettingsTuner: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenAppSplitTunnel: () -> Unit,
     onOpenDiagnostics: () -> Unit,
@@ -793,6 +797,24 @@ private fun QuickActionsCard(
             }
 
             FilledTonalButton(
+                onClick = onOpenSettingsTuner,
+                modifier = Modifier.fillMaxWidth(),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.AutoFixHigh,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = "Мастер подбора настроек",
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            OutlinedButton(
                 onClick = onAutoPickPort,
                 enabled = !autoPickRunning,
                 modifier = Modifier.fillMaxWidth(),
@@ -948,6 +970,7 @@ private fun QuickRecoveryCard(
     isTransitioning: Boolean,
     autoPickRunning: Boolean,
     onAutoPickPort: () -> Unit,
+    onOpenSettingsTuner: () -> Unit,
     onRerollEndpoint: () -> Unit,
     onRerollSni: () -> Unit,
     onCycleJunk: () -> Unit,
@@ -984,6 +1007,24 @@ private fun QuickRecoveryCard(
             }
 
             FilledTonalButton(
+                onClick = onOpenSettingsTuner,
+                modifier = Modifier.fillMaxWidth(),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.AutoFixHigh,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = "Мастер подбора настроек",
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            OutlinedButton(
                 onClick = onAutoPickPort,
                 enabled = !isTransitioning && !autoPickRunning,
                 modifier = Modifier.fillMaxWidth(),

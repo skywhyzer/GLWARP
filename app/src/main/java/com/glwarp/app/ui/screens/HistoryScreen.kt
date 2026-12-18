@@ -53,6 +53,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.glwarp.app.model.GeneratedConfig
+import com.glwarp.app.model.VpnProvider
 import com.glwarp.app.model.WarpKeySource
 import com.glwarp.app.model.extractEndpoint
 import com.glwarp.app.model.resolveSniDomain
@@ -482,6 +483,21 @@ private fun HistoryItemCard(
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                         )
                     }
+                    if (config.provider == VpnProvider.PROTON_VPN) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.tertiaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
+                            shape = RoundedCornerShape(8.dp)
+                        ) {
+                            Text(
+                                text = "Proton",
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            )
+                        }
+                    }
                     if (isActive) {
                         Surface(
                             color = MaterialTheme.colorScheme.tertiaryContainer,
@@ -536,6 +552,23 @@ private fun HistoryItemCard(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+            }
+
+            if (config.provider == VpnProvider.PROTON_VPN) {
+                val protonServerName = config.serverName
+                    ?.replace("-FREE#", " ")
+                    ?.replace(Regex("\\s+"), " ")
+                    ?.trim()
+                    ?.takeIf { it.isNotBlank() }
+                if (protonServerName != null) {
+                    Text(
+                        text = "Сервер Proton: $protonServerName",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
 
             if (!sni.isNullOrBlank()) {

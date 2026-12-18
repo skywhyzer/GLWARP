@@ -74,6 +74,7 @@ fun DiagnosticsScreen(
     onCycleJunk: () -> Unit,
     onAutoPickPort: () -> Unit = {},
     onCancelAutoPickPort: () -> Unit = {},
+    onOpenSettingsTuner: () -> Unit = {},
     onShowHelp: (HelpTopic) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -88,11 +89,14 @@ fun DiagnosticsScreen(
     val warnAmber = if (isDark) Color(0xFFFFB74D) else Color(0xFFB26A00)
     val errorRed = MaterialTheme.colorScheme.error
 
+    val hasIssues = report.checks.any {
+        it.status == DiagnosticCheckStatus.WARNING || it.status == DiagnosticCheckStatus.ERROR
+    }
     val showRecoveryRow = (vpnStatus.state == VpnConnectionState.CONNECTED ||
-        vpnStatus.state == VpnConnectionState.ERROR) &&
-        report.checks.any {
-            it.status == DiagnosticCheckStatus.WARNING || it.status == DiagnosticCheckStatus.ERROR
-        }
+        vpnStatus.state == VpnConnectionState.ERROR) && hasIssues
+    val showTunerShortcut = !report.isRunning &&
+        !report.whitelistSuspected &&
+        (showRecoveryRow || (hasIssues && vpnStatus.state == VpnConnectionState.DISCONNECTED))
 
     LazyColumn(
         modifier = modifier.fillMaxSize(),
@@ -175,6 +179,29 @@ fun DiagnosticsScreen(
                     state = autoPortPickerState,
                     onCancel = onCancelAutoPickPort
                 )
+            }
+        }
+
+        item(key = "tuner_shortcut") {
+            AnimatedVisibility(visible = showTunerShortcut) {
+                FilledTonalButton(
+                    onClick = onOpenSettingsTuner,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.AutoFixHigh,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Мастер подбора настроек",
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
         }
 

@@ -1,6 +1,7 @@
 package com.glwarp.app.data
 
 import com.glwarp.app.model.NetworkBucket
+import com.glwarp.app.model.SavedNetworkRecipe
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -206,5 +207,46 @@ class EndpointStatsRepositoryTest {
         // Cooldown expires after 30 minutes.
         now += EndpointStatsRepository.RECENT_FAILURE_COOLDOWN_MS + 1L
         assertFalse("dnevnik.ru" in reloaded.snapshot(NetworkBucket.MOBILE).recentlyFailedSni)
+    }
+
+    @Test
+    fun `saveNetworkRecipe getNetworkRecipe and clearNetworkRecipe round-trip cleanly`() = runTest {
+        val file = File(tempFolder.root, "endpoint_stats.json")
+        val repo = EndpointStatsRepository(file) { 5_000L }
+        repo.awaitLoaded()
+
+        val recipe = SavedNetworkRecipe(
+            profileKey = "mobile:mts",
+            networkLabel = "Мобильная сеть • МТС / МГТС",
+            recipeName = "МТС / МГТС (QUIC + лёгкий мусор)",
+            variant = 2,
+            junkPresetId = "light",
+            awg3ModeId = "standard",
+            mtu = "1200",
+            ipv6Enabled = false,
+            keepaliveEnabled = true,
+            keepaliveSeconds = "20",
+            serverId = "def",
+            dnsId = "cf",
+            endpoint = "162.159.192.1:2408",
+            sni = "dnevnik.ru",
+            latencyMs = 82L,
+            savedAtMillis = 5_000L
+        )
+        repo.saveNetworkRecipe(recipe)
+        assertEquals(recipe, repo.getNetworkRecipe("mobile:mts"))
+
+        repo.awaitIdleForTest()
+        val reloaded = EndpointStatsRepository(file) { 5_000L }
+        reloaded.awaitLoaded()
+        assertEquals(recipe, reloaded.getNetworkRecipe("mobile:mts"))
+
+        reloaded.clearNetworkRecipe("mobile:mts")
+        assertNull(reloaded.getNetworkRecipe("mobile:mts"))
+        reloaded.awaitIdleForTest()
+
+        val afterClear = EndpointStatsRepository(file) { 5_000L }
+        afterClear.awaitLoaded()
+        assertNull(afterClear.getNetworkRecipe("mobile:mts"))
     }
 }
