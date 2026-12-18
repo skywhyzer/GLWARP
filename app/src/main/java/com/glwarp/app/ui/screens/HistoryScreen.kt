@@ -109,14 +109,12 @@ fun HistoryScreen(
     var pendingDeleteConfig by remember { mutableStateOf<GeneratedConfig?>(null) }
     var showClearAllDialog by remember { mutableStateOf(false) }
 
-    Column(modifier = modifier.fillMaxSize()) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp)
-                .padding(top = 12.dp, bottom = 4.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
+    LazyColumn(
+        modifier = modifier.fillMaxSize(),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item(key = "history_actions") {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -163,7 +161,9 @@ fun HistoryScreen(
                     )
                 }
             }
+        }
 
+        item(key = "history_keys") {
             WarpKeysStrip(
                 hasCachedKeys = hasCachedKeys,
                 cachedKeySource = cachedKeySource,
@@ -172,12 +172,11 @@ fun HistoryScreen(
             )
         }
 
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
+        item(key = "history_profiles_header") {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -249,13 +248,15 @@ fun HistoryScreen(
                     overflow = TextOverflow.Ellipsis
                 )
             }
+            }
         }
 
         if (history.isEmpty()) {
+            item(key = "history_empty_state") {
             Box(
                 modifier = Modifier
-                    .fillMaxSize()
-                    .padding(horizontal = 24.dp, vertical = 20.dp),
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp, vertical = 24.dp),
                 contentAlignment = Alignment.Center
             ) {
                 Column(
@@ -330,16 +331,12 @@ fun HistoryScreen(
                     }
                 }
             }
+            }
         } else {
-            LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                items(
-                    items = history,
-                    key = { it.id }
-                ) { config ->
+            items(
+                items = history,
+                key = { it.id }
+            ) { config ->
                     val isActive = isVpnConnected && activeConfigId == config.id
                     val isSelected = !isActive && selectedConfigId == config.id
                     HistoryItemCard(
@@ -357,7 +354,6 @@ fun HistoryScreen(
                         onDelete = { pendingDeleteConfig = config }
                     )
                 }
-            }
         }
     }
 
