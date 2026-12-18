@@ -68,6 +68,7 @@ import com.glwarp.app.model.TunerStepLog
 import com.glwarp.app.model.TunerStepStatus
 import com.glwarp.app.model.TunerUiState
 import com.glwarp.app.model.TunerWinner
+import com.glwarp.app.ui.components.CompactInfoChip
 import com.glwarp.app.ui.components.GlwarpHelpTopics
 import com.glwarp.app.ui.components.HelpIconButton
 import com.glwarp.app.ui.components.HelpTopic
@@ -913,17 +914,11 @@ private fun TunerCandidatesComparisonCard(
 
 @Composable
 private fun TunerParamChip(text: String) {
-    Surface(
-        shape = RoundedCornerShape(8.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerHigh
-    ) {
-        Text(
-            text = text,
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurface,
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-        )
-    }
+    CompactInfoChip(
+        text = text,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        contentColor = MaterialTheme.colorScheme.onSurface
+    )
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -1044,16 +1039,9 @@ private fun StepMetricBadge(
     failColor: Color
 ) {
     val color = if (ok) okColor else failColor
-    Surface(
-        shape = RoundedCornerShape(6.dp),
-        color = color.copy(alpha = 0.14f)
-    ) {
-        Text(
-            text = if (ok) "$label ✓" else "$label ✕",
-            style = MaterialTheme.typography.labelSmall,
-            fontWeight = FontWeight.SemiBold,
-            color = color,
-            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-        )
-    }
+    CompactInfoChip(
+        text = if (ok) "$label ✓" else "$label ✕",
+        containerColor = color.copy(alpha = 0.14f),
+        contentColor = color
+    )
 }

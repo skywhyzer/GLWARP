@@ -4,6 +4,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -60,6 +62,9 @@ import com.glwarp.app.model.VpnProvider
 import com.glwarp.app.model.WarpKeySource
 import com.glwarp.app.model.extractEndpoint
 import com.glwarp.app.model.resolveSniDomain
+import com.glwarp.app.ui.components.CompactInfoChip
+import com.glwarp.app.ui.components.ConfigHealthBadge
+import com.glwarp.app.ui.components.ConfigHealthCountryChip
 import com.glwarp.app.ui.components.GlwarpHelpTopics
 import com.glwarp.app.ui.components.HelpIconButton
 import com.glwarp.app.ui.components.HelpTopic
@@ -275,7 +280,7 @@ fun HistoryScreen(
                         style = MaterialTheme.typography.titleMedium
                     )
                     Text(
-                        text = "Создайте первый профиль AmneziaWG или загрузите свой .conf — после этого к нему можно подключаться одним нажатием.",
+                        text = "Создайте профиль или загрузите .conf — подключение в одно нажатие.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         textAlign = TextAlign.Center
@@ -458,12 +463,12 @@ private fun WarpKeysStrip(
                 Text(
                     text = if (hasCachedKeys) {
                         when (cachedKeySource) {
-                            WarpKeySource.LOCAL_CLOUDFLARE -> "Ключи созданы локально — создание мгновенное"
-                            WarpKeySource.MIRROR -> "Ключи через зеркало — создание мгновенное"
-                            null -> "Ключи в кэше — создание мгновенное"
+                            WarpKeySource.LOCAL_CLOUDFLARE -> "Созданы локально"
+                            WarpKeySource.MIRROR -> "Получены через зеркало"
+                            null -> "В кэше"
                         }
                     } else {
-                        "При создании будут получены новые ключи"
+                        "Будут созданы при генерации"
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -494,6 +499,7 @@ private fun WarpKeysStrip(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun HistoryItemCard(
     config: GeneratedConfig,
@@ -511,6 +517,12 @@ private fun HistoryItemCard(
 ) {
     val endpoint = remember(config.id) { config.extractEndpoint() }
     val sni = remember(config.id, config.usedSniDomain, config.content) { config.resolveSniDomain() }
+    val metaText = remember(endpoint, sni) {
+        buildList {
+            endpoint?.takeIf { it.isNotBlank() }?.let { add("Сервер: $it") }
+            sni?.takeIf { it.isNotBlank() }?.let { add("SNI: $it") }
+        }.joinToString(" • ")
+    }
 
     ElevatedCard(
         modifier = Modifier
@@ -529,77 +541,46 @@ private fun HistoryItemCard(
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
+                FlowRow(
+                    modifier = Modifier.weight(1f),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier.weight(1f)
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Surface(
-                        color = MaterialTheme.colorScheme.secondaryContainer,
-                        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-                        shape = RoundedCornerShape(8.dp)
-                    ) {
-                        Text(
-                            text = config.target.displayTitle,
-                            style = MaterialTheme.typography.labelSmall,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                    CompactInfoChip(
+                        text = config.target.displayTitle,
+                        containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onSecondaryContainer
+                    )
+                    if (config.provider == VpnProvider.PROTON_VPN) {
+                        CompactInfoChip(
+                            text = "Proton",
+                            containerColor = MaterialTheme.colorScheme.tertiaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onTertiaryContainer
                         )
                     }
-                    if (config.provider == VpnProvider.PROTON_VPN) {
-                        Surface(
-                            color = MaterialTheme.colorScheme.tertiaryContainer,
-                            contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
-                            shape = RoundedCornerShape(8.dp)
-                        ) {
-                            Text(
-                                text = "Proton",
-                                style = MaterialTheme.typography.labelSmall,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                            )
-                        }
-                    }
                     if (isActive) {
-                        Surface(
-                            color = MaterialTheme.colorScheme.tertiaryContainer,
-                            contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
-                            shape = RoundedCornerShape(8.dp)
-                        ) {
-                            Text(
-                                text = "Активен",
-                                style = MaterialTheme.typography.labelSmall,
-                                maxLines = 1,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                            )
-                        }
+                        CompactInfoChip(
+                            text = "Активен",
+                            containerColor = MaterialTheme.colorScheme.tertiaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onTertiaryContainer
+                        )
                     } else if (isSelected) {
-                        Surface(
-                            color = MaterialTheme.colorScheme.surfaceContainerHighest,
-                            contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                            shape = RoundedCornerShape(8.dp)
-                        ) {
-                            Text(
-                                text = "Выбран",
-                                style = MaterialTheme.typography.labelSmall,
-                                maxLines = 1,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                            )
-                        }
+                        CompactInfoChip(
+                            text = "Выбран",
+                            containerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                            contentColor = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                 }
-
-                Spacer(modifier = Modifier.width(8.dp))
 
                 Text(
                     text = formattedTime,
                     style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 5.dp)
                 )
             }
 
@@ -610,40 +591,12 @@ private fun HistoryItemCard(
                 overflow = TextOverflow.Ellipsis
             )
 
-            if (!endpoint.isNullOrBlank()) {
+            if (metaText.isNotBlank()) {
                 Text(
-                    text = "Сервер: $endpoint",
-                    style = MaterialTheme.typography.bodySmall,
-                    fontWeight = FontWeight.Medium,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-
-            if (config.provider == VpnProvider.PROTON_VPN) {
-                val protonServerName = config.serverName
-                    ?.replace("-FREE#", " ")
-                    ?.replace(Regex("\\s+"), " ")
-                    ?.trim()
-                    ?.takeIf { it.isNotBlank() }
-                if (protonServerName != null) {
-                    Text(
-                        text = "Сервер Proton: $protonServerName",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-            }
-
-            if (!sni.isNullOrBlank()) {
-                Text(
-                    text = "Маскировка (SNI): $sni",
+                    text = metaText,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
             }
@@ -654,16 +607,6 @@ private fun HistoryItemCard(
             ) {
                 ConfigHealthBadge(status = health)
                 ConfigHealthCountryChip(status = health)
-            }
-
-            if (config.summary.isNotBlank()) {
-                Text(
-                    text = config.summary,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
-                )
             }
 
             Row(

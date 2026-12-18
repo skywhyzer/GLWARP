@@ -56,6 +56,7 @@ import com.glwarp.app.model.DiagnosticCheckStatus
 import com.glwarp.app.model.DiagnosticReport
 import com.glwarp.app.model.VpnConnectionState
 import com.glwarp.app.model.VpnStatus
+import com.glwarp.app.ui.components.CompactInfoChip
 import com.glwarp.app.ui.components.GlwarpHelpTopics
 import com.glwarp.app.ui.components.HelpIconButton
 import com.glwarp.app.ui.components.HelpTopic
@@ -383,7 +384,7 @@ private fun DiagnosticsSummaryCard(
                                 .size(20.dp)
                         )
                         Text(
-                            text = "Вероятен режим белых списков (БС): при активной сети недоступны 1.1.1.1:443 и 8.8.8.8:443. Обычный WARP/AWG не работает, пока оператор не отключит БС.",
+                            text = "Вероятен режим белых списков (БС): недоступны 1.1.1.1:443 и 8.8.8.8:443. Обычный WARP/AWG не работает, пока оператор не отключит БС.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurface
                         )
@@ -425,27 +426,20 @@ private fun DiagnosticsSummaryCard(
                                 modifier = Modifier.align(Alignment.CenterVertically)
                             )
                         }
-                        Surface(
+                        CompactInfoChip(
+                            text = if (isWarpActive) "WARP активен" else "Без WARP",
                             modifier = Modifier.align(Alignment.CenterVertically),
-                            shape = RoundedCornerShape(8.dp),
-                            color = if (isWarpActive) {
+                            containerColor = if (isWarpActive) {
                                 okGreen.copy(alpha = 0.16f)
                             } else {
                                 MaterialTheme.colorScheme.surfaceContainerHighest
+                            },
+                            contentColor = if (isWarpActive) {
+                                okGreen
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
                             }
-                        ) {
-                            Text(
-                                text = if (isWarpActive) "WARP активен" else "Без WARP",
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                color = if (isWarpActive) {
-                                    okGreen
-                                } else {
-                                    MaterialTheme.colorScheme.onSurfaceVariant
-                                },
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                            )
-                        }
+                        )
                     }
                 }
             }

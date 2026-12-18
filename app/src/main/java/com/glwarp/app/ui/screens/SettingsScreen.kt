@@ -221,7 +221,7 @@ private fun AwgGeneralSettingsContent(
         item(key = "awg_v3") {
             SettingsCard(
                 title = "Защита трафика (AWG 3.1)",
-                subtitle = "Скрывает размеры транспортных пакетов и тайминги от поведенческого DPI",
+                subtitle = "Маскировка размеров пакетов и таймингов",
                 onHelpClick = { onShowHelp(GlwarpHelpTopics.settingsAwg3) }
             ) {
                 FlowRow(
@@ -253,7 +253,7 @@ private fun AwgGeneralSettingsContent(
                             label = { Text("ContentPaddingAddition (байт)") },
                             placeholder = { Text("27-97") },
                             supportingText = {
-                                Text("Случайный padding к каждому пакету (например, 16-64 или 27-97)")
+                                Text("Например, 16-64 или 27-97")
                             },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
@@ -266,7 +266,7 @@ private fun AwgGeneralSettingsContent(
                             label = { Text("RekeyAfterTime (сек.)") },
                             placeholder = { Text("110-140") },
                             supportingText = {
-                                Text("Интервал или диапазон смены ключей сессии (например, 110-140)")
+                                Text("Например, 110-140")
                             },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
@@ -286,7 +286,7 @@ private fun AwgGeneralSettingsContent(
         item(key = "awg_junk") {
             SettingsCard(
                 title = "Профиль мусора (Jc / Jmin / Jmax)",
-                subtitle = "Добавляет случайные пакеты в начале подключения, чтобы сбить DPI-фильтры провайдера",
+                subtitle = "Случайные пакеты перед подключением",
                 onHelpClick = { onShowHelp(GlwarpHelpTopics.settingsJunk) }
             ) {
                 FlowRow(
@@ -362,11 +362,11 @@ private fun AwgGeneralSettingsContent(
         item(key = "awg_failover") {
             SettingsCard(
                 title = "Резервирование",
-                subtitle = "Автоматическое переключение при сбое основного профиля"
+                subtitle = "Автопереключение при сбое профиля"
             ) {
                 SwitchSettingRow(
                     title = "Автопереключение на резерв при сбое",
-                    subtitle = "При сбое туннеля GLWARP автоматически перейдёт на WARP или другой рабочий профиль и сообщит об этом на главном экране.",
+                    subtitle = "Переход на резервный профиль того же типа при сбое туннеля.",
                     checked = settings.autoFailoverEnabled,
                     onCheckedChange = onAutoFailoverToggled
                 )
@@ -377,7 +377,7 @@ private fun AwgGeneralSettingsContent(
         item(key = "awg_split") {
             SettingsCard(
                 title = "Раздельное туннелирование",
-                subtitle = "Управляет тем, какой трафик пойдёт через VPN, а какой напрямую",
+                subtitle = "Что идёт через VPN, а что напрямую",
                 onHelpClick = { onShowHelp(GlwarpHelpTopics.settingsSplitTunnel) }
             ) {
                 Text(
@@ -420,9 +420,9 @@ private fun AwgGeneralSettingsContent(
                 SwitchSettingRow(
                     title = "Исключить LAN",
                     subtitle = if (settings.selectedSites.isNotEmpty()) {
-                        "Отключите выбор сервисов ниже, чтобы использовать исключение LAN"
+                        "Снимите выбор сервисов ниже"
                     } else {
-                        "Локальная сеть (роутер, принтеры, NAS) пойдёт напрямую без VPN. На Android 13+ сохраняется основной маршрут."
+                        "Локальная сеть идёт напрямую, без VPN."
                     },
                     checked = settings.excludeLan,
                     enabled = excludeLanEnabled,
@@ -433,9 +433,9 @@ private fun AwgGeneralSettingsContent(
 
                 Text(
                     text = if (sitesEnabled) {
-                        "Выбор конкретных сервисов: если ничего не отмечено — через VPN идёт весь трафик, иначе только выбранные сервисы."
+                        "Сервисы для VPN: ничего не выбрано — весь трафик."
                     } else {
-                        "Выбор сервисов недоступен при включённом блокирующем DNS."
+                        "Недоступно при блокирующем DNS."
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -523,7 +523,7 @@ private fun AwgGeneralSettingsContent(
                                 label = { Text("Свой Endpoint") },
                                 placeholder = { Text("Авто (54 порта WARP)") },
                                 supportingText = {
-                                    Text("Формат IP:port (например, 162.159.192.1:2408). Оставьте пустым для автоподбора 54 портов.")
+                                    Text("Например, 162.159.192.1:2408. Пусто — авто.")
                                 },
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth()
@@ -531,7 +531,7 @@ private fun AwgGeneralSettingsContent(
 
                             SwitchSettingRow(
                                 title = "Собственный I1 (SNI)",
-                                subtitle = "Для мобильного интернета (LTE) лучше подходят российские домены (dnevnik.ru, ozon.ru, yandex.ru)",
+                                subtitle = "Для LTE лучше российские домены",
                                 checked = settings.customI1Enabled,
                                 onCheckedChange = onCustomI1Toggled
                             )
@@ -544,7 +544,7 @@ private fun AwgGeneralSettingsContent(
                                         label = { Text("Домен для I1") },
                                         placeholder = { Text("dnevnik.ru") },
                                         supportingText = {
-                                            Text("Выберите готовый домен ниже или введите свой")
+                                            Text("Выберите домен или введите свой")
                                         },
                                         singleLine = true,
                                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
@@ -595,7 +595,7 @@ private fun AwgGeneralSettingsContent(
                                     style = MaterialTheme.typography.titleSmall
                                 )
                                 Text(
-                                    text = "Стандартный Cloudflare WARP или серверы llimonix с регистрацией в @warp_generator_bot.",
+                                    text = "Cloudflare WARP или llimonix (@warp_generator_bot).",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -615,7 +615,7 @@ private fun AwgGeneralSettingsContent(
                                 }
                             }
                             ExternalHintLink(
-                                text = "Регистрация в Telegram-боте @warp_generator_bot для серверов llimonix",
+                                text = "Бот @warp_generator_bot для llimonix",
                                 onClick = {
                                     runCatching { uriHandler.openUri(BOT_URL) }
                                         .onFailure { onOpenUrlFailed() }
@@ -653,7 +653,7 @@ private fun NetworkSettingsContent(
         item(key = "net_dns") {
             SettingsCard(
                 title = "DNS",
-                subtitle = "Обычные (1.1.1.1, 8.8.8.8), транзитный (4.2.2.1 — если режется DNS Cloudflare) или DNS с разблокировкой сервисов",
+                subtitle = "DNS для новых профилей",
                 onHelpClick = { onShowHelp(GlwarpHelpTopics.settingsDns) }
             ) {
                 FlowRow(
@@ -675,7 +675,7 @@ private fun NetworkSettingsContent(
                 )
                 if (settings.dns.isBlocking) {
                     Text(
-                        text = "Выбранный DNS с разблокировкой отключает выбор нестандартного сервера и раздельное туннелирование сайтов.",
+                        text = "Блокирующий DNS отключает выбор сервера и сайтов.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.primary
                     )
@@ -687,16 +687,13 @@ private fun NetworkSettingsContent(
         item(key = "net_mtu") {
             SettingsCard(
                 title = "MTU",
-                subtitle = "Размер пакета туннеля: меньше — стабильнее в мобильных сетях, больше — выше скорость"
+                subtitle = "Размер пакета туннеля"
             ) {
                 OutlinedTextField(
                     value = settings.mtu,
                     onValueChange = onMtuChanged,
                     label = { Text("MTU") },
                     placeholder = { Text("1280") },
-                    supportingText = {
-                        Text("Размер пакета: 1280 — стабильнее в мобильных сетях, 1360 — баланс, 1420 — для чистых сетей.")
-                    },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     modifier = Modifier.fillMaxWidth()
@@ -731,11 +728,11 @@ private fun NetworkSettingsContent(
         item(key = "net_transport") {
             SettingsCard(
                 title = "Транспорт",
-                subtitle = "IPv6 и keepalive для удержания туннеля через NAT"
+                subtitle = "IPv6 и keepalive"
             ) {
                 SwitchSettingRow(
                     title = "IPv6",
-                    subtitle = "Отключите, если провайдер плохо работает с IPv6",
+                    subtitle = "Отключите, если IPv6 работает нестабильно",
                     checked = settings.ipv6Enabled,
                     onCheckedChange = onIpv6Toggled
                 )
@@ -744,7 +741,7 @@ private fun NetworkSettingsContent(
 
                 SwitchSettingRow(
                     title = "PersistentKeepalive",
-                    subtitle = "Удерживает туннель через NAT и мобильную сеть (обычно 25 сек.)",
+                    subtitle = "Удерживает туннель через NAT (обычно 25 с)",
                     checked = settings.keepaliveEnabled,
                     onCheckedChange = onKeepaliveToggled
                 )
@@ -756,7 +753,7 @@ private fun NetworkSettingsContent(
                         label = { Text("Интервал (секунды или диапазон)") },
                         placeholder = { Text("25") },
                         supportingText = {
-                            Text("Например: 25 или диапазон AWG 3.1 (20-30)")
+                            Text("Например: 25 или 20-30")
                         },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
@@ -827,7 +824,7 @@ private fun AppSettingsContent(
         item(key = "app_reset") {
             SettingsCard(title = "Сброс параметров") {
                 Text(
-                    text = "Вернёт DNS, сервер, профиль мусора, раздельное туннелирование и параметры VPN к значениям по умолчанию.",
+                    text = "Вернёт параметры профиля к значениям по умолчанию.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -902,30 +899,30 @@ private fun SettingsCard(
 }
 
 private fun awg3ModeDescription(mode: Awg3Mode): String = when (mode) {
-    Awg3Mode.OFF -> "Классический режим AWG 2.0: обфускация только стартовых пакетов (Jc/I1–I3)."
-    Awg3Mode.STANDARD -> "Рекомендуется для WARP: ContentPaddingAddition (16-64), плавающий RekeyAfterTime (110-140) и KeepaliveTimeout (8-14)."
-    Awg3Mode.ENHANCED -> "Максимальная маскировка для жёсткого DPI: усиленный padding (27-97), рандомизация всех таймеров и DisableCookies."
-    Awg3Mode.CUSTOM -> "Ручная настройка ContentPaddingAddition, RekeyAfterTime и DisableCookies."
+    Awg3Mode.OFF -> "AWG 2.0: маскировка только стартовых пакетов."
+    Awg3Mode.STANDARD -> "ContentPadding 16-64 и плавающие тайминги. Рекомендуется."
+    Awg3Mode.ENHANCED -> "Усиленный padding 27-97 и все таймеры."
+    Awg3Mode.CUSTOM -> "Ручные ContentPaddingAddition и RekeyAfterTime."
 }
 
 private fun junkPresetDescription(preset: JunkPreset): String = when (preset) {
-    JunkPreset.STANDARD -> "Стандартный баланс — подходит большинству сетей. Если соединение не пробивается, попробуйте «Большой» (120/25/1000) или «МГТС/МТС»."
-    JunkPreset.BALANCED -> "Усиленный пресет (16/40/70) для сложных провайдеров. При жёстком DPI также попробуйте «Большой» (120/25/1000)."
-    JunkPreset.HEAVY -> "Максимальная плотность мусора (120/25/1000) — включайте, если обычные профили не проходят жёсткую блокировку."
-    JunkPreset.LIGHT -> "Профиль «МГТС/МТС» (5/40/70) — специально подобран для стабильной работы на сетях МГТС и МТС."
-    JunkPreset.MINIMAL -> "Минимальный объём мусора — быстрый старт для сетей без жёсткой фильтрации."
-    JunkPreset.NONE -> "Без мусорных пакетов (Jc = 0) — работает только маскировка I1–I3 (полезно, если ТСПУ режет burst-пакеты перед handshake)."
-    JunkPreset.CUSTOM -> "Ручной ввод Jc / Jmin / Jmax. При жёстких блокировках ориентируйтесь на «Большой» (120/25/1000), на МТС/МГТС — на 5/40/70."
+    JunkPreset.STANDARD -> "Баланс для большинства сетей."
+    JunkPreset.BALANCED -> "Усиленный пресет 16/40/70."
+    JunkPreset.HEAVY -> "Максимальная плотность 120/25/1000."
+    JunkPreset.LIGHT -> "Подобран для МГТС и МТС."
+    JunkPreset.MINIMAL -> "Минимум мусора — быстрый старт."
+    JunkPreset.NONE -> "Без мусора (Jc = 0)."
+    JunkPreset.CUSTOM -> "Ручной ввод Jc / Jmin / Jmax."
 }
 
 private fun dnsOptionDescription(option: DnsOption): String = when (option) {
-    DnsOption.CLOUDFLARE -> "1.1.1.1 — быстрый публичный DNS Cloudflare по умолчанию."
-    DnsOption.GOOGLE -> "8.8.8.8 — стабильный публичный DNS от Google."
-    DnsOption.TRANSIT -> "4.2.2.1, 4.2.2.2, 74.82.42.42, 129.250.35.250, 64.6.64.6 — пул транзитных DNS, если провайдер режет DNS Cloudflare."
-    DnsOption.MALW -> "dns.malw.link — DNS с разблокировкой сервисов (блокирующий режим)."
-    DnsOption.BEZMEZHAU -> "bezmezhau.com — DNS с разблокировкой отдельных сервисов."
-    DnsOption.GEOHIDE -> "geohide.ru — DNS с разблокировкой сервисов (блокирующий режим)."
-    DnsOption.GEODEMA -> "dns.geodema.love — DNS с разблокировкой отдельных сервисов."
+    DnsOption.CLOUDFLARE -> "1.1.1.1 — быстрый DNS Cloudflare."
+    DnsOption.GOOGLE -> "8.8.8.8 — стабильный DNS Google."
+    DnsOption.TRANSIT -> "4.2.2.1 и пул транзитных DNS."
+    DnsOption.MALW -> "dns.malw.link — разблокировка, блокирующий режим."
+    DnsOption.BEZMEZHAU -> "bezmezhau.com — разблокировка сервисов."
+    DnsOption.GEOHIDE -> "geohide.ru — разблокировка, блокирующий режим."
+    DnsOption.GEODEMA -> "dns.geodema.love — разблокировка сервисов."
 }
 
 @Composable
@@ -957,7 +954,7 @@ private fun JunkMtuWarningBanner(
                     .size(18.dp)
             )
             Text(
-                text = "Jmax ($jmax) ≥ MTU ($mtu): фрагментированный мусор хуже проходит DPI. Рекомендуем снизить Jmax или увеличить MTU.",
+                text = "Jmax ($jmax) ≥ MTU ($mtu): уменьшите Jmax или увеличьте MTU.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurface
             )

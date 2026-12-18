@@ -445,7 +445,7 @@ class DiagnosticsEngine(
             reachableLabels.isNotEmpty() ->
                 DiagnosticCheckStatus.OK to "Telegram доступен (отвечают: ${reachableLabels.joinToString(", ")})"
             else ->
-                DiagnosticCheckStatus.ERROR to "Серверы Telegram не отвечают — попробуйте «Сменить SNI» или «Автоподбор порта и SNI»"
+                DiagnosticCheckStatus.ERROR to "Серверы Telegram не отвечают — попробуйте «Сменить SNI»"
         }
     }
 
@@ -817,9 +817,9 @@ class DiagnosticsEngine(
                     }
                 }
                 tunnelWarn && vpnStatus.state == VpnConnectionState.CONNECTED ->
-                    "Туннель не получает ответ" to "Нажмите «Сменить порт», «Сменить SNI» или «Сменить мусор» — провайдер, вероятно, режет текущий UDP-порт или профиль обфускации."
+                    "Туннель не получает ответ" to "Нажмите «Сменить порт», «Сменить SNI» или «Сменить мусор» — провайдер режет текущий канал."
                 telegramErr && vpnStatus.state == VpnConnectionState.CONNECTED ->
-                    "Туннель поднят, но трафик/Telegram не проходит" to "Нажмите «Сменить SNI» или «Автоподбор порта и SNI» — оператор, вероятно, ограничивает текущую маскировку I1."
+                    "Туннель поднят, но трафик/Telegram не проходит" to "Нажмите «Сменить SNI» — оператор, вероятно, ограничивает маскировку I1."
                 errors > 0 ->
                     "Обнаружены проблемы ($errors)" to "Проверьте пункты с красным значком ниже и при активном VPN попробуйте сменить порт, SNI или мусор."
                 else ->

@@ -70,9 +70,11 @@ import com.glwarp.app.model.ProtonServer
 import com.glwarp.app.model.SettingsSection
 import com.glwarp.app.model.VpnProvider
 import com.glwarp.app.model.WarpKeySource
+import com.glwarp.app.ui.components.CompactInfoChip
 import com.glwarp.app.ui.components.GlwarpHelpTopics
 import com.glwarp.app.ui.components.HelpIconButton
 import com.glwarp.app.ui.components.HelpTopic
+import com.glwarp.app.ui.components.junkPresetShortLabel
 import kotlinx.coroutines.delay
 
 @OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
@@ -396,7 +398,7 @@ fun GeneratorScreen(
                         GeneratorActionButton(
                             title = "2 вариант · QUIC",
                             recommendedBadge = "Рекомендуется",
-                            subtitle = "Маскируется под обычный HTTPS/QUIC-трафик — лучше всего проходит современные блокировки.",
+                            subtitle = "HTTPS/QUIC-маскировка — обычно лучший выбор.",
                             isLoading = loadingTarget == GeneratorTarget.AWG_V2,
                             enabled = !isBusy,
                             isPrimary = true,
@@ -405,7 +407,7 @@ fun GeneratorScreen(
                         GeneratorActionButton(
                             title = "1 вариант · Статическая маска",
                             recommendedBadge = null,
-                            subtitle = "Классический стабильный пресет — подойдёт, если QUIC не сработал.",
+                            subtitle = "Классическая стабильная маска.",
                             isLoading = loadingTarget == GeneratorTarget.AWG_V1,
                             enabled = !isBusy,
                             isPrimary = false,
@@ -414,7 +416,7 @@ fun GeneratorScreen(
                         GeneratorActionButton(
                             title = "3 вариант · SIP маска",
                             recommendedBadge = null,
-                            subtitle = "Маскировка под VoIP/SIP-пакеты — запасной вариант для жёстких провайдеров.",
+                            subtitle = "Маскировка под VoIP/SIP-пакеты.",
                             isLoading = loadingTarget == GeneratorTarget.AWG_V3,
                             enabled = !isBusy,
                             isPrimary = false,
@@ -423,7 +425,7 @@ fun GeneratorScreen(
                         GeneratorActionButton(
                             title = "4 вариант · Комби (I1–I3)",
                             recommendedBadge = "I1–I3",
-                            subtitle = "Комбинированная обфускация: короткий QUIC-пакет (I1), фрагмент заголовка (I2) и энтропия <r 53> (I3) для жёсткого DPI.",
+                            subtitle = "Три пакета маскировки для жёсткого DPI.",
                             isLoading = loadingTarget == GeneratorTarget.AWG_V4,
                             enabled = !isBusy,
                             isPrimary = false,
@@ -453,12 +455,12 @@ private fun ProfileSummaryCard(
     onClick: () -> Unit
 ) {
     val serverText = if (settings.dns.isBlocking) {
-        "Сервер: Стандартный (блокирующий DNS)"
+        "Стандартный сервер"
     } else {
-        "Сервер: ${settings.server.label}"
+        settings.server.label
     }
     val splitText = when {
-        settings.dns.isBlocking -> "Сайты: недоступно (DNS)"
+        settings.dns.isBlocking -> "Сайты: недоступно"
         settings.selectedSites.isNotEmpty() -> "Сайты: ${settings.selectedSites.size}"
         settings.excludeLan -> "Без LAN"
         else -> "Весь трафик"
@@ -485,7 +487,7 @@ private fun ProfileSummaryCard(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Text(
-                    text = "Текущие параметры профиля",
+                    text = "Параметры профиля",
                     style = MaterialTheme.typography.titleSmall,
                     color = MaterialTheme.colorScheme.onSecondaryContainer
                 )
@@ -501,10 +503,10 @@ private fun ProfileSummaryCard(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                SummaryChip(text = "Протокол: ${settings.awg3Mode.label}")
+                SummaryChip(text = settings.awg3Mode.label)
                 SummaryChip(text = serverText)
                 SummaryChip(text = "DNS: ${settings.dns.label}")
-                SummaryChip(text = "Мусор: ${settings.junkPreset.label}")
+                SummaryChip(text = "Мусор: ${junkPresetShortLabel(settings.junkPreset)}")
                 SummaryChip(text = if (settings.ipv6Enabled) "IPv6 вкл." else "IPv6 выкл.")
                 SummaryChip(text = splitText)
             }
@@ -514,17 +516,11 @@ private fun ProfileSummaryCard(
 
 @Composable
 private fun SummaryChip(text: String) {
-    Surface(
-        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f),
-        contentColor = MaterialTheme.colorScheme.onSurface,
-        shape = RoundedCornerShape(10.dp)
-    ) {
-        Text(
-            text = text,
-            style = MaterialTheme.typography.labelMedium,
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-        )
-    }
+    CompactInfoChip(
+        text = text,
+        containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f),
+        contentColor = MaterialTheme.colorScheme.onSurface
+    )
 }
 
 @Composable
@@ -578,17 +574,11 @@ private fun GeneratorCard(
                             text = title,
                             style = MaterialTheme.typography.titleMedium
                         )
-                        Surface(
-                            color = MaterialTheme.colorScheme.tertiaryContainer,
-                            contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
-                            shape = RoundedCornerShape(6.dp)
-                        ) {
-                            Text(
-                                text = badge,
-                                style = MaterialTheme.typography.labelSmall,
-                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
-                            )
-                        }
+                        CompactInfoChip(
+                            text = badge,
+                            containerColor = MaterialTheme.colorScheme.tertiaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onTertiaryContainer
+                        )
                     }
                 }
 
@@ -714,19 +704,12 @@ private fun ButtonInnerContent(
                     modifier = Modifier.align(Alignment.CenterVertically)
                 )
                 if (!recommendedBadge.isNullOrBlank()) {
-                    Surface(
-                        color = badgeContainerColor,
-                        contentColor = badgeContentColor,
-                        shape = RoundedCornerShape(6.dp),
-                        modifier = Modifier.align(Alignment.CenterVertically)
-                    ) {
-                        Text(
-                            text = recommendedBadge,
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.Medium,
-                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
-                        )
-                    }
+                    CompactInfoChip(
+                        text = recommendedBadge,
+                        modifier = Modifier.align(Alignment.CenterVertically),
+                        containerColor = badgeContainerColor,
+                        contentColor = badgeContentColor
+                    )
                 }
             }
             Text(
@@ -815,12 +798,6 @@ private fun WarpKeysCard(
                 )
             }
 
-            Text(
-                text = "Приложение создаёт ключи локально на устройстве (с резервным переключением на зеркала) и кэширует регистрацию Cloudflare, чтобы новые профили создавались мгновенно. Обновите ключи, если хотите получить новую пару ключей и внутренний адрес.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-
             OutlinedButton(
                 onClick = onRefreshKeys,
                 enabled = enabled,
@@ -873,7 +850,7 @@ private fun ProtonProfileSummaryCard(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Text(
-                    text = "Текущие параметры профиля",
+                    text = "Параметры профиля",
                     style = MaterialTheme.typography.titleSmall,
                     color = MaterialTheme.colorScheme.onSecondaryContainer,
                     modifier = Modifier.weight(1f)
@@ -897,8 +874,8 @@ private fun ProtonProfileSummaryCard(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                SummaryChip(text = "Протокол: ${settings.awg3Mode.label}")
-                SummaryChip(text = "Мусор: ${settings.junkPreset.label}")
+                SummaryChip(text = settings.awg3Mode.label)
+                SummaryChip(text = "Мусор: ${junkPresetShortLabel(settings.junkPreset)}")
                 SummaryChip(text = "MTU: ${settings.resolvedMtu}")
                 SummaryChip(text = if (settings.ipv6Enabled) "IPv6 вкл." else "IPv6 выкл.")
                 SummaryChip(text = splitText)
