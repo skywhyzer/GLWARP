@@ -32,6 +32,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.AutoFixHigh
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Dns
@@ -48,6 +49,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -82,14 +84,18 @@ import com.glwarp.app.model.AutoPortPickerState
 import com.glwarp.app.model.ConfigHealthCheckProgress
 import com.glwarp.app.model.ConfigHealthState
 import com.glwarp.app.model.ConfigHealthStatus
+import com.glwarp.app.model.DnsOption
 import com.glwarp.app.model.GeneratedConfig
 import com.glwarp.app.model.GeneratorSettings
 import com.glwarp.app.model.GeneratorTarget
+import com.glwarp.app.model.JunkPreset
 import com.glwarp.app.model.SettingsSection
 import com.glwarp.app.model.TunnelVerificationState
 import com.glwarp.app.model.VpnConnectionState
+import com.glwarp.app.model.VpnProvider
 import com.glwarp.app.model.VpnStatus
 import com.glwarp.app.model.VpnTrafficStats
+import com.glwarp.app.model.availableEndpointPorts
 import com.glwarp.app.model.displayMetaLine
 import com.glwarp.app.model.displayTitle
 import com.glwarp.app.model.effectiveConfigHealthStatus
@@ -141,7 +147,9 @@ fun ConnectScreen(
     onDismissFallbackNotice: () -> Unit = {},
     onOpenSettingsFor: (SettingsSection) -> Unit = {},
     onCopyText: (String) -> Unit = {},
-    onRotatePort: () -> Unit = {},
+    onJunkPresetSelected: (JunkPreset) -> Unit = {},
+    onDnsSelected: (DnsOption) -> Unit = {},
+    onSelectPort: (Int) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
@@ -155,6 +163,9 @@ fun ConnectScreen(
         vpnStatus.state == VpnConnectionState.DISCONNECTING
 
     var showProfilePicker by remember { mutableStateOf(false) }
+    var showJunkPicker by remember { mutableStateOf(false) }
+    var showDnsPicker by remember { mutableStateOf(false) }
+    var showPortPicker by remember { mutableStateOf(false) }
 
     val rememberedConfigEndpoint = remember(selectedConfig?.id, selectedConfig?.content) {
         selectedConfig?.extractEndpoint()
@@ -209,10 +220,11 @@ fun ConnectScreen(
             onOpenPicker = { showProfilePicker = true },
             onOpenGenerator = onOpenGenerator,
             onOpenAppSplitTunnel = onOpenAppSplitTunnel,
-            onOpenSettingsFor = onOpenSettingsFor,
+            onOpenJunkPicker = { showJunkPicker = true },
+            onOpenDnsPicker = { showDnsPicker = true },
+            onOpenPortPicker = { showPortPicker = true },
             onRerollSni = onRerollSni,
-            onCopyText = onCopyText,
-            onRotatePort = onRotatePort
+            onCopyText = onCopyText
         )
 
         AnimatedVisibility(visible = autoPortPickerState.isRunning) {
@@ -290,6 +302,46 @@ fun ConnectScreen(
                 onOpenMyConfigs()
             },
             onDismiss = { showProfilePicker = false }
+        )
+    }
+
+    if (showJunkPicker) {
+        JunkPresetPickerSheet(
+            current = settings.junkPreset,
+            onSelect = onJunkPresetSelected,
+            onOpenSettings = {
+                showJunkPicker = false
+                onOpenSettingsFor(SettingsSection.AWG)
+            },
+            onDismiss = { showJunkPicker = false }
+        )
+    }
+
+    if (showDnsPicker) {
+        DnsPickerSheet(
+            current = settings.dns,
+            onSelect = onDnsSelected,
+            onOpenSettings = {
+                showDnsPicker = false
+                onOpenSettingsFor(SettingsSection.NETWORK)
+            },
+            onDismiss = { showDnsPicker = false }
+        )
+    }
+
+    if (showPortPicker) {
+        val provider = selectedConfig?.provider ?: settings.provider
+        val ports = remember(provider) { availableEndpointPorts(provider) }
+        val currentPort = remember(selectedConfig?.id, selectedConfig?.content, provider, settings.protonPort) {
+            selectedConfig?.let { AwgConfigSanitizer.extractEndpointPort(it.content) }
+                ?: if (provider == VpnProvider.PROTON_VPN) settings.protonPort else null
+        }
+        PortPickerSheet(
+            ports = ports,
+            currentPort = currentPort,
+            isProton = provider == VpnProvider.PROTON_VPN,
+            onSelect = onSelectPort,
+            onDismiss = { showPortPicker = false }
         )
     }
 }
@@ -523,10 +575,11 @@ private fun ActiveProfileCard(
     onOpenPicker: () -> Unit,
     onOpenGenerator: () -> Unit,
     onOpenAppSplitTunnel: () -> Unit,
-    onOpenSettingsFor: (SettingsSection) -> Unit,
+    onOpenJunkPicker: () -> Unit,
+    onOpenDnsPicker: () -> Unit,
+    onOpenPortPicker: () -> Unit,
     onRerollSni: () -> Unit,
-    onCopyText: (String) -> Unit,
-    onRotatePort: () -> Unit
+    onCopyText: (String) -> Unit
 ) {
     val profileTitle = selectedConfig?.displayTitle() ?: "Автоматический профиль"
     val profileMeta = selectedConfig?.displayMetaLine()
@@ -659,7 +712,7 @@ private fun ActiveProfileCard(
                 )
                 CompactInfoChip(
                     text = if (endpointPort != null) "Порт $endpointPort" else "Порт",
-                    onClick = onRotatePort
+                    onClick = onOpenPortPicker
                 )
             }
 
@@ -675,14 +728,14 @@ private fun ActiveProfileCard(
                     label = "Мусор",
                     value = junkPresetShortLabel(settings.junkPreset),
                     icon = Icons.Rounded.AutoFixHigh,
-                    onClick = { onOpenSettingsFor(SettingsSection.AWG) },
+                    onClick = onOpenJunkPicker,
                     modifier = Modifier.weight(1f)
                 )
                 ProfileMetaTile(
                     label = "DNS",
                     value = settings.dns.label,
                     icon = Icons.Rounded.Dns,
-                    onClick = { onOpenSettingsFor(SettingsSection.NETWORK) },
+                    onClick = onOpenDnsPicker,
                     modifier = Modifier.weight(1f)
                 )
                 ProfileMetaTile(
@@ -1647,6 +1700,229 @@ private fun ProfilePickerSheet(
             }
         }
     }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun QuickPickerSheet(
+    title: String,
+    subtitle: String,
+    onDismiss: () -> Unit,
+    content: @Composable () -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = GlwarpTokens.ScreenPadding)
+                .padding(bottom = GlwarpTokens.ScreenPadding),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleLarge
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            content()
+        }
+    }
+}
+
+@Composable
+private fun QuickPickerOptionRow(
+    title: String,
+    subtitle: String? = null,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    val containerColor = if (selected) {
+        MaterialTheme.colorScheme.primaryContainer
+    } else {
+        MaterialTheme.colorScheme.surfaceContainer
+    }
+    val contentColor = if (selected) {
+        MaterialTheme.colorScheme.onPrimaryContainer
+    } else {
+        MaterialTheme.colorScheme.onSurface
+    }
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
+        color = containerColor,
+        contentColor = contentColor,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold
+                )
+                if (!subtitle.isNullOrBlank()) {
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = contentColor.copy(alpha = 0.78f)
+                    )
+                }
+            }
+            if (selected) {
+                Icon(
+                    imageVector = Icons.Rounded.Check,
+                    contentDescription = "Выбрано",
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun JunkPresetPickerSheet(
+    current: JunkPreset,
+    onSelect: (JunkPreset) -> Unit,
+    onOpenSettings: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    QuickPickerSheet(
+        title = "Профиль мусора",
+        subtitle = "Jc / Jmin / Jmax для новых подключений",
+        onDismiss = onDismiss
+    ) {
+        JunkPreset.entries.forEach { preset ->
+            QuickPickerOptionRow(
+                title = preset.label,
+                subtitle = junkPresetPickerSubtitle(preset),
+                selected = preset == current,
+                onClick = {
+                    onSelect(preset)
+                    onDismiss()
+                }
+            )
+        }
+        TextButton(
+            onClick = onOpenSettings,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text("Настроить в разделе VPN")
+        }
+    }
+}
+
+@Composable
+private fun DnsPickerSheet(
+    current: DnsOption,
+    onSelect: (DnsOption) -> Unit,
+    onOpenSettings: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    QuickPickerSheet(
+        title = "DNS",
+        subtitle = "DNS для новых подключений",
+        onDismiss = onDismiss
+    ) {
+        DnsOption.entries.forEach { option ->
+            QuickPickerOptionRow(
+                title = option.label,
+                subtitle = dnsPickerSubtitle(option),
+                selected = option == current,
+                onClick = {
+                    onSelect(option)
+                    onDismiss()
+                }
+            )
+        }
+        TextButton(
+            onClick = onOpenSettings,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text("Настроить в разделе Сеть")
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun PortPickerSheet(
+    ports: List<Int>,
+    currentPort: Int?,
+    isProton: Boolean,
+    onSelect: (Int) -> Unit,
+    onDismiss: () -> Unit
+) {
+    QuickPickerSheet(
+        title = "Порт Endpoint",
+        subtitle = if (isProton) {
+            "Порт удалённого сервера Proton VPN"
+        } else {
+            "Порт удалённого сервера WARP"
+        },
+        onDismiss = onDismiss
+    ) {
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            ports.forEach { port ->
+                FilterChip(
+                    selected = port == currentPort,
+                    onClick = {
+                        onSelect(port)
+                        onDismiss()
+                    },
+                    label = { Text(port.toString()) }
+                )
+            }
+        }
+        Text(
+            text = "Выбранный порт применится сразу и VPN переподключится.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(top = 4.dp)
+        )
+    }
+}
+
+private fun junkPresetPickerSubtitle(preset: JunkPreset): String = when (preset) {
+    JunkPreset.STANDARD -> "Баланс для большинства сетей"
+    JunkPreset.BALANCED -> "Усиленный пресет 16/40/70"
+    JunkPreset.HEAVY -> "Максимальная плотность 120/25/1000"
+    JunkPreset.LIGHT -> "Подобран для МГТС и МТС"
+    JunkPreset.MINIMAL -> "Минимум мусора — быстрый старт"
+    JunkPreset.NONE -> "Без мусора (Jc = 0)"
+    JunkPreset.CUSTOM -> "Ручные Jc / Jmin / Jmax в настройках"
+}
+
+private fun dnsPickerSubtitle(option: DnsOption): String = when (option) {
+    DnsOption.CLOUDFLARE -> "Быстрый DNS Cloudflare"
+    DnsOption.GOOGLE -> "Стабильный DNS Google"
+    DnsOption.MALW -> "Разблокировка, блокирующий режим"
+    DnsOption.BEZMEZHAU -> "Разблокировка сервисов"
+    DnsOption.GEOHIDE -> "Разблокировка, блокирующий режим"
+    DnsOption.GEODEMA -> "Разблокировка сервисов"
+    DnsOption.TRANSIT -> "Пул транзитных DNS"
 }
 
 @Composable

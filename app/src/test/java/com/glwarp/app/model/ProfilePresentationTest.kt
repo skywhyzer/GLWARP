@@ -84,6 +84,15 @@ class ProfilePresentationTest {
     }
 
     @Test
+    fun `quick port picker offers provider specific presets`() {
+        assertEquals(ProtonDefaults.PORTS, availableEndpointPorts(VpnProvider.PROTON_VPN))
+        val warpPorts = availableEndpointPorts(VpnProvider.CLOUDFLARE_WARP)
+        org.junit.Assert.assertTrue(warpPorts.contains(443))
+        org.junit.Assert.assertTrue(warpPorts.contains(500))
+        org.junit.Assert.assertTrue(warpPorts.contains(51820))
+    }
+
+    @Test
     fun `country catalog normalizes codes and city names`() {
         assertEquals("🇳🇱", CountryCatalog.flagEmoji("nl"))
         assertEquals("", CountryCatalog.flagEmoji("XX"))

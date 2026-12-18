@@ -96,3 +96,11 @@ fun GeneratedConfig.displayMetaLine(): String = buildList {
     serverName?.trim()?.takeIf { it.isNotBlank() }?.let(::add)
     add(fileName)
 }.distinct().joinToString(" · ")
+
+private val WARP_PICKER_PORTS = listOf(443, 500, 1701, 2408, 4500, 51820)
+
+/**
+ * Endpoint port presets shown in the quick port picker on the main screen.
+ */
+fun availableEndpointPorts(provider: VpnProvider?): List<Int> =
+    if (provider == VpnProvider.PROTON_VPN) ProtonDefaults.PORTS else WARP_PICKER_PORTS

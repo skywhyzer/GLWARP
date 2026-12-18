@@ -408,7 +408,9 @@ fun GlwarpApp(
                 onDismissFallbackNotice = viewModel::onDismissFallbackNotice,
                 onOpenSettingsFor = viewModel::onOpenSettingsFor,
                 onCopyText = { text -> onCopyText("Скопировано", text, "Скопировано") },
-                onRotatePort = viewModel::onRotatePortAndReconnect,
+                onJunkPresetSelected = viewModel::onJunkPresetSelected,
+                onDnsSelected = viewModel::onDnsSelected,
+                onSelectPort = viewModel::onPortSelectedAndReconnect,
                 modifier = contentModifier
             )
 

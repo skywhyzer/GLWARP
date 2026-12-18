@@ -2777,6 +2777,46 @@ class GlwarpViewModel(
         notifyMessage(if (enabled) "Автопереключение включено" else "Автопереключение отключено")
     }
 
+    fun onPortSelectedAndReconnect(port: Int) {
+        if (port !in 1..65535) return
+        val status = vpnManager.vpnStatus.value
+        val target = status.activeConfig ?: _uiState.value.selectedAwgConfig
+        if (target == null || !target.target.supportsBuiltInVpn) {
+            notifyMessage("Сначала выберите или подключите AWG-профиль", isError = true)
+            return
+        }
+        if (!checkSplitTunnelReady()) return
+        val currentPort = AwgConfigSanitizer.extractEndpointPort(target.content)
+            ?: status.endpoint.substringAfterLast(':', "").toIntOrNull()
+        if (currentPort == port) {
+            notifyMessage("Порт $port уже выбран")
+            return
+        }
+        val updatedFileName = if (target.provider == VpnProvider.PROTON_VPN && currentPort != null) {
+            val oldSuffix = "_${currentPort}.conf"
+            if (target.fileName.endsWith(oldSuffix)) {
+                target.fileName.removeSuffix(oldSuffix) + "_${port}.conf"
+            } else {
+                target.fileName
+            }
+        } else {
+            target.fileName
+        }
+        if (target.provider == VpnProvider.PROTON_VPN) {
+            settingsRepo.update { it.copy(protonPort = port) }
+        }
+        connectConfigInternal(
+            config = target.copy(
+                fileName = updatedFileName,
+                content = AwgConfigSanitizer.replaceEndpointPort(target.content, port)
+            ),
+            dismissActiveResult = false,
+            addToHistory = true,
+            customSuccessMessage = "Порт изменён на $port",
+            applyProtonPreflight = false
+        )
+    }
+
     fun onRotatePortAndReconnect() {
         val status = vpnManager.vpnStatus.value
         val target = status.activeConfig ?: _uiState.value.selectedAwgConfig
