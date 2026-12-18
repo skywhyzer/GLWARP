@@ -1,5 +1,6 @@
 package com.glwarp.app.ui.screens
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -22,6 +23,7 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -29,6 +31,8 @@ import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -52,6 +56,7 @@ import com.glwarp.app.ui.components.HelpTopic
 fun GeneratorScreen(
     settings: GeneratorSettings,
     loadingTarget: GeneratorTarget?,
+    generationStatusText: String = "",
     hasCachedKeys: Boolean,
     cachedKeySource: WarpKeySource? = null,
     onGenerateClick: (GeneratorTarget) -> Unit,
@@ -83,6 +88,38 @@ fun GeneratorScreen(
                 onSettingsClick = { onOpenSettingsFor(SettingsSection.AWG) }
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    AnimatedVisibility(visible = loadingTarget != null) {
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(14.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = "Создание: ${loadingTarget?.displayTitle.orEmpty()}",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                LinearProgressIndicator(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    color = MaterialTheme.colorScheme.primary,
+                                    trackColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.4f)
+                                )
+                                Text(
+                                    text = generationStatusText.ifBlank { "Подготовка конфигурации…" },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.88f)
+                                )
+                            }
+                        }
+                    }
+
                     GeneratorActionButton(
                         title = "2 вариант · QUIC",
                         recommendedBadge = "Рекомендуется",
@@ -311,10 +348,15 @@ private fun GeneratorActionButton(
     onClick: () -> Unit
 ) {
     val contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)
+    val loadingColors = ButtonDefaults.buttonColors(
+        disabledContainerColor = MaterialTheme.colorScheme.primaryContainer,
+        disabledContentColor = MaterialTheme.colorScheme.onPrimaryContainer
+    )
     if (isPrimary) {
         Button(
             onClick = onClick,
             enabled = enabled,
+            colors = if (isLoading) loadingColors else ButtonDefaults.buttonColors(),
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(14.dp),
             contentPadding = contentPadding
@@ -324,16 +366,23 @@ private fun GeneratorActionButton(
                 recommendedBadge = recommendedBadge,
                 subtitle = subtitle,
                 isLoading = isLoading,
-                badgeContainerColor = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.18f),
-                badgeContentColor = MaterialTheme.colorScheme.onPrimary,
-                subtitleColor = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.88f),
-                progressColor = MaterialTheme.colorScheme.onPrimary
+                badgeContainerColor = when {
+                    enabled -> MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.18f)
+                    isLoading -> MaterialTheme.colorScheme.surface.copy(alpha = 0.65f)
+                    else -> LocalContentColor.current.copy(alpha = 0.12f)
+                },
+                badgeContentColor = when {
+                    enabled -> MaterialTheme.colorScheme.onPrimary
+                    isLoading -> MaterialTheme.colorScheme.onSurface
+                    else -> LocalContentColor.current.copy(alpha = 0.82f)
+                }
             )
         }
     } else {
         FilledTonalButton(
             onClick = onClick,
             enabled = enabled,
+            colors = if (isLoading) loadingColors else ButtonDefaults.filledTonalButtonColors(),
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(14.dp),
             contentPadding = contentPadding
@@ -343,10 +392,16 @@ private fun GeneratorActionButton(
                 recommendedBadge = recommendedBadge,
                 subtitle = subtitle,
                 isLoading = isLoading,
-                badgeContainerColor = MaterialTheme.colorScheme.primaryContainer,
-                badgeContentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                subtitleColor = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f),
-                progressColor = MaterialTheme.colorScheme.onSecondaryContainer
+                badgeContainerColor = when {
+                    enabled -> MaterialTheme.colorScheme.primaryContainer
+                    isLoading -> MaterialTheme.colorScheme.surface.copy(alpha = 0.65f)
+                    else -> LocalContentColor.current.copy(alpha = 0.12f)
+                },
+                badgeContentColor = when {
+                    enabled -> MaterialTheme.colorScheme.onPrimaryContainer
+                    isLoading -> MaterialTheme.colorScheme.onSurface
+                    else -> LocalContentColor.current.copy(alpha = 0.82f)
+                }
             )
         }
     }
@@ -360,10 +415,9 @@ private fun ButtonInnerContent(
     subtitle: String,
     isLoading: Boolean,
     badgeContainerColor: Color,
-    badgeContentColor: Color,
-    subtitleColor: Color,
-    progressColor: Color
+    badgeContentColor: Color
 ) {
+    val contentColor = LocalContentColor.current
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
@@ -381,6 +435,7 @@ private fun ButtonInnerContent(
                     text = title,
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
+                    color = contentColor,
                     modifier = Modifier.align(Alignment.CenterVertically)
                 )
                 if (!recommendedBadge.isNullOrBlank()) {
@@ -402,7 +457,7 @@ private fun ButtonInnerContent(
             Text(
                 text = subtitle,
                 style = MaterialTheme.typography.bodySmall,
-                color = subtitleColor
+                color = contentColor.copy(alpha = 0.82f)
             )
         }
         if (isLoading) {
@@ -410,7 +465,7 @@ private fun ButtonInnerContent(
             CircularProgressIndicator(
                 modifier = Modifier.size(20.dp),
                 strokeWidth = 2.5.dp,
-                color = progressColor
+                color = contentColor
             )
         }
     }

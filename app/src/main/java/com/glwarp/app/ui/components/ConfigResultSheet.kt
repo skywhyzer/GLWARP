@@ -51,6 +51,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.glwarp.app.model.GeneratedConfig
+import com.glwarp.app.model.formatAddedDateTime
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -144,6 +145,17 @@ fun ConfigResultSheet(
                 Text(
                     text = config.summary,
                     style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            val addedText = remember(config.id, config.createdAtMillis) {
+                formatAddedDateTime(config.createdAtMillis)
+            }
+            if (addedText.isNotBlank()) {
+                Text(
+                    text = "Добавлен: $addedText",
+                    style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }

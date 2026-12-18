@@ -81,6 +81,7 @@ import com.glwarp.app.model.VpnConnectionState
 import com.glwarp.app.model.VpnStatus
 import com.glwarp.app.model.VpnTrafficStats
 import com.glwarp.app.model.extractEndpoint
+import com.glwarp.app.model.formatAddedDateTime
 import com.glwarp.app.ui.components.GlwarpHelpTopics
 import com.glwarp.app.ui.components.HelpIconButton
 import com.glwarp.app.ui.components.HelpTopic
@@ -511,6 +512,17 @@ private fun ActiveProfileCard(
                     )
                     CompactInfoChip(text = endpointLabel)
                 }
+
+                val addedText = remember(selectedConfig?.id, selectedConfig?.createdAtMillis) {
+                    selectedConfig?.createdAtMillis?.let { formatAddedDateTime(it) }.orEmpty()
+                }
+                if (addedText.isNotBlank()) {
+                    Text(
+                        text = "Добавлен: $addedText",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
             }
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f))
@@ -666,25 +678,6 @@ private fun QuickActionsCard(
                 HelpIconButton(
                     onClick = onShowHelp,
                     modifier = Modifier.size(34.dp)
-                )
-            }
-
-            FilledTonalButton(
-                onClick = onAutoPickPort,
-                enabled = !autoPickRunning,
-                modifier = Modifier.fillMaxWidth(),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.TravelExplore,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp)
-                )
-                Spacer(modifier = Modifier.width(6.dp))
-                Text(
-                    text = "Автоподбор рабочего порта",
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
                 )
             }
 
@@ -1214,6 +1207,18 @@ private fun ProfilePickerSheet(
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
+                                    val addedAt = remember(item.id, item.createdAtMillis) {
+                                        formatAddedDateTime(item.createdAtMillis)
+                                    }
+                                    if (addedAt.isNotBlank()) {
+                                        Text(
+                                            text = "Добавлен: $addedAt",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
                                 }
 
                                 if (isActive) {

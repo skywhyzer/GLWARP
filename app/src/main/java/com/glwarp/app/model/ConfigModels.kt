@@ -1,5 +1,10 @@
 package com.glwarp.app.model
 
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
+
 enum class DnsOption(
     val id: String,
     val label: String,
@@ -298,6 +303,37 @@ fun GeneratedConfig.extractEndpoint(): String? =
         ?.substringAfter('=')
         ?.trim()
         ?.takeIf { it.isNotBlank() }
+
+/**
+ * Formats [createdAtMillis] in Russian relative/short format (`Сегодня, HH:mm`, `Вчера, HH:mm`,
+ * or `dd.MM.yyyy, HH:mm`), or returns an empty string when unset.
+ */
+fun formatAddedDateTime(
+    createdAtMillis: Long,
+    nowMillis: Long = System.currentTimeMillis()
+): String {
+    if (createdAtMillis <= 0L) return ""
+    val locale = Locale.getDefault()
+    val timeText = SimpleDateFormat("HH:mm", locale).format(Date(createdAtMillis))
+
+    val targetCal = Calendar.getInstance().apply { timeInMillis = createdAtMillis }
+    val todayCal = Calendar.getInstance().apply { timeInMillis = nowMillis }
+    val yesterdayCal = Calendar.getInstance().apply {
+        timeInMillis = nowMillis
+        add(Calendar.DAY_OF_YEAR, -1)
+    }
+
+    val isSameDay = targetCal.get(Calendar.YEAR) == todayCal.get(Calendar.YEAR) &&
+        targetCal.get(Calendar.DAY_OF_YEAR) == todayCal.get(Calendar.DAY_OF_YEAR)
+    if (isSameDay) return "Сегодня, $timeText"
+
+    val isYesterday = targetCal.get(Calendar.YEAR) == yesterdayCal.get(Calendar.YEAR) &&
+        targetCal.get(Calendar.DAY_OF_YEAR) == yesterdayCal.get(Calendar.DAY_OF_YEAR)
+    if (isYesterday) return "Вчера, $timeText"
+
+    val dateText = SimpleDateFormat("dd.MM.yyyy", locale).format(Date(createdAtMillis))
+    return "$dateText, $timeText"
+}
 
 enum class VpnConnectionState {
     DISCONNECTED,

@@ -41,7 +41,10 @@ class WarpApiClient(
      * [forceRefresh] is true. Tries direct local registration with Cloudflare first on
      * [Dispatchers.IO], falling back to [mirrorEndpoints] on failure.
      */
-    suspend fun fetchWarpConfig(forceRefresh: Boolean = false): WarpCredentials {
+    suspend fun fetchWarpConfig(
+        forceRefresh: Boolean = false,
+        onProgress: ((String) -> Unit)? = null
+    ): WarpCredentials {
         if (!forceRefresh) {
             cachedWarp?.let { return it }
         }
@@ -51,6 +54,7 @@ class WarpApiClient(
             }
             val creds = withContext(Dispatchers.IO) {
                 val directError = try {
+                    onProgress?.invoke("Регистрация ключей в Cloudflare…")
                     return@withContext registerLocallyWithCloudflare()
                 } catch (e: CancellationException) {
                     throw e
@@ -61,7 +65,8 @@ class WarpApiClient(
                     endpoints = mirrorEndpoints,
                     headers = mapOf("X-Client" to "WARP"),
                     kind = "WARP",
-                    directError = directError
+                    directError = directError,
+                    onProgress = onProgress
                 )
             }
             cachedWarp = creds
@@ -151,11 +156,13 @@ class WarpApiClient(
         endpoints: List<String>,
         headers: Map<String, String>,
         kind: String,
-        directError: String? = null
+        directError: String? = null,
+        onProgress: ((String) -> Unit)? = null
     ): WarpCredentials {
         val errors = mutableListOf<String>()
-        for (endpoint in endpoints) {
+        for ((index, endpoint) in endpoints.withIndex()) {
             try {
+                onProgress?.invoke("Cloudflare недоступен — зеркало ${index + 1} из ${endpoints.size}…")
                 val requestBuilder = Request.Builder().url(endpoint).get()
                 headers.forEach { (name, value) -> requestBuilder.header(name, value) }
 
@@ -220,9 +227,9 @@ class WarpApiClient(
         )
 
         fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
-            .connectTimeout(5, TimeUnit.SECONDS)
-            .readTimeout(5, TimeUnit.SECONDS)
-            .callTimeout(5, TimeUnit.SECONDS)
+            .connectTimeout(3, TimeUnit.SECONDS)
+            .readTimeout(4, TimeUnit.SECONDS)
+            .callTimeout(4, TimeUnit.SECONDS)
             .build()
     }
 }

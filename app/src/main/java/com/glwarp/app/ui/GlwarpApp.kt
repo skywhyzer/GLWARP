@@ -376,6 +376,7 @@ fun GlwarpApp(
             AppRoute.GENERATOR -> GeneratorScreen(
                 settings = uiState.settings,
                 loadingTarget = uiState.loadingTarget,
+                generationStatusText = uiState.generationStatusText,
                 hasCachedKeys = uiState.hasCachedKeys,
                 cachedKeySource = uiState.cachedKeySource,
                 onGenerateClick = viewModel::onGenerateClick,

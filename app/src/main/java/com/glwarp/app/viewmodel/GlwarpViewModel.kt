@@ -64,6 +64,7 @@ data class GlwarpUiState(
     val history: List<GeneratedConfig> = emptyList(),
     val vpnStatus: VpnStatus = VpnStatus(),
     val loadingTarget: GeneratorTarget? = null,
+    val generationStatusText: String = "",
     val activeResult: GeneratedConfig? = null,
     val pendingWarningTarget: GeneratorTarget? = null,
     val customI1Preview: String = "",
@@ -724,34 +725,42 @@ class GlwarpViewModel(
     private fun runGeneration(target: GeneratorTarget) {
         val settingsSnapshot = settingsRepo.settings.value
         val customI1Override = buildCustomI1Override(settingsSnapshot)
-        _uiState.update { it.copy(loadingTarget = target) }
+        val initialStatus = if (apiClient.hasCachedKeys()) {
+            "Сборка профиля из кэша ключей…"
+        } else {
+            "Генерация ключей X25519…"
+        }
+        _uiState.update {
+            it.copy(
+                loadingTarget = target,
+                generationStatusText = initialStatus
+            )
+        }
 
         viewModelScope.launch {
             try {
                 val config = withContext(Dispatchers.IO) {
                     endpointStatsRepo.awaitLoaded()
                     val endpointMemory = endpointStatsRepo.snapshot()
-                    val generated = when (target) {
-                        GeneratorTarget.AWG_V1 -> {
-                            val creds = apiClient.fetchWarpConfig()
-                            configGenerator.generateAmneziaWg(1, settingsSnapshot, creds, customI1Override, endpointMemory)
-                        }
-                        GeneratorTarget.AWG_V2 -> {
-                            val creds = apiClient.fetchWarpConfig()
-                            configGenerator.generateAmneziaWg(2, settingsSnapshot, creds, customI1Override, endpointMemory)
-                        }
-                        GeneratorTarget.AWG_V3 -> {
-                            val creds = apiClient.fetchWarpConfig()
-                            configGenerator.generateAmneziaWg(3, settingsSnapshot, creds, customI1Override, endpointMemory)
-                        }
-                        GeneratorTarget.AWG_V4 -> {
-                            val creds = apiClient.fetchWarpConfig()
-                            configGenerator.generateAmneziaWg(4, settingsSnapshot, creds, customI1Override, endpointMemory)
-                        }
-                        GeneratorTarget.IMPORTED -> {
+                    val variantNumber = when (target) {
+                        GeneratorTarget.AWG_V1 -> 1
+                        GeneratorTarget.AWG_V2 -> 2
+                        GeneratorTarget.AWG_V3 -> 3
+                        GeneratorTarget.AWG_V4 -> 4
+                        GeneratorTarget.IMPORTED ->
                             throw IllegalStateException("Импортированные конфиги не генерируются")
-                        }
                     }
+                    val creds = apiClient.fetchWarpConfig { progress ->
+                        _uiState.update { it.copy(generationStatusText = progress) }
+                    }
+                    _uiState.update { it.copy(generationStatusText = "Сборка конфига AmneziaWG…") }
+                    val generated = configGenerator.generateAmneziaWg(
+                        variant = variantNumber,
+                        settings = settingsSnapshot,
+                        creds = creds,
+                        customI1Override = customI1Override,
+                        endpointMemory = endpointMemory
+                    )
 
                     historyRepo.add(generated)
                     generated
@@ -762,17 +771,25 @@ class GlwarpViewModel(
                         activeResult = config,
                         hasCachedKeys = apiClient.hasCachedKeys(),
                         cachedKeySource = apiClient.cachedKeySource(),
-                        loadingTarget = null
+                        loadingTarget = null,
+                        generationStatusText = ""
                     )
                 }
             } catch (e: CancellationException) {
+                _uiState.update {
+                    it.copy(
+                        loadingTarget = null,
+                        generationStatusText = ""
+                    )
+                }
                 throw e
             } catch (e: Exception) {
                 _uiState.update {
                     it.copy(
                         hasCachedKeys = apiClient.hasCachedKeys(),
                         cachedKeySource = apiClient.cachedKeySource(),
-                        loadingTarget = null
+                        loadingTarget = null,
+                        generationStatusText = ""
                     )
                 }
                 notifyMessage(
