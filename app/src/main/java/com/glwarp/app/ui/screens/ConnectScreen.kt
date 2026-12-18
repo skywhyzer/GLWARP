@@ -82,7 +82,6 @@ import com.glwarp.app.model.AutoPortPickerState
 import com.glwarp.app.model.ConfigHealthCheckProgress
 import com.glwarp.app.model.ConfigHealthState
 import com.glwarp.app.model.ConfigHealthStatus
-import com.glwarp.app.model.CountryCatalog
 import com.glwarp.app.model.GeneratedConfig
 import com.glwarp.app.model.GeneratorSettings
 import com.glwarp.app.model.GeneratorTarget
@@ -95,7 +94,6 @@ import com.glwarp.app.model.displayMetaLine
 import com.glwarp.app.model.displayTitle
 import com.glwarp.app.model.effectiveConfigHealthStatus
 import com.glwarp.app.model.extractEndpoint
-import com.glwarp.app.model.resolvedCountryCode
 import com.glwarp.app.model.resolveSniDomain
 import com.glwarp.app.ui.components.CompactInfoChip
 import com.glwarp.app.ui.components.ConfigHealthBadge
@@ -534,9 +532,6 @@ private fun ActiveProfileCard(
     val profileTitle = selectedConfig?.displayTitle() ?: "Автоматический профиль"
     val profileMeta = selectedConfig?.displayMetaLine()
         ?: "Профиль будет создан автоматически при подключении"
-    val flag = remember(selectedConfig?.countryCode, selectedConfig?.summary, selectedConfig?.fileName) {
-        CountryCatalog.flagEmoji(selectedConfig?.resolvedCountryCode())
-    }
     val variantLabel = selectedConfig?.target?.displayTitle
         ?: when (settings.quickConnectVariant) {
             1 -> GeneratorTarget.AWG_V1.displayTitle
@@ -606,53 +601,27 @@ private fun ActiveProfileCard(
                 }
             }
 
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clickable(onClick = onOpenPicker),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    .clickable(onClick = onOpenPicker)
+                    .padding(vertical = 2.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
             ) {
-                Surface(
-                    shape = RoundedCornerShape(GlwarpTokens.InnerRadius),
-                    color = MaterialTheme.colorScheme.surfaceContainer,
-                    modifier = Modifier.size(48.dp)
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        if (flag.isNotBlank()) {
-                            Text(
-                                text = flag,
-                                style = MaterialTheme.typography.headlineSmall
-                            )
-                        } else {
-                            Icon(
-                                imageVector = Icons.Rounded.Language,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(24.dp)
-                            )
-                        }
-                    }
-                }
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(2.dp)
-                ) {
-                    Text(
-                        text = profileTitle,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = profileMeta,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
+                Text(
+                    text = profileTitle,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = profileMeta,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
 
             val isAwg3Config = remember(selectedConfig?.id, selectedConfig?.content) {
