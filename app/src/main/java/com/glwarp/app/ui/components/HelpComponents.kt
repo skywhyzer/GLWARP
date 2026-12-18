@@ -30,6 +30,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.glwarp.app.ui.theme.GlwarpTokens
 
 data class HelpItem(
     val title: String,
@@ -148,7 +149,8 @@ fun HelpBottomSheet(
 
             Button(
                 onClick = onDismiss,
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(GlwarpTokens.ButtonRadius)
             ) {
                 Text("Понятно")
             }

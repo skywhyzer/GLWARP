@@ -181,19 +181,21 @@ fun HistoryScreen(
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 Text(
-                    text = "Сохранённые профили: ${history.size}",
+                    text = "Сохранённые профили (${history.size})",
                     style = MaterialTheme.typography.titleSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.weight(1f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
 
                 if (healthProgress.running) {
                     TextButton(
                         onClick = onCancelConfigHealthChecks,
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
                     ) {
                         Text("Отмена")
                     }
@@ -201,30 +203,23 @@ fun HistoryScreen(
                     TextButton(
                         onClick = onCheckAllConfigsHealth,
                         enabled = history.isNotEmpty(),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.NetworkCheck,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
                         Text("Проверить все")
                     }
                 }
 
                 if (history.isNotEmpty()) {
-                    TextButton(
+                    IconButton(
                         onClick = { showClearAllDialog = true },
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                        modifier = Modifier.size(40.dp)
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.DeleteSweep,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp)
+                            contentDescription = "Очистить все конфиги",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp)
                         )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Очистить")
                     }
                 }
             }
@@ -636,6 +631,7 @@ private fun HistoryItemCard(
                         onClick = onConnectClick,
                         enabled = vpnButtonEnabled,
                         colors = buttonColors,
+                        shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
                         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
                     ) {
                         Icon(

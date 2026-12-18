@@ -65,6 +65,7 @@ import com.glwarp.app.ui.components.CompactInfoChip
 import com.glwarp.app.ui.components.GlwarpHelpTopics
 import com.glwarp.app.ui.components.HelpIconButton
 import com.glwarp.app.ui.components.HelpTopic
+import com.glwarp.app.ui.theme.GlwarpTokens
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -179,6 +180,7 @@ fun AppSplitTunnelScreen(
                     FilledTonalButton(
                         onClick = onExcludeRussianApps,
                         modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
                     ) {
                         Icon(
@@ -197,6 +199,7 @@ fun AppSplitTunnelScreen(
                     OutlinedButton(
                         onClick = onClearAll,
                         enabled = selectedPackages.isNotEmpty() || appSplitMode != AppSplitMode.ALL,
+                        shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
                     ) {
                         Text(

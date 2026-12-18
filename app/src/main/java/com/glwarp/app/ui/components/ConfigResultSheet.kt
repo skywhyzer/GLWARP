@@ -54,6 +54,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.glwarp.app.model.GeneratedConfig
+import com.glwarp.app.model.VpnProvider
 import com.glwarp.app.model.categoryLabel
 import com.glwarp.app.model.displayMetaLine
 import com.glwarp.app.model.displayTitle
@@ -156,7 +157,7 @@ fun ConfigResultSheet(
                 }
             }
 
-            if (config.summary.isNotBlank()) {
+            if (config.summary.isNotBlank() && config.provider != VpnProvider.PROTON_VPN) {
                 Text(
                     text = config.summary,
                     style = MaterialTheme.typography.bodySmall,
@@ -217,6 +218,7 @@ fun ConfigResultSheet(
                     onClick = { onConnectClick(config) },
                     enabled = !isVpnTransitioning,
                     colors = buttonColors,
+                    shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     if (isVpnTransitioning) {
@@ -261,6 +263,7 @@ fun ConfigResultSheet(
                 FilledTonalButton(
                     onClick = { onShare(config) },
                     modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
                     contentPadding = actionPadding
                 ) {
                     Icon(
@@ -281,6 +284,7 @@ fun ConfigResultSheet(
                 FilledTonalButton(
                     onClick = { onSave(config) },
                     modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
                     contentPadding = actionPadding
                 ) {
                     Icon(
@@ -307,6 +311,7 @@ fun ConfigResultSheet(
                     FilledTonalButton(
                         onClick = { onCopy(config) },
                         modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
                         contentPadding = actionPadding
                     ) {
                         Icon(
@@ -327,6 +332,7 @@ fun ConfigResultSheet(
                     FilledTonalButton(
                         onClick = { onCopyWgUri(config) },
                         modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
                         contentPadding = actionPadding
                     ) {
                         Icon(
@@ -354,6 +360,7 @@ fun ConfigResultSheet(
                 FilledTonalButton(
                     onClick = { onCopy(config) },
                     modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
                     contentPadding = actionPadding
                 ) {
                     Icon(

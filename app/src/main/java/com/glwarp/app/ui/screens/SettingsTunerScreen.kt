@@ -72,6 +72,7 @@ import com.glwarp.app.ui.components.CompactInfoChip
 import com.glwarp.app.ui.components.GlwarpHelpTopics
 import com.glwarp.app.ui.components.HelpIconButton
 import com.glwarp.app.ui.components.HelpTopic
+import com.glwarp.app.ui.theme.GlwarpTokens
 
 @Composable
 fun SettingsTunerScreen(
@@ -525,6 +526,7 @@ private fun TunerActionCard(
                     )
                     OutlinedButton(
                         onClick = onCancel,
+                        shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                     ) {
                         Icon(

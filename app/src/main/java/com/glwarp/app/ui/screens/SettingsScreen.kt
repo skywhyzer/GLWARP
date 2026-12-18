@@ -72,6 +72,7 @@ import com.glwarp.app.model.SplitTunnelSite
 import com.glwarp.app.ui.components.GlwarpHelpTopics
 import com.glwarp.app.ui.components.HelpIconButton
 import com.glwarp.app.ui.components.HelpTopic
+import com.glwarp.app.ui.theme.GlwarpTokens
 
 private const val BOT_URL = "https://t.me/warp_generator_bot?start=user_cabinet"
 private const val IPLIST_URL = "https://iplist.opencck.org/"
@@ -400,10 +401,16 @@ private fun AwgGeneralSettingsContent(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    FilledTonalButton(onClick = onOpenAppSplitTunnel) {
+                    FilledTonalButton(
+                        onClick = onOpenAppSplitTunnel,
+                        shape = RoundedCornerShape(GlwarpTokens.ButtonRadius)
+                    ) {
                         Text("Настроить приложения")
                     }
-                    OutlinedButton(onClick = onExcludeRussianApps) {
+                    OutlinedButton(
+                        onClick = onExcludeRussianApps,
+                        shape = RoundedCornerShape(GlwarpTokens.ButtonRadius)
+                    ) {
                         Text("Исключить РФ-приложения")
                     }
                 }
@@ -830,7 +837,8 @@ private fun AppSettingsContent(
                 )
                 OutlinedButton(
                     onClick = onResetSettings,
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(GlwarpTokens.ButtonRadius)
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.RestartAlt,

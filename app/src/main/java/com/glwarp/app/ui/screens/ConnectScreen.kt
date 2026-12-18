@@ -252,7 +252,6 @@ fun ConnectScreen(
                 onRerollEndpoint = onRerollEndpoint,
                 onRerollSni = onRerollSni,
                 onCycleJunk = onCycleJunk,
-                onOpenDiagnostics = onOpenDiagnostics,
                 onShowHelp = { onShowHelp(GlwarpHelpTopics.connectRecovery) }
             )
         }
@@ -955,6 +954,7 @@ private fun QuickActionsCard(
             FilledTonalButton(
                 onClick = onOpenSettingsTuner,
                 modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
             ) {
                 Icon(
@@ -977,6 +977,7 @@ private fun QuickActionsCard(
                 OutlinedButton(
                     onClick = onOpenDiagnostics,
                     modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)
                 ) {
                     Icon(
@@ -995,6 +996,7 @@ private fun QuickActionsCard(
                 FilledTonalButton(
                     onClick = onOpenMyConfigs,
                     modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)
                 ) {
                     Icon(
@@ -1015,6 +1017,7 @@ private fun QuickActionsCard(
                 onClick = onAutoPickPort,
                 enabled = !autoPickRunning,
                 modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
             ) {
                 Icon(
@@ -1208,7 +1211,6 @@ private fun QuickRecoveryCard(
     onRerollEndpoint: () -> Unit,
     onRerollSni: () -> Unit,
     onCycleJunk: () -> Unit,
-    onOpenDiagnostics: () -> Unit,
     onShowHelp: () -> Unit
 ) {
     Card(
@@ -1241,27 +1243,10 @@ private fun QuickRecoveryCard(
             }
 
             FilledTonalButton(
-                onClick = onOpenSettingsTuner,
-                modifier = Modifier.fillMaxWidth(),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.AutoFixHigh,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp)
-                )
-                Spacer(modifier = Modifier.width(6.dp))
-                Text(
-                    text = "Мастер подбора настроек",
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-
-            OutlinedButton(
                 onClick = onAutoPickPort,
                 enabled = !isTransitioning && !autoPickRunning,
                 modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
             ) {
                 Icon(
@@ -1279,22 +1264,18 @@ private fun QuickRecoveryCard(
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 OutlinedButton(
                     onClick = onRerollEndpoint,
                     enabled = !isTransitioning,
                     modifier = Modifier.weight(1f),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)
+                    shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 10.dp)
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.SwapHoriz,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
                     Text(
                         text = "Сменить порт",
+                        style = MaterialTheme.typography.labelMedium,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -1304,62 +1285,50 @@ private fun QuickRecoveryCard(
                     onClick = onRerollSni,
                     enabled = !isTransitioning,
                     modifier = Modifier.weight(1f),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)
+                    shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 10.dp)
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Language,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
                     Text(
                         text = "Сменить SNI",
+                        style = MaterialTheme.typography.labelMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                OutlinedButton(
+                    onClick = onCycleJunk,
+                    enabled = !isTransitioning,
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 10.dp)
+                ) {
+                    Text(
+                        text = "Сменить мусор",
+                        style = MaterialTheme.typography.labelMedium,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
             }
 
-            Row(
+            OutlinedButton(
+                onClick = onOpenSettingsTuner,
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
             ) {
-                OutlinedButton(
-                    onClick = onCycleJunk,
-                    enabled = !isTransitioning,
-                    modifier = Modifier.weight(1f),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.AutoFixHigh,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = "Сменить мусор",
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-
-                OutlinedButton(
-                    onClick = onOpenDiagnostics,
-                    modifier = Modifier.weight(1f),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.NetworkCheck,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = "Диагностика",
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
+                Icon(
+                    imageVector = Icons.Rounded.AutoFixHigh,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = "Мастер подбора настроек",
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
         }
     }
@@ -1647,6 +1616,7 @@ private fun ProfilePickerSheet(
                 FilledTonalButton(
                     onClick = onOpenGenerator,
                     modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
                 ) {
                     Icon(
@@ -1665,6 +1635,7 @@ private fun ProfilePickerSheet(
                 OutlinedButton(
                     onClick = onOpenMyConfigs,
                     modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
                 ) {
                     Text(
