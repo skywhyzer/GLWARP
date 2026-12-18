@@ -83,7 +83,7 @@ fun GeneratorScreen(
             GeneratorCard(
                 icon = Icons.Rounded.Shield,
                 title = "AmneziaWG",
-                badge = "AWG 2.0",
+                badge = if (settings.isAwg3Enabled) "AWG 3.1" else "AWG 2.0",
                 onHelpClick = { onShowHelp(GlwarpHelpTopics.generatorOverview) },
                 onSettingsClick = { onOpenSettingsFor(SettingsSection.AWG) }
             ) {
@@ -227,6 +227,7 @@ private fun ProfileSummaryCard(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                SummaryChip(text = "Протокол: ${settings.awg3Mode.label}")
                 SummaryChip(text = serverText)
                 SummaryChip(text = "DNS: ${settings.dns.label}")
                 SummaryChip(text = "Мусор: ${settings.junkPreset.label}")

@@ -15,6 +15,7 @@ object AwgConfigSanitizer {
     )
 
     private val AWG3_INTERFACE_KEYS = setOf(
+        "headerprotectionkey",
         "contentpaddingaddition",
         "rekeyaftertime",
         "rekeytimeout",
@@ -26,21 +27,18 @@ object AwgConfigSanitizer {
     )
 
     fun sanitizeForAwg2Backend(rawConfig: String): SanitizeResult {
-        val lineSeparator = if (rawConfig.contains("\r\n")) "\r\n" else "\n"
-        val lines = rawConfig.split("\n").map { it.removeSuffix("\r") }
-        val keptLines = ArrayList<String>(lines.size)
+        // Native :tunnel module supports full AmneziaWG 3.1 parameters directly.
+        return SanitizeResult(sanitizedConfig = rawConfig, strippedAwg3Keys = false)
+    }
 
+    fun hasAwg3Parameters(rawConfig: String): Boolean {
         var inInterfaceSection = false
-        var stripped = false
-
-        for (line in lines) {
-            val trimmed = line.trim()
+        for (rawLine in rawConfig.lineSequence()) {
+            val trimmed = rawLine.trim()
             if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
                 inInterfaceSection = trimmed.equals("[Interface]", ignoreCase = true)
-                keptLines.add(line)
                 continue
             }
-
             if (inInterfaceSection &&
                 trimmed.isNotEmpty() &&
                 !trimmed.startsWith("#") &&
@@ -49,24 +47,14 @@ object AwgConfigSanitizer {
                 val eqIndex = trimmed.indexOf('=')
                 if (eqIndex > 0) {
                     val key = trimmed.substring(0, eqIndex).trim().lowercase()
-                    if (key in AWG3_INTERFACE_KEYS) {
-                        stripped = true
-                        continue
+                    val value = trimmed.substring(eqIndex + 1).trim()
+                    if (key in AWG3_INTERFACE_KEYS && value.isNotEmpty()) {
+                        return true
                     }
                 }
             }
-
-            keptLines.add(line)
         }
-
-        if (!stripped) {
-            return SanitizeResult(sanitizedConfig = rawConfig, strippedAwg3Keys = false)
-        }
-
-        return SanitizeResult(
-            sanitizedConfig = keptLines.joinToString(lineSeparator),
-            strippedAwg3Keys = true
-        )
+        return false
     }
 
     fun applyAppSplitTunneling(
@@ -80,6 +68,10 @@ object AwgConfigSanitizer {
             .map { it.trim() }
             .filter { it.isNotBlank() }
             .toSortedSet()
+
+        require(!(mode == AppSplitMode.INCLUDE && cleanPackages.isEmpty())) {
+            "В режиме «Только выбранные» нужно выбрать хотя бы одно приложение"
+        }
 
         val splitLine = when {
             mode == AppSplitMode.EXCLUDE && cleanPackages.isNotEmpty() ->

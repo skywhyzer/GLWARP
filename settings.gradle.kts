@@ -14,4 +14,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "GLWARP"
-include(":app")
+include(":app", ":tunnel")

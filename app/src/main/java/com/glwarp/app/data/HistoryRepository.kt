@@ -1,6 +1,7 @@
 package com.glwarp.app.data
 
 import android.content.Context
+import com.glwarp.app.core.QuicMaskGenerator
 import com.glwarp.app.model.GeneratedConfig
 import com.glwarp.app.model.GeneratorTarget
 import kotlinx.coroutines.CompletableDeferred
@@ -14,13 +15,21 @@ import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 
 /**
  * Persists up to [MAX_ENTRIES] newest [GeneratedConfig] entries in internal storage.
  */
-class HistoryRepository(context: Context) {
+class HistoryRepository internal constructor(
+    private val historyFile: File
+) {
 
-    private val historyFile = File(context.applicationContext.filesDir, FILE_NAME)
+    constructor(context: Context) : this(File(context.applicationContext.filesDir, FILE_NAME))
+
     private val lock = Any()
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
     private val initialLoadDeferred = CompletableDeferred<Unit>()
@@ -58,6 +67,13 @@ class HistoryRepository(context: Context) {
 
     suspend fun awaitLoaded() {
         initialLoadDeferred.await()
+    }
+
+    internal suspend fun awaitIdleForTest() {
+        initialLoadDeferred.await()
+        val barrier = CompletableDeferred<Unit>()
+        ioScope.launch { barrier.complete(Unit) }
+        barrier.await()
     }
 
     fun add(config: GeneratedConfig) {
@@ -114,18 +130,49 @@ class HistoryRepository(context: Context) {
                 }
             }
         } catch (_: Exception) {
+            runCatching {
+                val backupFile = File(historyFile.parentFile, "${historyFile.name}.bak")
+                historyFile.copyTo(backupFile, overwrite = true)
+            }
             emptyList()
         }
     }
 
     private fun save(entries: List<GeneratedConfig>) {
+        val tempFile = File(historyFile.parentFile, "${historyFile.name}.tmp")
         try {
             historyFile.parentFile?.mkdirs()
             val array = JSONArray().apply {
                 entries.take(MAX_ENTRIES).forEach { put(toJson(it)) }
             }
-            historyFile.writeText(array.toString(), Charsets.UTF_8)
+            val bytes = array.toString().toByteArray(Charsets.UTF_8)
+            FileOutputStream(tempFile).use { fos ->
+                fos.write(bytes)
+                fos.flush()
+                runCatching { fos.fd.sync() }
+            }
+            try {
+                Files.move(
+                    tempFile.toPath(),
+                    historyFile.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE
+                )
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(
+                    tempFile.toPath(),
+                    historyFile.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING
+                )
+            } catch (_: IOException) {
+                Files.move(
+                    tempFile.toPath(),
+                    historyFile.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING
+                )
+            }
         } catch (_: Exception) {
+            runCatching { tempFile.delete() }
             // Keep in-memory state consistent even if disk write fails.
         }
     }
@@ -150,7 +197,7 @@ class HistoryRepository(context: Context) {
             obj.optString("usedSniDomain").takeIf { it.isNotBlank() && it != "null" }
         } else {
             null
-        }
+        } ?: QuicMaskGenerator.extractSniFromConfig(content)
         return GeneratedConfig(
             id = id,
             fileName = fileName,

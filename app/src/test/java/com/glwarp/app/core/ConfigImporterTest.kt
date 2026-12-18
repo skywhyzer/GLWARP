@@ -164,4 +164,51 @@ class ConfigImporterTest {
         val onlySymbols = ConfigImporter.importFromRaw(validConf, preferredFileName = "___...___").getOrThrow()
         assertTrue(onlySymbols.fileName.matches(Regex("imported_\\d{4}\\.conf")))
     }
+
+    @Test
+    fun `imports conf with leading UTF-8 BOM`() {
+        val rawWithBom = "\uFEFF" + """
+            [Interface]
+            PrivateKey = cGFzc3dvcmQxMjM0NTY3ODkwMTIzNDU2Nzg5MDEyMzQ=
+            Address = 172.16.0.2/32
+
+            [Peer]
+            PublicKey = bm90YXJlYWxrZXkxMjM0NTY3ODkwMTIzNDU2Nzg5MDEyMzQ=
+            Endpoint = 162.159.192.1:2408
+        """.trimIndent()
+
+        val result = ConfigImporter.importFromRaw(rawWithBom, preferredFileName = "bom.conf")
+        assertTrue(result.isSuccess)
+        assertTrue(result.getOrThrow().content.startsWith("[Interface]"))
+    }
+
+    @Test
+    fun `imports AWG 3_1 conf with HeaderProtectionKey and RandomTrailers`() {
+        val raw = """
+            [Interface]
+            PrivateKey = cGFzc3dvcmQxMjM0NTY3ODkwMTIzNDU2Nzg5MDEyMzQ=
+            Address = 172.16.0.2/32
+            DNS = 1.1.1.1
+            S1 = 15
+            S2 = 25
+            S3 = 12
+            S4 = 20
+            HeaderProtectionKey = bm90YXJlYWxrZXkxMjM0NTY3ODkwMTIzNDU2Nzg5MDEyMzQ=
+            ContentPaddingAddition = 27-97
+            RekeyAfterTime = 110-140
+            RandomTrailers = 1
+            DisableCookies = 1
+
+            [Peer]
+            PublicKey = bm90YXJlYWxrZXkxMjM0NTY3ODkwMTIzNDU2Nzg5MDEyMzQ=
+            Endpoint = 162.159.192.1:2408
+        """.trimIndent()
+
+        val result = ConfigImporter.importFromRaw(raw, preferredFileName = "my_awg31.conf")
+        assertTrue(result.isSuccess)
+        val config = result.getOrThrow()
+        assertTrue(config.summary.contains("AWG 3.1"))
+        assertTrue(config.content.contains("HeaderProtectionKey = "))
+        assertTrue(config.content.contains("RandomTrailers = 1"))
+    }
 }

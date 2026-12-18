@@ -1,5 +1,6 @@
 package com.glwarp.app.data
 
+import com.glwarp.app.model.NetworkBucket
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -162,5 +163,48 @@ class EndpointStatsRepositoryTest {
         val reloaded = EndpointStatsRepository(file) { now }
         reloaded.awaitLoaded()
         assertEquals(EndpointStatsRepository.MAX_ENTRIES, reloaded.stats.value.size)
+    }
+
+    @Test
+    fun `mobile and wifi buckets stay isolated, recordFailedSni applies cooldown, and legacy lastSuccessfulSni does not leak to mobile`() = runTest {
+        var now = 10_000L
+        val file = File(tempFolder.root, "endpoint_stats.json")
+        file.writeText(
+            """{"lastSuccessfulSni":"cdnjs.cloudflare.com","endpoints":[{"endpoint":"188.114.97.8:1180","successCount":3,"failureCount":0,"lastSuccessMillis":5000,"lastFailureMillis":0,"avgHandshakeLatencyMs":1200}]}"""
+        )
+
+        val repo = EndpointStatsRepository(file) { now }
+        repo.awaitLoaded()
+
+        // Legacy lastSuccessfulSni stays in OTHER only and never pollutes MOBILE or WIFI.
+        assertEquals("cdnjs.cloudflare.com", repo.snapshot(NetworkBucket.OTHER).preferredSni)
+        assertNull(repo.snapshot(NetworkBucket.MOBILE).preferredSni)
+        assertNull(repo.snapshot(NetworkBucket.WIFI).preferredSni)
+
+        repo.recordSuccessfulSni("dnevnik.ru", NetworkBucket.MOBILE)
+        repo.recordSuccessfulSni("about.gitlab.com", NetworkBucket.WIFI)
+        repo.recordSuccess("188.114.97.8:1180", 900L, NetworkBucket.MOBILE)
+        repo.recordSuccess("162.159.192.1:2408", 400L, NetworkBucket.WIFI)
+
+        assertEquals("dnevnik.ru", repo.snapshot(NetworkBucket.MOBILE).preferredSni)
+        assertEquals("about.gitlab.com", repo.snapshot(NetworkBucket.WIFI).preferredSni)
+
+        // Failed SNI clears preferredSni for that bucket and stays in cooldown for 30 minutes.
+        repo.recordFailedSni("dnevnik.ru", NetworkBucket.MOBILE)
+        val mobileAfterFail = repo.snapshot(NetworkBucket.MOBILE)
+        assertNull(mobileAfterFail.preferredSni)
+        assertTrue("dnevnik.ru" in mobileAfterFail.recentlyFailedSni)
+        assertEquals("about.gitlab.com", repo.snapshot(NetworkBucket.WIFI).preferredSni)
+
+        repo.awaitIdleForTest()
+        val reloaded = EndpointStatsRepository(file) { now }
+        reloaded.awaitLoaded()
+        assertNull(reloaded.snapshot(NetworkBucket.MOBILE).preferredSni)
+        assertTrue("dnevnik.ru" in reloaded.snapshot(NetworkBucket.MOBILE).recentlyFailedSni)
+        assertEquals("about.gitlab.com", reloaded.snapshot(NetworkBucket.WIFI).preferredSni)
+
+        // Cooldown expires after 30 minutes.
+        now += EndpointStatsRepository.RECENT_FAILURE_COOLDOWN_MS + 1L
+        assertFalse("dnevnik.ru" in reloaded.snapshot(NetworkBucket.MOBILE).recentlyFailedSni)
     }
 }

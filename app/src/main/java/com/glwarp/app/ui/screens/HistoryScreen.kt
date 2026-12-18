@@ -27,7 +27,9 @@ import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.UploadFile
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -40,7 +42,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
@@ -50,6 +55,7 @@ import androidx.compose.ui.unit.dp
 import com.glwarp.app.model.GeneratedConfig
 import com.glwarp.app.model.WarpKeySource
 import com.glwarp.app.model.extractEndpoint
+import com.glwarp.app.model.resolveSniDomain
 import com.glwarp.app.ui.components.GlwarpHelpTopics
 import com.glwarp.app.ui.components.HelpIconButton
 import com.glwarp.app.ui.components.HelpTopic
@@ -81,6 +87,8 @@ fun HistoryScreen(
     val dateFormatter = remember {
         SimpleDateFormat("dd.MM.yyyy HH:mm", Locale.getDefault())
     }
+    var pendingDeleteConfig by remember { mutableStateOf<GeneratedConfig?>(null) }
+    var showClearAllDialog by remember { mutableStateOf(false) }
 
     Column(modifier = modifier.fillMaxSize()) {
         Column(
@@ -160,7 +168,7 @@ fun HistoryScreen(
 
             if (history.isNotEmpty()) {
                 TextButton(
-                    onClick = onClearAll,
+                    onClick = { showClearAllDialog = true },
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
                 ) {
                     Icon(
@@ -275,11 +283,67 @@ fun HistoryScreen(
                         onConnectClick = { onConnectClick(config) },
                         onShare = { onShareItem(config) },
                         onCopy = { onCopyItem(config) },
-                        onDelete = { onDeleteItem(config.id) }
+                        onDelete = { pendingDeleteConfig = config }
                     )
                 }
             }
         }
+    }
+
+    pendingDeleteConfig?.let { configToDelete ->
+        AlertDialog(
+            onDismissRequest = { pendingDeleteConfig = null },
+            title = { Text("Удалить профиль?") },
+            text = {
+                Text("Профиль «${configToDelete.fileName}» и его ключи будут удалены без возможности восстановления.")
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        onDeleteItem(configToDelete.id)
+                        pendingDeleteConfig = null
+                    }
+                ) {
+                    Text(
+                        text = "Удалить",
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteConfig = null }) {
+                    Text("Отмена")
+                }
+            }
+        )
+    }
+
+    if (showClearAllDialog) {
+        AlertDialog(
+            onDismissRequest = { showClearAllDialog = false },
+            title = { Text("Очистить все конфиги?") },
+            text = {
+                Text("Все сохранённые профили (${history.size}) и их приватные ключи будут удалены с устройства.")
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        onClearAll()
+                        showClearAllDialog = false
+                    }
+                ) {
+                    Text(
+                        text = "Очистить",
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearAllDialog = false }) {
+                    Text("Отмена")
+                }
+            }
+        )
     }
 }
 
@@ -378,6 +442,7 @@ private fun HistoryItemCard(
     onDelete: () -> Unit
 ) {
     val endpoint = remember(config.id) { config.extractEndpoint() }
+    val sni = remember(config.id, config.usedSniDomain, config.content) { config.resolveSniDomain() }
 
     ElevatedCard(
         modifier = Modifier
@@ -468,6 +533,16 @@ private fun HistoryItemCard(
                     style = MaterialTheme.typography.bodySmall,
                     fontWeight = FontWeight.Medium,
                     color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            if (!sni.isNullOrBlank()) {
+                Text(
+                    text = "Маскировка (SNI): $sni",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )

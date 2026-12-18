@@ -418,4 +418,124 @@ object QuicMaskGenerator {
         }
         cutSettings[0] += packetLength - payloadLength - 16
     }
+
+    private val I1_HEX_TAG_REGEX = Regex("<b\\s+0x([0-9a-fA-F]+)>", RegexOption.IGNORE_CASE)
+    private val I1_LINE_REGEX = Regex("(?im)^\\s*I1\\s*=\\s*([^\\r\\n]+)")
+    private val SNI_DOMAIN_REGEX = Regex("^[a-zA-Z0-9.-]+$")
+
+    /**
+     * Extracts and decrypts the TLS SNI domain from an AmneziaWG `I1` line or `<b 0x...>` QUIC
+     * Initial tag, returning `null` if the payload is not a valid QUIC v1 Initial packet.
+     */
+    fun extractSniFromI1(i1Text: String): String? = runCatching {
+        val hex = I1_HEX_TAG_REGEX.find(i1Text)?.groupValues?.getOrNull(1) ?: return@runCatching null
+        if (hex.length % 2 != 0 || hex.length < 72) return@runCatching null
+
+        val data = ByteArray(hex.length / 2) { i ->
+            val hi = Character.digit(hex[i * 2], 16)
+            val lo = Character.digit(hex[i * 2 + 1], 16)
+            if (hi < 0 || lo < 0) return@runCatching null
+            ((hi shl 4) or lo).toByte()
+        }
+
+        // Long header + Initial packet type (0xC0 mask) and QUIC v1 version (0x00000001).
+        if (data.size < 36) return@runCatching null
+        if ((data[0].toInt() and 0xC0) != 0xC0) return@runCatching null
+        if (data[1] != 0.toByte() || data[2] != 0.toByte() || data[3] != 0.toByte() || data[4] != 1.toByte()) {
+            return@runCatching null
+        }
+
+        val dcidLen = data[5].toInt() and 0xFF
+        var off = 6
+        if (off + dcidLen >= data.size) return@runCatching null
+        val dcid = data.copyOfRange(off, off + dcidLen)
+        off += dcidLen
+
+        if (off >= data.size) return@runCatching null
+        val scidLen = data[off].toInt() and 0xFF
+        off += 1 + scidLen
+        if (off >= data.size) return@runCatching null
+
+        val tokLen = readQuicVarint(data, off) ?: return@runCatching null
+        off += tokLen.second + tokLen.first
+        if (off >= data.size) return@runCatching null
+
+        val lenVarint = readQuicVarint(data, off) ?: return@runCatching null
+        off += lenVarint.second
+
+        val pknOff = off
+        if (pknOff + 20 > data.size) return@runCatching null
+
+        val initSecret = quicHmac(INITIAL_SALT, dcid)
+        val clientSecret = quicDeriveSecret(initSecret, 32, "client in")
+        val quicKey = quicDeriveSecret(clientSecret, 16, "quic key")
+        val quicIv = quicDeriveSecret(clientSecret, 12, "quic iv")
+        val quicHp = quicDeriveSecret(clientSecret, 16, "quic hp")
+
+        val sample = data.copyOfRange(pknOff + 4, pknOff + 20)
+        val mask = quicDeriveHpMask(quicHp, sample)
+        data[0] = (data[0].toInt() xor (mask[0].toInt() and 0x0F)).toByte()
+        val pknLen = (data[0].toInt() and 0x03) + 1
+        if (pknLen !in 1..4 || pknOff + pknLen + 16 > data.size) return@runCatching null
+
+        for (i in 0 until pknLen) {
+            data[pknOff + i] = (data[pknOff + i].toInt() xor (mask[1 + i].toInt() and 0xFF)).toByte()
+        }
+
+        val pkn = data.copyOfRange(pknOff, pknOff + pknLen)
+        quicXorBuffer(quicIv, pkn, 12 - pknLen, 0, pknLen)
+
+        val aad = data.copyOfRange(0, pknOff + pknLen)
+        val ciphertext = data.copyOfRange(pknOff + pknLen, data.size)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(quicKey, "AES"), GCMParameterSpec(128, quicIv))
+        cipher.updateAAD(aad)
+        val plaintext = cipher.doFinal(ciphertext)
+
+        extractSniFromDecryptedFrames(plaintext)
+    }.getOrNull()
+
+    /**
+     * Finds the `I1` line in [configContent] and decrypts its embedded QUIC SNI domain, if present.
+     */
+    fun extractSniFromConfig(configContent: String): String? {
+        val match = I1_LINE_REGEX.find(configContent) ?: return null
+        return extractSniFromI1(match.groupValues[1])
+    }
+
+    private fun readQuicVarint(data: ByteArray, offset: Int): Pair<Int, Int>? {
+        if (offset >= data.size) return null
+        val first = data[offset].toInt() and 0xFF
+        val len = 1 shl (first ushr 6)
+        if (offset + len > data.size) return null
+        var value = (first and 0x3F).toLong()
+        for (i in 1 until len) {
+            value = (value shl 8) or (data[offset + i].toInt() and 0xFF).toLong()
+        }
+        if (value > Int.MAX_VALUE) return null
+        return value.toInt() to len
+    }
+
+    private fun extractSniFromDecryptedFrames(plaintext: ByteArray): String? {
+        if (plaintext.size < 10) return null
+        for (i in 0..(plaintext.size - 10)) {
+            if (plaintext[i] != 0.toByte() || plaintext[i + 1] != 0.toByte()) continue
+            val extLen = ((plaintext[i + 2].toInt() and 0xFF) shl 8) or (plaintext[i + 3].toInt() and 0xFF)
+            val listLen = ((plaintext[i + 4].toInt() and 0xFF) shl 8) or (plaintext[i + 5].toInt() and 0xFF)
+            if (extLen < 5 || listLen != extLen - 2) continue
+            if (plaintext[i + 6] != 0.toByte()) continue
+            val nameLen = ((plaintext[i + 7].toInt() and 0xFF) shl 8) or (plaintext[i + 8].toInt() and 0xFF)
+            if (nameLen !in 3..253 || nameLen != listLen - 3) continue
+            if (i + 9 + nameLen > plaintext.size) continue
+            val candidate = String(plaintext, i + 9, nameLen, StandardCharsets.US_ASCII)
+            if (candidate.contains('.') &&
+                !candidate.startsWith('.') &&
+                !candidate.endsWith('.') &&
+                SNI_DOMAIN_REGEX.matches(candidate)
+            ) {
+                return candidate
+            }
+        }
+        return null
+    }
 }

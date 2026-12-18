@@ -44,6 +44,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -70,6 +71,8 @@ import com.glwarp.app.ui.screens.SettingsScreen
 import com.glwarp.app.viewmodel.GlwarpUiState
 import com.glwarp.app.viewmodel.GlwarpViewModel
 import com.glwarp.app.viewmodel.UiEvent
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 
 private const val WARP_BOT_URL = "https://t.me/warp_generator_bot?start=user_cabinet"
 
@@ -89,6 +92,11 @@ fun GlwarpApp(
 ) {
     val snackbarHostState = remember { SnackbarHostState() }
     var lastSnackbarIsError by remember { mutableStateOf(false) }
+    val sheetSnackbarHostState = remember { SnackbarHostState() }
+    var sheetSnackbarIsError by remember { mutableStateOf(false) }
+    val snackbarScope = rememberCoroutineScope()
+    var snackbarJob by remember { mutableStateOf<Job?>(null) }
+    var sheetSnackbarJob by remember { mutableStateOf<Job?>(null) }
     var activeHelpTopic by remember { mutableStateOf<HelpTopic?>(null) }
     var showImportSheet by remember { mutableStateOf(false) }
     var showProjectsSheet by remember { mutableStateOf(false) }
@@ -98,16 +106,39 @@ fun GlwarpApp(
     val isLoadingApps by viewModel.isLoadingApps.collectAsState()
     val autoPortPickerState by viewModel.autoPortPickerState.collectAsState()
 
+    LaunchedEffect(uiState.activeResult == null) {
+        if (uiState.activeResult == null) {
+            sheetSnackbarJob?.cancel()
+            sheetSnackbarHostState.currentSnackbarData?.dismiss()
+        }
+    }
+
     LaunchedEffect(viewModel) {
         viewModel.events.collect { event ->
             when (event) {
                 is UiEvent.ShowSnackbar -> {
-                    lastSnackbarIsError = event.isError
-                    snackbarHostState.currentSnackbarData?.dismiss()
-                    snackbarHostState.showSnackbar(
-                        message = event.message,
-                        duration = SnackbarDuration.Short
-                    )
+                    val showInResultSheet = viewModel.uiState.value.activeResult != null
+                    if (showInResultSheet) {
+                        sheetSnackbarJob?.cancel()
+                        sheetSnackbarIsError = event.isError
+                        sheetSnackbarHostState.currentSnackbarData?.dismiss()
+                        sheetSnackbarJob = snackbarScope.launch {
+                            sheetSnackbarHostState.showSnackbar(
+                                message = event.message,
+                                duration = SnackbarDuration.Short
+                            )
+                        }
+                    } else {
+                        snackbarJob?.cancel()
+                        lastSnackbarIsError = event.isError
+                        snackbarHostState.currentSnackbarData?.dismiss()
+                        snackbarJob = snackbarScope.launch {
+                            snackbarHostState.showSnackbar(
+                                message = event.message,
+                                duration = SnackbarDuration.Short
+                            )
+                        }
+                    }
                 }
 
                 is UiEvent.RequestVpnPermission -> {
@@ -148,6 +179,13 @@ fun GlwarpApp(
         {
             onEnsureNotificationPermission()
             viewModel.onRerollEndpointAndReconnect()
+        }
+    }
+
+    val handleRerollSni = remember(viewModel) {
+        {
+            onEnsureNotificationPermission()
+            viewModel.onRerollSniAndReconnect()
         }
     }
 
@@ -221,7 +259,7 @@ fun GlwarpApp(
                                     }
                                 } else {
                                     Text(
-                                        text = "AWG + WARP",
+                                        text = "AWG 3.1 + WARP",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
@@ -353,6 +391,7 @@ fun GlwarpApp(
                 onSelectConfig = viewModel::onSelectConfig,
                 onConnectConfig = handleConnectConfig,
                 onRerollEndpoint = handleRerollEndpoint,
+                onRerollSni = handleRerollSni,
                 onCycleJunk = handleCycleJunk,
                 onAutoPickPort = handleAutoPickPort,
                 onCancelAutoPickPort = viewModel::onCancelAutoPortPicker,
@@ -408,6 +447,9 @@ fun GlwarpApp(
                 onServerSelected = viewModel::onServerSelected,
                 onJunkPresetSelected = viewModel::onJunkPresetSelected,
                 onCustomJunkChanged = viewModel::onCustomJunkChanged,
+                onAwg3ModeSelected = viewModel::onAwg3ModeSelected,
+                onCustomAwg3Changed = viewModel::onCustomAwg3Changed,
+                onCustomDisableCookiesToggled = viewModel::onCustomDisableCookiesToggled,
                 onExcludeLanToggled = viewModel::onExcludeLanToggled,
                 onSiteToggled = viewModel::onSiteToggled,
                 onOpenAppSplitTunnel = { viewModel.navigateTo(AppRoute.APP_SPLIT_TUNNEL) },
@@ -422,6 +464,12 @@ fun GlwarpApp(
                 onThemeModeChanged = viewModel::onThemeModeChanged,
                 onDynamicColorToggled = viewModel::onDynamicColorToggled,
                 onResetSettings = viewModel::onResetSettings,
+                onOpenUrlFailed = {
+                    viewModel.notifyMessage(
+                        "Не удалось открыть ссылку: нет подходящего приложения",
+                        isError = true
+                    )
+                },
                 onShowHelp = { activeHelpTopic = it },
                 modifier = contentModifier
             )
@@ -436,6 +484,7 @@ fun GlwarpApp(
                     onCopyText("GLWARP Диагностика", txt, "Отчёт диагностики скопирован")
                 },
                 onRerollEndpoint = handleRerollEndpoint,
+                onRerollSni = handleRerollSni,
                 onCycleJunk = handleCycleJunk,
                 onAutoPickPort = handleAutoPickPort,
                 onCancelAutoPickPort = viewModel::onCancelAutoPortPicker,
@@ -467,7 +516,13 @@ fun GlwarpApp(
     if (uiState.pendingWarningTarget != null) {
         ServerWarningDialog(
             onConfirm = viewModel::onConfirmServerWarning,
-            onDismiss = viewModel::onDismissServerWarning
+            onDismiss = viewModel::onDismissServerWarning,
+            onOpenUrlFailed = {
+                viewModel.notifyMessage(
+                    "Не удалось открыть ссылку: нет подходящего приложения",
+                    isError = true
+                )
+            }
         )
     }
 
@@ -477,6 +532,8 @@ fun GlwarpApp(
             isConnectedToThis = isVpnConnected && uiState.vpnStatus.activeConfig?.id == config.id,
             isVpnTransitioning = isVpnTransitioning,
             isDisconnecting = uiState.vpnStatus.state == VpnConnectionState.DISCONNECTING,
+            snackbarHostState = sheetSnackbarHostState,
+            isSnackbarError = sheetSnackbarIsError,
             onDismiss = viewModel::onDismissResult,
             onConnectClick = handleConnectConfig,
             onShare = onShareConfig,
@@ -495,7 +552,13 @@ fun GlwarpApp(
 
     if (showProjectsSheet) {
         ProjectsBottomSheet(
-            onDismiss = { showProjectsSheet = false }
+            onDismiss = { showProjectsSheet = false },
+            onOpenUrlFailed = {
+                viewModel.notifyMessage(
+                    "Не удалось открыть ссылку: нет подходящего приложения",
+                    isError = true
+                )
+            }
         )
     }
 
@@ -506,7 +569,7 @@ fun GlwarpApp(
                 showImportSheet = false
                 onPickConfigFile()
             },
-            onImportText = { raw, name -> viewModel.onImportConfig(raw, name) }
+            onImportText = { raw, name -> viewModel.onImportConfig(raw, name, notifyError = false) }
         )
     }
 }
@@ -514,7 +577,8 @@ fun GlwarpApp(
 @Composable
 private fun ServerWarningDialog(
     onConfirm: () -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    onOpenUrlFailed: () -> Unit
 ) {
     val uriHandler = LocalUriHandler.current
 
@@ -538,7 +602,10 @@ private fun ServerWarningDialog(
                 )
                 Spacer(modifier = Modifier.size(10.dp))
                 TextButton(
-                    onClick = { uriHandler.openUri(WARP_BOT_URL) }
+                    onClick = {
+                        runCatching { uriHandler.openUri(WARP_BOT_URL) }
+                            .onFailure { onOpenUrlFailed() }
+                    }
                 ) {
                     Icon(
                         imageVector = Icons.AutoMirrored.Rounded.OpenInNew,

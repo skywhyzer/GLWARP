@@ -128,4 +128,34 @@ class QuicMaskGeneratorTest {
             pool.shutdownNow()
         }
     }
+
+    @Test
+    fun `extractSniFromI1 round-trips generated packets across all levels and decodes real phone configs`() {
+        for (level in 0..4) {
+            val line = QuicMaskGenerator.generateI1Line("dnevnik.ru", level = level)
+            assertEquals("dnevnik.ru", QuicMaskGenerator.extractSniFromI1(line))
+        }
+
+        val v297Hex = "I1 = <b 0xcf000000010160000031c590d54766108209719c4f08a1bbdf5099956cb0caa7e57d26a29929bf37bfcdf5dbc1be9c4e35be4b4e9f1a9f9480723a>"
+        val v299Hex = "I1 = <b 0xca0000000101c000003bf557703bf3ce291074f9e6094ea97842f8172724324b811fcb9b40507c8b4fa22f8d0ced88fa4843963e0e4b9019091794c7d1ea416f2428ba97b9>"
+        assertEquals("dnevnik.ru", QuicMaskGenerator.extractSniFromI1(v297Hex))
+        assertEquals("cdnjs.cloudflare.com", QuicMaskGenerator.extractSniFromI1(v299Hex))
+
+        val conf = """
+            [Interface]
+            PrivateKey = test
+            $v297Hex
+            [Peer]
+            Endpoint = 188.114.97.8:1180
+        """.trimIndent()
+        assertEquals("dnevnik.ru", QuicMaskGenerator.extractSniFromConfig(conf))
+    }
+
+    @Test
+    fun `extractSniFromI1 decodes AWG_V1_I1 and returns null for non-QUIC I1 payloads`() {
+        assertEquals("ozon.ru", QuicMaskGenerator.extractSniFromI1(ConfigGenerator.AWG_V1_I1))
+        assertEquals(null, QuicMaskGenerator.extractSniFromI1(ConfigGenerator.AWG_V3_I1))
+        assertEquals(null, QuicMaskGenerator.extractSniFromI1("I1 = <r 32>"))
+        assertEquals(null, QuicMaskGenerator.extractSniFromI1("I1 = <b 0xdeadbeef>"))
+    }
 }

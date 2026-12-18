@@ -52,6 +52,7 @@ class DiagnosticsEngine(
                 DiagnosticCheckItem("mirrors", "Серверы ключей WARP", DiagnosticCheckStatus.PENDING, "Ожидание…"),
                 DiagnosticCheckItem("tunnel", "Туннель и Handshake", DiagnosticCheckStatus.PENDING, "Ожидание…"),
                 DiagnosticCheckItem("endpoint", "UDP-эндпоинт профиля", DiagnosticCheckStatus.PENDING, "Ожидание…"),
+                DiagnosticCheckItem("telegram", "Доступ к Telegram", DiagnosticCheckStatus.PENDING, "Ожидание…"),
                 DiagnosticCheckItem("exit", "Выходной IP и страна", DiagnosticCheckStatus.PENDING, "Ожидание…")
             )
 
@@ -100,6 +101,11 @@ class DiagnosticsEngine(
             val endpointCheck = checkUdpEndpoint(endpointToCheck)
             updateCheck("endpoint", endpointCheck.first, endpointCheck.second)
 
+            // 5a. Telegram DC TCP reachability check
+            updateCheck("telegram", DiagnosticCheckStatus.RUNNING, "Проверка серверов Telegram (DC2 / DC5)…")
+            val telegramCheck = checkTelegramServers()
+            updateCheck("telegram", telegramCheck.first, telegramCheck.second)
+
             // 6. Cloudflare trace (exit IP + country + WARP status)
             updateCheck("exit", DiagnosticCheckStatus.RUNNING, "Запрос Cloudflare trace…")
             val exitTrace = checkCloudflareTrace(runClient)
@@ -122,6 +128,85 @@ class DiagnosticsEngine(
             completed
         } finally {
             runCatching { runClient.connectionPool.evictAll() }
+        }
+    }
+
+    data class TunnelTrafficCheckResult(
+        val httpsOk: Boolean,
+        val telegramOk: Boolean,
+        val warpActive: Boolean
+    ) {
+        val isFullyWorking: Boolean get() = httpsOk && telegramOk
+    }
+
+    /**
+     * Runs a fast concurrent liveness check through the active tunnel: HTTPS Cloudflare trace
+     * (`1.1.1.1/cdn-cgi/trace`) and TCP reachability to Telegram DC2/DC5 on port 443.
+     */
+    suspend fun verifyTunnelTraffic(): TunnelTrafficCheckResult = withContext(Dispatchers.IO) {
+        val client = clientFactory().newBuilder()
+            .connectTimeout(TRAFFIC_CHECK_TIMEOUT_SEC, TimeUnit.SECONDS)
+            .readTimeout(TRAFFIC_CHECK_TIMEOUT_SEC, TimeUnit.SECONDS)
+            .callTimeout(TRAFFIC_CHECK_CALL_TIMEOUT_SEC, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(false)
+            .build()
+        try {
+            coroutineScope {
+                val httpsDeferred = async { probeCloudflareHttps(client) }
+                val tgDeferred = async { probeTelegramReachability() }
+                val (httpsOk, warpActive) = httpsDeferred.await()
+                val telegramOk = tgDeferred.await()
+                TunnelTrafficCheckResult(
+                    httpsOk = httpsOk,
+                    telegramOk = telegramOk,
+                    warpActive = warpActive
+                )
+            }
+        } finally {
+            runCatching { client.connectionPool.evictAll() }
+        }
+    }
+
+    private fun probeCloudflareHttps(client: OkHttpClient): Pair<Boolean, Boolean> = runCatching {
+        val req = Request.Builder()
+            .url("https://1.1.1.1/cdn-cgi/trace")
+            .header("Cache-Control", "no-cache")
+            .header("Connection", "close")
+            .get()
+            .build()
+        client.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return@runCatching false to false
+            val body = resp.body?.string().orEmpty()
+            val warpLine = body.lineSequence()
+                .firstOrNull { it.startsWith("warp=", ignoreCase = true) }
+                ?.substringAfter('=')
+                ?.trim()
+                ?.lowercase(Locale.US)
+            true to (warpLine == "on" || warpLine == "plus")
+        }
+    }.getOrDefault(false to false)
+
+    private suspend fun probeTelegramReachability(): Boolean = coroutineScope {
+        val dc2 = async { tcpProbe(TELEGRAM_DC2_HOST, TELEGRAM_PORT, TELEGRAM_PROBE_TIMEOUT_MS) }
+        val dc5 = async { tcpProbe(TELEGRAM_DC5_HOST, TELEGRAM_PORT, TELEGRAM_PROBE_TIMEOUT_MS) }
+        dc2.await() || dc5.await()
+    }
+
+    private suspend fun checkTelegramServers(): Pair<DiagnosticCheckStatus, String> = coroutineScope {
+        val (dc2Ok, dc5Ok) = withContext(Dispatchers.IO) {
+            val dc2 = async { tcpProbe(TELEGRAM_DC2_HOST, TELEGRAM_PORT, TELEGRAM_PROBE_TIMEOUT_MS) }
+            val dc5 = async { tcpProbe(TELEGRAM_DC5_HOST, TELEGRAM_PORT, TELEGRAM_PROBE_TIMEOUT_MS) }
+            dc2.await() to dc5.await()
+        }
+        when {
+            dc2Ok && dc5Ok ->
+                DiagnosticCheckStatus.OK to "Серверы Telegram доступны (DC2 и DC5 отвечают)"
+            dc2Ok || dc5Ok -> {
+                val reachable = if (dc2Ok) "DC2 ($TELEGRAM_DC2_HOST)" else "DC5 ($TELEGRAM_DC5_HOST)"
+                DiagnosticCheckStatus.OK to "Telegram доступен (отвечает $reachable)"
+            }
+            else ->
+                DiagnosticCheckStatus.ERROR to "Серверы Telegram не отвечают — попробуйте «Сменить SNI» или «Автоподбор порта и SNI»"
         }
     }
 
@@ -340,6 +425,7 @@ class DiagnosticsEngine(
                 val port = trimmed.substringAfter("]:").toIntOrNull()
                 host to port
             }
+            !trimmed.startsWith("[") && trimmed.count { it == ':' } >= 2 -> trimmed to null
             trimmed.contains(":") -> {
                 val host = trimmed.substringBeforeLast(":")
                 val port = trimmed.substringAfterLast(":").toIntOrNull()
@@ -378,6 +464,12 @@ class DiagnosticsEngine(
 
     companion object {
         private const val WHITELIST_PROBE_TIMEOUT_MS = 2500
+        private const val TELEGRAM_DC2_HOST = "149.154.167.50"
+        private const val TELEGRAM_DC5_HOST = "91.108.56.130"
+        private const val TELEGRAM_PORT = 443
+        private const val TELEGRAM_PROBE_TIMEOUT_MS = 3000
+        private const val TRAFFIC_CHECK_TIMEOUT_SEC = 3L
+        private const val TRAFFIC_CHECK_CALL_TIMEOUT_SEC = 4L
 
         internal data class WhitelistProbeResult(
             val status: DiagnosticCheckStatus,
@@ -416,10 +508,15 @@ class DiagnosticsEngine(
                     suspected = false
                 )
             }
-            if (networkStatus == DiagnosticCheckStatus.ERROR) {
+            if (networkStatus != DiagnosticCheckStatus.OK) {
+                val detail = if (networkStatus == DiagnosticCheckStatus.ERROR) {
+                    "Нет активной сети — невозможно проверить режим белых списков"
+                } else {
+                    "Доступ в интернет не подтверждён (возможен Wi-Fi без интернета или captive-портал) — проверка БС пропущена"
+                }
                 return WhitelistProbeResult(
                     status = DiagnosticCheckStatus.WARNING,
-                    detail = "Нет активной сети — невозможно проверить режим белых списков",
+                    detail = detail,
                     suspected = false
                 )
             }
@@ -465,6 +562,7 @@ class DiagnosticsEngine(
             val errors = report.checks.count { it.status == DiagnosticCheckStatus.ERROR }
             val warnings = report.checks.count { it.status == DiagnosticCheckStatus.WARNING }
             val tunnelWarn = report.checks.firstOrNull { it.id == "tunnel" }?.status == DiagnosticCheckStatus.WARNING
+            val telegramErr = report.checks.firstOrNull { it.id == "telegram" }?.status == DiagnosticCheckStatus.ERROR
 
             return when {
                 errors == 0 && warnings == 0 -> {
@@ -475,9 +573,11 @@ class DiagnosticsEngine(
                     }
                 }
                 tunnelWarn && vpnStatus.state == VpnConnectionState.CONNECTED ->
-                    "Туннель не получает ответ" to "Нажмите «Сменить порт» или «Сменить мусор» — провайдер, вероятно, режет текущий UDP-порт или профиль обфускации."
+                    "Туннель не получает ответ" to "Нажмите «Сменить порт», «Сменить SNI» или «Сменить мусор» — провайдер, вероятно, режет текущий UDP-порт или профиль обфускации."
+                telegramErr && vpnStatus.state == VpnConnectionState.CONNECTED ->
+                    "Туннель поднят, но трафик/Telegram не проходит" to "Нажмите «Сменить SNI» или «Автоподбор порта и SNI» — оператор, вероятно, ограничивает текущую маскировку I1."
                 errors > 0 ->
-                    "Обнаружены проблемы ($errors)" to "Проверьте пункты с красным значком ниже и при активном VPN попробуйте сменить порт или мусор."
+                    "Обнаружены проблемы ($errors)" to "Проверьте пункты с красным значком ниже и при активном VPN попробуйте сменить порт, SNI или мусор."
                 else ->
                     "Есть замечания ($warnings)" to "Обратите внимание на пункты с жёлтым значком."
             }

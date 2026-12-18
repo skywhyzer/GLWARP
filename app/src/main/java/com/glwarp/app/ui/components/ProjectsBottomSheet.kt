@@ -56,7 +56,8 @@ private data class ProjectItem(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ProjectsBottomSheet(
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    onOpenUrlFailed: () -> Unit = {}
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val uriHandler = LocalUriHandler.current
@@ -65,6 +66,7 @@ fun ProjectsBottomSheet(
 
     val openUrl: (String) -> Unit = { url ->
         runCatching { uriHandler.openUri(url) }
+            .onFailure { onOpenUrlFailed() }
     }
 
     val projects = listOf(

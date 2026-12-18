@@ -10,6 +10,7 @@ import com.glwarp.app.core.AssetSplitTunnelRepository
 import com.glwarp.app.core.ConfigGenerator
 import com.glwarp.app.core.ConfigImporter
 import com.glwarp.app.core.DiagnosticsEngine
+import com.glwarp.app.core.NetworkBucketResolver
 import com.glwarp.app.core.QuicMaskGenerator
 import com.glwarp.app.core.RussianAppsCatalog
 import com.glwarp.app.core.WarpApiClient
@@ -21,6 +22,7 @@ import com.glwarp.app.model.AppRoute
 import com.glwarp.app.model.AppSplitMode
 import com.glwarp.app.model.AppThemeMode
 import com.glwarp.app.model.AutoPortPickerState
+import com.glwarp.app.model.Awg3Mode
 import com.glwarp.app.model.DiagnosticReport
 import com.glwarp.app.model.DnsOption
 import com.glwarp.app.model.GeneratedConfig
@@ -36,10 +38,12 @@ import com.glwarp.app.model.VpnStatus
 import com.glwarp.app.model.VpnTrafficStats
 import com.glwarp.app.model.WarpKeySource
 import com.glwarp.app.model.extractEndpoint
+import com.glwarp.app.model.resolveSniDomain
 import com.glwarp.app.vpn.GlwarpVpnManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -68,6 +72,7 @@ data class GlwarpUiState(
     val activeResult: GeneratedConfig? = null,
     val pendingWarningTarget: GeneratorTarget? = null,
     val customI1Preview: String = "",
+    val customI1PreviewDomain: String = "",
     val hasCachedKeys: Boolean = false,
     val cachedKeySource: WarpKeySource? = null,
     val backStack: List<AppRoute> = AppBackStack.INITIAL,
@@ -152,6 +157,7 @@ class GlwarpViewModel(
     private var i1PreviewJob: Job? = null
     private var vpnActionJob: Job? = null
     private var autoPortPickerJob: Job? = null
+    private var cancellingPickerJob: Job? = null
     private var diagnosticsJob: Job? = null
     private var loadAppsJob: Job? = null
     private var pendingQuickConnect: Boolean = false
@@ -232,6 +238,7 @@ class GlwarpViewModel(
             onDisconnectVpn()
             return
         }
+        if (!checkSplitTunnelReady()) return
         val permIntent = vpnManager.prepareVpnIntent(appContext)
         if (permIntent != null) {
             pendingQuickConnect = true
@@ -255,6 +262,7 @@ class GlwarpViewModel(
             onDisconnectVpn()
             return
         }
+        if (!checkSplitTunnelReady()) return
         val permIntent = vpnManager.prepareVpnIntent(appContext)
         if (permIntent != null) {
             pendingConnectConfig = config
@@ -294,8 +302,20 @@ class GlwarpViewModel(
 
     fun onDisconnectVpn() {
         cancelAutoPortPickerInternal(disconnectIfNoHandshake = false)
-        vpnActionJob?.cancel()
+        val prevPicker = autoPortPickerJob ?: cancellingPickerJob
+        val prevCancelling = cancellingPickerJob
+        val prevAction = vpnActionJob
+        autoPortPickerJob = null
+        cancellingPickerJob = null
+        prevPicker?.cancel()
+        prevCancelling?.cancel()
+        prevAction?.cancel()
         vpnActionJob = viewModelScope.launch {
+            prevPicker?.cancelAndJoin()
+            if (prevCancelling !== prevPicker) {
+                prevCancelling?.cancelAndJoin()
+            }
+            prevAction?.cancelAndJoin()
             withContext(Dispatchers.IO) {
                 vpnManager.disconnect()
             }
@@ -311,22 +331,30 @@ class GlwarpViewModel(
             onToggleQuickConnect()
             return
         }
+        if (!checkSplitTunnelReady()) return
+        val bucket = NetworkBucketResolver.currentBucket(appContext)
+        val statsSnapshot = vpnManager.vpnTrafficStats.value
         if (statusSnapshot.state != VpnConnectionState.DISCONNECTED &&
-            vpnManager.vpnTrafficStats.value.lastHandshakeMillis == 0L
+            (statsSnapshot.lastHandshakeMillis == 0L || statsSnapshot.rxBytes < VERIFIED_RX_BYTES_THRESHOLD)
         ) {
             val failedEndpoint = statusSnapshot.endpoint.ifBlank {
                 targetConfig.extractEndpoint().orEmpty()
             }
             if (failedEndpoint.isNotBlank()) {
-                endpointStatsRepo.recordFailure(failedEndpoint)
+                endpointStatsRepo.recordFailure(failedEndpoint, bucket)
             }
         }
         val settingsSnapshot = settingsRepo.settings.value
-        val rerolled = configGenerator.rerollEndpoint(
-            config = targetConfig,
-            settings = settingsSnapshot,
-            endpointMemory = endpointStatsRepo.snapshot()
-        )
+        val rerolled = runCatching {
+            configGenerator.rerollEndpoint(
+                config = targetConfig,
+                settings = settingsSnapshot,
+                endpointMemory = endpointStatsRepo.snapshot(bucket)
+            )
+        }.getOrElse { err ->
+            notifyMessage(err.localizedMessage ?: "Некорректный формат Endpoint", isError = true)
+            return
+        }
         val permIntent = vpnManager.prepareVpnIntent(appContext)
         if (permIntent != null) {
             pendingConnectConfig = rerolled
@@ -351,8 +379,52 @@ class GlwarpViewModel(
         )
     }
 
+    fun onRerollSniAndReconnect() {
+        cancelAutoPortPickerInternal(disconnectIfNoHandshake = false)
+        val statusSnapshot = vpnManager.vpnStatus.value
+        val targetConfig = statusSnapshot.activeConfig ?: _uiState.value.selectedAwgConfig
+        if (targetConfig == null || !targetConfig.target.supportsBuiltInVpn) {
+            onToggleQuickConnect()
+            return
+        }
+        if (!checkSplitTunnelReady()) return
+        val bucket = NetworkBucketResolver.currentBucket(appContext)
+        val currentSni = targetConfig.resolveSniDomain()
+        if (!currentSni.isNullOrBlank()) {
+            endpointStatsRepo.recordFailedSni(currentSni, bucket)
+        }
+        val rerolled = configGenerator.rerollSni(
+            config = targetConfig,
+            endpointMemory = endpointStatsRepo.snapshot(bucket),
+            excludeSni = setOfNotNull(currentSni)
+        )
+        val permIntent = vpnManager.prepareVpnIntent(appContext)
+        if (permIntent != null) {
+            pendingConnectConfig = rerolled
+            pendingQuickConnect = false
+            pendingForceGenerateNew = false
+            pendingAutoPortPicker = false
+            _events.tryEmit(UiEvent.RequestVpnPermission(permIntent))
+            return
+        }
+        settingsRepo.update { it.copy(selectedConfigId = rerolled.id) }
+        val sniLabel = rerolled.usedSniDomain
+        val successMsg = if (!sniLabel.isNullOrBlank()) {
+            "SNI обновлён: $sniLabel"
+        } else {
+            "SNI обновлён: ${rerolled.fileName}"
+        }
+        connectConfigInternal(
+            config = rerolled,
+            dismissActiveResult = false,
+            addToHistory = true,
+            customSuccessMessage = successMsg
+        )
+    }
+
     fun onCycleJunkAndReconnect() {
         cancelAutoPortPickerInternal(disconnectIfNoHandshake = false)
+        if (!checkSplitTunnelReady()) return
         val currentPreset = settingsRepo.settings.value.junkPreset
         val currentIndex = JUNK_CYCLE_ORDER.indexOf(currentPreset)
         val nextPreset = JUNK_CYCLE_ORDER[(currentIndex + 1) % JUNK_CYCLE_ORDER.size]
@@ -375,6 +447,7 @@ class GlwarpViewModel(
 
     fun onStartAutoPortPicker() {
         if (_autoPortPickerState.value.isRunning) return
+        if (!checkSplitTunnelReady()) return
         val permIntent = vpnManager.prepareVpnIntent(appContext)
         if (permIntent != null) {
             pendingAutoPortPicker = true
@@ -387,10 +460,21 @@ class GlwarpViewModel(
 
         val settingsSnapshot = settingsRepo.settings.value
         val customI1Override = buildCustomI1Override(settingsSnapshot)
-        vpnActionJob?.cancel()
-        autoPortPickerJob?.cancel()
+        val prevAction = vpnActionJob
+        val prevPicker = autoPortPickerJob ?: cancellingPickerJob
+        val prevCancelling = cancellingPickerJob
+        vpnActionJob = null
+        cancellingPickerJob = null
+        prevAction?.cancel()
+        prevPicker?.cancel()
+        prevCancelling?.cancel()
         autoPortPickerJob = viewModelScope.launch {
             try {
+                prevAction?.cancelAndJoin()
+                prevPicker?.cancelAndJoin()
+                if (prevCancelling !== prevPicker) {
+                    prevCancelling?.cancelAndJoin()
+                }
                 _autoPortPickerState.value = AutoPortPickerState(
                     isRunning = true,
                     currentStep = 0,
@@ -398,9 +482,14 @@ class GlwarpViewModel(
                     statusText = "Подготовка списка портов и подсетей…"
                 )
 
-                val (baseConfig, candidates) = withContext(Dispatchers.IO) {
+                val bucket = withContext(Dispatchers.IO) {
+                    NetworkBucketResolver.currentBucket(appContext)
+                }
+
+                val (baseConfig, candidatePairs) = withContext(Dispatchers.IO) {
                     historyRepo.awaitLoaded()
                     endpointStatsRepo.awaitLoaded()
+                    val endpointMemory = endpointStatsRepo.snapshot(bucket)
                     val existing = vpnManager.vpnStatus.value.activeConfig
                         ?: _uiState.value.selectedAwgConfig
                         ?: historyRepo.history.value.firstOrNull { it.target.supportsBuiltInVpn }
@@ -420,53 +509,96 @@ class GlwarpViewModel(
                             settings = settingsSnapshot,
                             creds = creds,
                             customI1Override = customI1Override,
-                            endpointMemory = endpointStatsRepo.snapshot()
+                            endpointMemory = endpointMemory,
+                            preferFreshSni = true
                         )
                         historyRepo.add(generated)
                         settingsRepo.update { it.copy(selectedConfigId = generated.id) }
                         generated
                     }
 
-                    val endpointMemory = endpointStatsRepo.snapshot()
-                    val list = configGenerator.generateCandidateEndpoints(
+                    val currentEndpoint = resolvedBase.extractEndpoint()
+                    val endpoints = configGenerator.generateCandidateEndpoints(
                         settings = settingsSnapshot,
                         count = AUTO_PICK_CANDIDATE_COUNT,
-                        currentEndpoint = resolvedBase.extractEndpoint(),
+                        currentEndpoint = currentEndpoint,
                         endpointMemory = endpointMemory
                     )
-                    resolvedBase to list
+                    val supportsQuicSni = resolvedBase.target == GeneratorTarget.AWG_V2 ||
+                        resolvedBase.target == GeneratorTarget.AWG_V4 ||
+                        resolvedBase.resolveSniDomain() != null
+                    val snis = if (supportsQuicSni) {
+                        configGenerator.generateCandidateSniDomains(
+                            currentSni = resolvedBase.resolveSniDomain(),
+                            endpointMemory = endpointMemory,
+                            count = AUTO_PICK_CANDIDATE_COUNT
+                        )
+                    } else {
+                        emptyList()
+                    }
+
+                    val pairs = buildList<Pair<String, String?>> {
+                        if (supportsQuicSni && currentEndpoint != null && snis.isNotEmpty()) {
+                            add(currentEndpoint to snis.first())
+                        }
+                        for ((idx, ep) in endpoints.withIndex()) {
+                            if (size >= AUTO_PICK_CANDIDATE_COUNT) break
+                            val sni = if (snis.isNotEmpty()) snis[idx % snis.size] else null
+                            add(ep to sni)
+                        }
+                    }
+                    resolvedBase to pairs
                 }
 
-                if (candidates.isEmpty()) {
+                if (candidatePairs.isEmpty()) {
                     _autoPortPickerState.value = AutoPortPickerState()
                     notifyMessage("Не удалось сформировать список кандидатов для автоподбора", isError = true)
                     return@launch
                 }
 
-                for ((index, candidate) in candidates.withIndex()) {
+                var partialFallbackConfig: GeneratedConfig? = null
+                var lastTriedConfig: GeneratedConfig? = null
+
+                for ((index, pair) in candidatePairs.withIndex()) {
+                    val (candidateEndpoint, candidateSni) = pair
+                    val label = if (!candidateSni.isNullOrBlank()) {
+                        "$candidateEndpoint • SNI $candidateSni"
+                    } else {
+                        candidateEndpoint
+                    }
                     _autoPortPickerState.value = AutoPortPickerState(
                         isRunning = true,
                         currentStep = index + 1,
-                        totalSteps = candidates.size,
-                        currentEndpoint = candidate,
-                        statusText = "Проверка UDP $candidate…"
+                        totalSteps = candidatePairs.size,
+                        currentEndpoint = candidateEndpoint,
+                        statusText = "Проверка UDP $label…"
                     )
 
-                    val udpReady = withContext(Dispatchers.IO) { probeUdpReachability(candidate) }
+                    val udpReady = withContext(Dispatchers.IO) { probeUdpReachability(candidateEndpoint) }
                     if (!udpReady) {
-                        endpointStatsRepo.recordFailure(candidate)
+                        endpointStatsRepo.recordFailure(candidateEndpoint, bucket)
                         continue
                     }
 
-                    val candidateConfig = configGenerator.replaceEndpoint(baseConfig, candidate)
+                    var candidateConfig = configGenerator.replaceEndpoint(baseConfig, candidateEndpoint)
+                    if (!candidateSni.isNullOrBlank()) {
+                        candidateConfig = configGenerator.rerollSni(
+                            config = candidateConfig,
+                            endpointMemory = endpointStatsRepo.snapshot(bucket),
+                            explicitDomain = candidateSni
+                        )
+                    }
+                    lastTriedConfig = candidateConfig
+
                     _autoPortPickerState.value = AutoPortPickerState(
                         isRunning = true,
                         currentStep = index + 1,
-                        totalSteps = candidates.size,
-                        currentEndpoint = candidate,
-                        statusText = "Подключение к $candidate, ожидание Handshake…"
+                        totalSteps = candidatePairs.size,
+                        currentEndpoint = candidateEndpoint,
+                        statusText = "Подключение к $label, ожидание Handshake…"
                     )
 
+                    val preSessionId = vpnManager.vpnTrafficStats.value.sessionId
                     val connectResult = withContext(Dispatchers.IO) {
                         vpnManager.connect(
                             config = candidateConfig,
@@ -479,29 +611,83 @@ class GlwarpViewModel(
                     }
 
                     val handshakeStats = withTimeoutOrNull(AUTO_PICK_HANDSHAKE_TIMEOUT_MS) {
-                        vpnManager.vpnTrafficStats.first { it.lastHandshakeMillis > 0L }
+                        vpnManager.vpnTrafficStats.first {
+                            it.sessionId > preSessionId && it.lastHandshakeMillis > 0L
+                        }
                     }
-                    if (handshakeStats != null) {
+                    if (handshakeStats == null) {
+                        endpointStatsRepo.recordFailure(candidateEndpoint, bucket)
+                        if (!candidateSni.isNullOrBlank()) {
+                            endpointStatsRepo.recordFailedSni(candidateSni, bucket)
+                        }
+                        continue
+                    }
+
+                    _autoPortPickerState.value = AutoPortPickerState(
+                        isRunning = true,
+                        currentStep = index + 1,
+                        totalSteps = candidatePairs.size,
+                        currentEndpoint = candidateEndpoint,
+                        statusText = "Handshake есть — проверка интернета и Telegram…"
+                    )
+
+                    val traffic = diagnosticsEngine.verifyTunnelTraffic()
+                    if (traffic.isFullyWorking) {
+                        endpointStatsRepo.recordSuccess(candidateEndpoint, null, bucket)
+                        if (!candidateSni.isNullOrBlank()) {
+                            endpointStatsRepo.recordSuccessfulSni(candidateSni, bucket)
+                        }
                         withContext(Dispatchers.IO) {
                             historyRepo.add(candidateConfig)
                         }
                         settingsRepo.update { it.copy(selectedConfigId = candidateConfig.id) }
-                        _autoPortPickerState.value = AutoPortPickerState(foundEndpoint = candidate)
-                        notifyMessage("Найден рабочий порт: $candidate")
+                        _autoPortPickerState.value = AutoPortPickerState(foundEndpoint = candidateEndpoint)
+                        notifyMessage("Рабочая связка: $label")
                         return@launch
+                    } else if (traffic.httpsOk) {
+                        if (partialFallbackConfig == null) {
+                            partialFallbackConfig = candidateConfig
+                        }
+                        if (!candidateSni.isNullOrBlank()) {
+                            endpointStatsRepo.recordFailedSni(candidateSni, bucket)
+                        }
                     } else {
-                        endpointStatsRepo.recordFailure(candidate)
+                        endpointStatsRepo.recordFailure(candidateEndpoint, bucket)
+                        if (!candidateSni.isNullOrBlank()) {
+                            endpointStatsRepo.recordFailedSni(candidateSni, bucket)
+                        }
                     }
                 }
 
-                withContext(Dispatchers.IO) {
-                    vpnManager.disconnect()
+                if (partialFallbackConfig != null) {
+                    if (lastTriedConfig?.id != partialFallbackConfig.id) {
+                        withContext(Dispatchers.IO) {
+                            vpnManager.connect(
+                                config = partialFallbackConfig,
+                                appSplitMode = settingsSnapshot.appSplitMode,
+                                splitAppPackages = settingsSnapshot.splitAppPackages
+                            )
+                        }
+                    }
+                    withContext(Dispatchers.IO) {
+                        historyRepo.add(partialFallbackConfig)
+                    }
+                    settingsRepo.update { it.copy(selectedConfigId = partialFallbackConfig.id) }
+                    _autoPortPickerState.value = AutoPortPickerState()
+                    notifyMessage(
+                        "Интернет есть, но Telegram не ответил — попробуйте «Сменить SNI» или «Сменить мусор»",
+                        isError = true
+                    )
+                } else {
+                    withContext(Dispatchers.IO) {
+                        vpnManager.disconnect()
+                    }
+                    _autoPortPickerState.value = AutoPortPickerState()
+                    notifyMessage(
+                        "Не удалось подобрать рабочую связку из ${candidatePairs.size} попыток. Попробуйте «Сменить мусор» или диагностику.",
+                        isError = true
+                    )
                 }
-                _autoPortPickerState.value = AutoPortPickerState()
-                notifyMessage(
-                    "Не удалось подобрать рабочий порт из ${candidates.size} попыток. Попробуйте «Сменить мусор» или диагностику.",
-                    isError = true
-                )
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -520,19 +706,44 @@ class GlwarpViewModel(
     }
 
     private fun cancelAutoPortPickerInternal(disconnectIfNoHandshake: Boolean) {
-        val wasRunning = autoPortPickerJob?.isActive == true || _autoPortPickerState.value.isRunning
-        autoPortPickerJob?.cancel()
+        val prevPicker = autoPortPickerJob
+        val wasRunning = prevPicker?.isActive == true || _autoPortPickerState.value.isRunning
         autoPortPickerJob = null
+        if (prevPicker != null) {
+            prevPicker.cancel()
+            cancellingPickerJob = prevPicker
+        }
         if (wasRunning) {
             _autoPortPickerState.value = AutoPortPickerState()
-            if (disconnectIfNoHandshake && vpnManager.vpnTrafficStats.value.lastHandshakeMillis == 0L) {
-                viewModelScope.launch {
-                    withContext(Dispatchers.IO) {
-                        vpnManager.disconnect()
+            if (disconnectIfNoHandshake) {
+                val prevAction = vpnActionJob
+                prevAction?.cancel()
+                vpnActionJob = viewModelScope.launch {
+                    prevPicker?.cancelAndJoin()
+                    prevAction?.cancelAndJoin()
+                    if (cancellingPickerJob === prevPicker) {
+                        cancellingPickerJob = null
+                    }
+                    if (vpnManager.vpnTrafficStats.value.lastHandshakeMillis == 0L) {
+                        withContext(Dispatchers.IO) {
+                            vpnManager.disconnect()
+                        }
                     }
                 }
             }
         }
+    }
+
+    private fun checkSplitTunnelReady(): Boolean {
+        val settings = settingsRepo.settings.value
+        if (settings.appSplitMode == AppSplitMode.INCLUDE && settings.splitAppPackages.isEmpty()) {
+            notifyMessage(
+                "В режиме «Только выбранные» выберите хотя бы одно приложение (Настройки → Приложения для VPN)",
+                isError = true
+            )
+            return false
+        }
+        return true
     }
 
     private fun probeUdpReachability(endpoint: String): Boolean {
@@ -542,6 +753,7 @@ class GlwarpViewModel(
                 trimmed.substring(1, trimmed.indexOf("]:")) to
                     trimmed.substringAfter("]:").toIntOrNull()
             }
+            !trimmed.startsWith("[") && trimmed.count { it == ':' } >= 2 -> return false
             trimmed.contains(":") -> {
                 trimmed.substringBeforeLast(":") to
                     trimmed.substringAfterLast(":").toIntOrNull()
@@ -565,9 +777,21 @@ class GlwarpViewModel(
     ) {
         val settingsSnapshot = settingsRepo.settings.value
         val customI1Override = buildCustomI1Override(settingsSnapshot)
-        vpnActionJob?.cancel()
+        val prevPicker = autoPortPickerJob ?: cancellingPickerJob
+        val prevCancelling = cancellingPickerJob
+        val prevAction = vpnActionJob
+        autoPortPickerJob = null
+        cancellingPickerJob = null
+        prevPicker?.cancel()
+        prevCancelling?.cancel()
+        prevAction?.cancel()
         vpnActionJob = viewModelScope.launch {
             try {
+                prevPicker?.cancelAndJoin()
+                if (prevCancelling !== prevPicker) {
+                    prevCancelling?.cancelAndJoin()
+                }
+                prevAction?.cancelAndJoin()
                 val targetConfig = withContext(Dispatchers.IO) {
                     historyRepo.awaitLoaded()
                     val currentHistory = historyRepo.history.value
@@ -588,12 +812,14 @@ class GlwarpViewModel(
                     } else {
                         val creds = apiClient.fetchWarpConfig()
                         endpointStatsRepo.awaitLoaded()
+                        val bucket = NetworkBucketResolver.currentBucket(appContext)
                         val config = configGenerator.generateAmneziaWg(
                             variant = settingsSnapshot.quickConnectVariant,
                             settings = settingsSnapshot,
                             creds = creds,
                             customI1Override = customI1Override,
-                            endpointMemory = endpointStatsRepo.snapshot()
+                            endpointMemory = endpointStatsRepo.snapshot(bucket),
+                            preferFreshSni = true
                         )
                         historyRepo.add(config)
                         settingsRepo.update { it.copy(selectedConfigId = config.id) }
@@ -645,7 +871,14 @@ class GlwarpViewModel(
         addToHistory: Boolean = false,
         customSuccessMessage: String?
     ) {
-        vpnActionJob?.cancel()
+        val prevPicker = autoPortPickerJob ?: cancellingPickerJob
+        val prevCancelling = cancellingPickerJob
+        val prevAction = vpnActionJob
+        autoPortPickerJob = null
+        cancellingPickerJob = null
+        prevPicker?.cancel()
+        prevCancelling?.cancel()
+        prevAction?.cancel()
         if (dismissActiveResult) {
             _uiState.update {
                 it.copy(
@@ -657,6 +890,11 @@ class GlwarpViewModel(
         val settingsSnapshot = settingsRepo.settings.value
         vpnActionJob = viewModelScope.launch {
             try {
+                prevPicker?.cancelAndJoin()
+                if (prevCancelling !== prevPicker) {
+                    prevCancelling?.cancelAndJoin()
+                }
+                prevAction?.cancelAndJoin()
                 val result = withContext(Dispatchers.IO) {
                     if (addToHistory) {
                         historyRepo.add(config)
@@ -741,7 +979,8 @@ class GlwarpViewModel(
             try {
                 val config = withContext(Dispatchers.IO) {
                     endpointStatsRepo.awaitLoaded()
-                    val endpointMemory = endpointStatsRepo.snapshot()
+                    val bucket = NetworkBucketResolver.currentBucket(appContext)
+                    val endpointMemory = endpointStatsRepo.snapshot(bucket)
                     val variantNumber = when (target) {
                         GeneratorTarget.AWG_V1 -> 1
                         GeneratorTarget.AWG_V2 -> 2
@@ -759,7 +998,8 @@ class GlwarpViewModel(
                         settings = settingsSnapshot,
                         creds = creds,
                         customI1Override = customI1Override,
-                        endpointMemory = endpointMemory
+                        endpointMemory = endpointMemory,
+                        preferFreshSni = true
                     )
 
                     historyRepo.add(generated)
@@ -800,12 +1040,16 @@ class GlwarpViewModel(
         }
     }
 
-    private fun buildCustomI1Override(settings: GeneratorSettings): String? =
-        if (settings.customI1Enabled && settings.customI1Domain.isNotBlank()) {
-            _uiState.value.customI1Preview.takeIf { it.isNotBlank() }
+    private fun buildCustomI1Override(settings: GeneratorSettings): String? {
+        if (!settings.customI1Enabled || settings.customI1Domain.isBlank()) return null
+        val domain = settings.customI1Domain.trim()
+        val state = _uiState.value
+        return if (state.customI1PreviewDomain.equals(domain, ignoreCase = true)) {
+            state.customI1Preview.takeIf { it.isNotBlank() }
         } else {
             null
         }
+    }
 
     fun onDnsSelected(dns: DnsOption) {
         settingsRepo.update { current ->
@@ -865,8 +1109,8 @@ class GlwarpViewModel(
     }
 
     fun onKeepaliveSecondsChanged(value: String) {
-        val digits = value.filter { it.isDigit() }.take(MAX_KEEPALIVE_LENGTH)
-        settingsRepo.update { it.copy(keepaliveSeconds = digits) }
+        val sanitized = sanitizeRangeInput(value, MAX_KEEPALIVE_LENGTH)
+        settingsRepo.update { it.copy(keepaliveSeconds = sanitized) }
     }
 
     fun onCustomI1Toggled(enabled: Boolean) {
@@ -883,14 +1127,19 @@ class GlwarpViewModel(
         i1PreviewJob?.cancel()
         val trimmed = domain.trim()
         if (!enabled || trimmed.isBlank()) {
-            _uiState.update { it.copy(customI1Preview = "") }
+            _uiState.update { it.copy(customI1Preview = "", customI1PreviewDomain = "") }
             return
         }
         i1PreviewJob = viewModelScope.launch {
             val preview = withContext(Dispatchers.Default) {
                 QuicMaskGenerator.generateI1Line(trimmed)
             }
-            _uiState.update { it.copy(customI1Preview = preview) }
+            _uiState.update {
+                it.copy(
+                    customI1Preview = preview,
+                    customI1PreviewDomain = trimmed
+                )
+            }
         }
     }
 
@@ -911,6 +1160,41 @@ class GlwarpViewModel(
         }
     }
 
+    fun onAwg3ModeSelected(mode: Awg3Mode) {
+        settingsRepo.update { it.copy(awg3Mode = mode) }
+    }
+
+    fun onCustomAwg3Changed(contentPadding: String, rekeyAfterTime: String) {
+        val filteredPadding = sanitizeRangeInput(contentPadding, MAX_AWG3_RANGE_LENGTH)
+        val filteredRekey = sanitizeRangeInput(rekeyAfterTime, MAX_AWG3_RANGE_LENGTH)
+        settingsRepo.update {
+            it.copy(
+                customContentPadding = filteredPadding,
+                customRekeyAfterTime = filteredRekey
+            )
+        }
+    }
+
+    fun onCustomDisableCookiesToggled(enabled: Boolean) {
+        settingsRepo.update { it.copy(customDisableCookies = enabled) }
+    }
+
+    private fun sanitizeRangeInput(raw: String, maxLen: Int): String {
+        var sawDash = false
+        val sb = StringBuilder()
+        for (ch in raw) {
+            when {
+                ch.isDigit() -> sb.append(ch)
+                ch == '-' && !sawDash && sb.isNotEmpty() -> {
+                    sawDash = true
+                    sb.append(ch)
+                }
+            }
+            if (sb.length >= maxLen) break
+        }
+        return sb.toString()
+    }
+
     fun onCustomEndpointChanged(endpoint: String) {
         settingsRepo.update { it.copy(customEndpoint = endpoint) }
     }
@@ -926,7 +1210,7 @@ class GlwarpViewModel(
     fun onResetSettings() {
         i1PreviewJob?.cancel()
         settingsRepo.resetToDefaults()
-        _uiState.update { it.copy(customI1Preview = "") }
+        _uiState.update { it.copy(customI1Preview = "", customI1PreviewDomain = "") }
         notifyMessage("Настройки сброшены к значениям по умолчанию")
     }
 
@@ -1043,6 +1327,7 @@ class GlwarpViewModel(
     fun onReconnectActiveVpn() {
         cancelAutoPortPickerInternal(disconnectIfNoHandshake = false)
         val active = _uiState.value.vpnStatus.activeConfig ?: _uiState.value.selectedAwgConfig ?: return
+        if (!checkSplitTunnelReady()) return
         val permIntent = vpnManager.prepareVpnIntent(appContext)
         if (permIntent != null) {
             pendingConnectConfig = active
@@ -1060,7 +1345,11 @@ class GlwarpViewModel(
         )
     }
 
-    fun onImportConfig(rawInput: String, preferredFileName: String? = null): Boolean {
+    fun onImportConfig(
+        rawInput: String,
+        preferredFileName: String? = null,
+        notifyError: Boolean = true
+    ): String? {
         val result = ConfigImporter.importFromRaw(rawInput, preferredFileName)
         return result.fold(
             onSuccess = { config ->
@@ -1068,11 +1357,14 @@ class GlwarpViewModel(
                 settingsRepo.update { it.copy(selectedConfigId = config.id) }
                 _uiState.update { it.copy(activeResult = config) }
                 notifyMessage("Конфиг импортирован: ${config.fileName}")
-                true
+                null
             },
             onFailure = { error ->
-                notifyMessage(error.message ?: "Не удалось импортировать конфиг", isError = true)
-                false
+                val message = error.message ?: "Не удалось импортировать конфиг"
+                if (notifyError) {
+                    notifyMessage(message, isError = true)
+                }
+                message
             }
         )
     }
@@ -1081,10 +1373,12 @@ class GlwarpViewModel(
 
     companion object {
         private const val MAX_MTU_LENGTH = 4
-        private const val MAX_KEEPALIVE_LENGTH = 3
+        private const val MAX_KEEPALIVE_LENGTH = 7
         private const val MAX_JUNK_LENGTH = 4
+        private const val MAX_AWG3_RANGE_LENGTH = 9
         private const val AUTO_PICK_CANDIDATE_COUNT = 6
-        private const val AUTO_PICK_HANDSHAKE_TIMEOUT_MS = 6500L
+        private const val AUTO_PICK_HANDSHAKE_TIMEOUT_MS = 5500L
+        private const val VERIFIED_RX_BYTES_THRESHOLD = 2048L
         private val SERVER_WARNING_TARGETS = setOf(
             GeneratorTarget.AWG_V1,
             GeneratorTarget.AWG_V2,

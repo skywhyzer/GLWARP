@@ -13,13 +13,40 @@ import kotlin.random.Random
  */
 object ConfigImporter {
 
-    private val AWG_KEYS = setOf("jc", "jmin", "jmax", "s1", "s2", "s3", "s4", "h1", "h2", "h3", "h4", "i1", "i2", "i3", "i4", "i5")
+    private val AWG3_KEYS = setOf(
+        "headerprotectionkey",
+        "contentpaddingaddition",
+        "rekeyaftertime",
+        "rekeytimeout",
+        "rejectaftertime",
+        "keepalivetimeout",
+        "maxhandshakeattempts",
+        "randomtrailers",
+        "disablecookies"
+    )
+
+    private val AWG_KEYS = setOf(
+        "jc", "jmin", "jmax", "s1", "s2", "s3", "s4", "h1", "h2", "h3", "h4",
+        "i1", "i2", "i3", "i4", "i5"
+    ) + AWG3_KEYS
+
+    private val AWG3_URI_KEYS = listOf(
+        "header_protection_key" to "HeaderProtectionKey",
+        "content_padding_addition" to "ContentPaddingAddition",
+        "rekey_after_time" to "RekeyAfterTime",
+        "rekey_timeout" to "RekeyTimeout",
+        "reject_after_time" to "RejectAfterTime",
+        "keepalive_timeout" to "KeepaliveTimeout",
+        "max_handshake_attempts" to "MaxHandshakeAttempts",
+        "random_trailers" to "RandomTrailers",
+        "disable_cookies" to "DisableCookies"
+    )
 
     fun importFromRaw(
         rawInput: String,
         preferredFileName: String? = null
     ): Result<GeneratedConfig> {
-        val trimmed = rawInput.trim()
+        val trimmed = rawInput.removePrefix("\uFEFF").trim()
         if (trimmed.isBlank()) {
             return Result.failure(IllegalArgumentException("Вставьте текст конфигурации .conf или ссылку wg://"))
         }
@@ -34,8 +61,13 @@ object ConfigImporter {
         return parsed.mapCatching { (confText, uriName) ->
             validateConfText(confText)
             val endpoint = extractField(confText, "Endpoint") ?: ""
-            val hasAwg = hasAmneziaParameters(confText)
-            val protocolLabel = if (hasAwg) "AWG" else "WireGuard"
+            val hasAwg3 = hasParameters(confText, AWG3_KEYS)
+            val hasAwg = hasAwg3 || hasParameters(confText, AWG_KEYS)
+            val protocolLabel = when {
+                hasAwg3 -> "AWG 3.1"
+                hasAwg -> "AWG"
+                else -> "WireGuard"
+            }
             val summary = if (endpoint.isNotBlank()) {
                 "Импорт • $protocolLabel • $endpoint"
             } else {
@@ -44,13 +76,15 @@ object ConfigImporter {
             val fileName = sanitizeFileName(
                 preferred = preferredFileName?.takeIf { it.isNotBlank() } ?: uriName
             )
+            val trimmedConf = confText.trim()
             GeneratedConfig(
                 id = UUID.randomUUID().toString(),
                 fileName = fileName,
-                content = confText.trim(),
+                content = trimmedConf,
                 target = GeneratorTarget.IMPORTED,
                 createdAtMillis = System.currentTimeMillis(),
-                summary = summary
+                summary = summary,
+                usedSniDomain = QuicMaskGenerator.extractSniFromConfig(trimmedConf)
             )
         }
     }
@@ -97,6 +131,12 @@ object ConfigImporter {
                             appendLine("$formattedKey = $value")
                         }
                     }
+                AWG3_URI_KEYS.forEach { (queryKey, canonicalName) ->
+                    val value = queryParams[queryKey]?.takeIf { it.isNotBlank() }
+                    if (value != null) {
+                        appendLine("$canonicalName = $value")
+                    }
+                }
                 appendLine()
                 appendLine("[Peer]")
                 appendLine("PublicKey = $publicKey")
@@ -188,13 +228,14 @@ object ConfigImporter {
             ?.trim()
             ?.takeIf { it.isNotBlank() }
 
-    private fun hasAmneziaParameters(confText: String): Boolean =
+    private fun hasParameters(confText: String, targetKeys: Set<String>): Boolean =
         confText.lineSequence().any { rawLine ->
             val line = rawLine.trim()
             val eq = line.indexOf('=')
             if (eq <= 0) return@any false
             val key = line.substring(0, eq).trim().lowercase(Locale.US)
-            key in AWG_KEYS
+            val value = line.substring(eq + 1).trim()
+            value.isNotEmpty() && key in targetKeys
         }
 
     private fun sanitizeFileName(preferred: String?): String {

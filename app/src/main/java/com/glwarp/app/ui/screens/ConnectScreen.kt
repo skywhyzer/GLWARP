@@ -35,6 +35,7 @@ import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.NetworkCheck
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.SwapHoriz
@@ -82,9 +83,11 @@ import com.glwarp.app.model.VpnStatus
 import com.glwarp.app.model.VpnTrafficStats
 import com.glwarp.app.model.extractEndpoint
 import com.glwarp.app.model.formatAddedDateTime
+import com.glwarp.app.model.resolveSniDomain
 import com.glwarp.app.ui.components.GlwarpHelpTopics
 import com.glwarp.app.ui.components.HelpIconButton
 import com.glwarp.app.ui.components.HelpTopic
+import com.glwarp.app.vpn.AwgConfigSanitizer
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import java.util.Locale
@@ -101,6 +104,7 @@ fun ConnectScreen(
     onSelectConfig: (GeneratedConfig) -> Unit,
     onConnectConfig: (GeneratedConfig) -> Unit,
     onRerollEndpoint: () -> Unit,
+    onRerollSni: () -> Unit = {},
     onCycleJunk: () -> Unit,
     onAutoPickPort: () -> Unit = {},
     onCancelAutoPickPort: () -> Unit = {},
@@ -193,8 +197,8 @@ fun ConnectScreen(
                 autoPickRunning = autoPortPickerState.isRunning,
                 onAutoPickPort = onAutoPickPort,
                 onRerollEndpoint = onRerollEndpoint,
+                onRerollSni = onRerollSni,
                 onCycleJunk = onCycleJunk,
-                onOpenGenerator = onOpenGenerator,
                 onOpenDiagnostics = onOpenDiagnostics,
                 onShowHelp = { onShowHelp(GlwarpHelpTopics.connectRecovery) }
             )
@@ -501,6 +505,13 @@ private fun ActiveProfileCard(
                     overflow = TextOverflow.Ellipsis
                 )
 
+                val isAwg3Config = remember(selectedConfig?.id, selectedConfig?.content) {
+                    selectedConfig != null && AwgConfigSanitizer.hasAwg3Parameters(selectedConfig.content)
+                }
+                val sniDomain = remember(selectedConfig?.id, selectedConfig?.usedSniDomain, selectedConfig?.content) {
+                    selectedConfig?.resolveSniDomain()
+                }
+
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -510,6 +521,16 @@ private fun ActiveProfileCard(
                         containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f),
                         contentColor = MaterialTheme.colorScheme.onPrimaryContainer
                     )
+                    if (isAwg3Config) {
+                        CompactInfoChip(
+                            text = "AWG 3.1",
+                            containerColor = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.8f),
+                            contentColor = MaterialTheme.colorScheme.onTertiaryContainer
+                        )
+                    }
+                    if (!sniDomain.isNullOrBlank()) {
+                        CompactInfoChip(text = "SNI: $sniDomain")
+                    }
                     CompactInfoChip(text = endpointLabel)
                 }
 
@@ -607,7 +628,7 @@ private fun AutoPortPickerCard(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Text(
-                    text = "Автоподбор порта (${state.currentStep}/${state.totalSteps})",
+                    text = "Автоподбор (${state.currentStep}/${state.totalSteps})",
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.onSurface,
@@ -784,7 +805,7 @@ private fun QuickActionsCard(
                 )
                 Spacer(modifier = Modifier.width(6.dp))
                 Text(
-                    text = "Автоподбор рабочего порта",
+                    text = "Автоподбор порта и SNI",
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -892,7 +913,7 @@ private fun VpnLiveStatsCard(
                     color = waitingAmber.copy(alpha = 0.14f)
                 ) {
                     Text(
-                        text = "Долгое ожидание — попробуйте «Сменить порт» или «Сменить мусор»",
+                        text = "Долгое ожидание — попробуйте «Сменить SNI» или «Автоподбор порта и SNI»",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurface,
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
@@ -928,8 +949,8 @@ private fun QuickRecoveryCard(
     autoPickRunning: Boolean,
     onAutoPickPort: () -> Unit,
     onRerollEndpoint: () -> Unit,
+    onRerollSni: () -> Unit,
     onCycleJunk: () -> Unit,
-    onOpenGenerator: () -> Unit,
     onOpenDiagnostics: () -> Unit,
     onShowHelp: () -> Unit
 ) {
@@ -975,7 +996,7 @@ private fun QuickRecoveryCard(
                 )
                 Spacer(modifier = Modifier.width(6.dp))
                 Text(
-                    text = "Автоподбор порта",
+                    text = "Автоподбор порта и SNI",
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -1005,6 +1026,30 @@ private fun QuickRecoveryCard(
                 }
 
                 OutlinedButton(
+                    onClick = onRerollSni,
+                    enabled = !isTransitioning,
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Language,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "Сменить SNI",
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                OutlinedButton(
                     onClick = onCycleJunk,
                     enabled = !isTransitioning,
                     modifier = Modifier.weight(1f),
@@ -1018,30 +1063,6 @@ private fun QuickRecoveryCard(
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
                         text = "Сменить мусор",
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                FilledTonalButton(
-                    onClick = onOpenGenerator,
-                    enabled = !isTransitioning,
-                    modifier = Modifier.weight(1f),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Add,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = "Новый конфиг",
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -1130,23 +1151,31 @@ private fun ProfilePickerSheet(
             }
 
             if (history.isEmpty()) {
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(16.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainer
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f, fill = false)
+                        .verticalScroll(rememberScrollState())
                 ) {
-                    Text(
-                        text = "Сохранённых профилей пока нет. Создайте новый конфиг или просто нажмите кнопку подключения на главном экране.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(16.dp)
-                    )
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(16.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainer
+                    ) {
+                        Text(
+                            text = "Сохранённых профилей пока нет. Создайте новый конфиг или просто нажмите кнопку подключения на главном экране.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(16.dp)
+                        )
+                    }
                 }
             } else {
                 LazyColumn(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(max = 340.dp),
+                        .weight(1f, fill = false)
+                        .heightIn(max = 380.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     items(
@@ -1156,6 +1185,9 @@ private fun ProfilePickerSheet(
                         val isActive = item.id == activeConfigId
                         val isSelected = item.id == selectedConfigId
                         val endpointPreview = remember(item.id) { item.extractEndpoint() }
+                        val sniPreview = remember(item.id, item.usedSniDomain, item.content) {
+                            item.resolveSniDomain()
+                        }
 
                         val containerColor = when {
                             isActive -> connectedAccent.copy(alpha = 0.14f)
@@ -1200,6 +1232,10 @@ private fun ProfilePickerSheet(
                                             if (!endpointPreview.isNullOrBlank()) {
                                                 append(" · ")
                                                 append(endpointPreview)
+                                            }
+                                            if (!sniPreview.isNullOrBlank()) {
+                                                append(" · SNI: ")
+                                                append(sniPreview)
                                             }
                                         },
                                         style = MaterialTheme.typography.bodySmall,

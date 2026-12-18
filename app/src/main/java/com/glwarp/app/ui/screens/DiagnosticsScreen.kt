@@ -22,6 +22,7 @@ import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.SwapHoriz
@@ -69,6 +70,7 @@ fun DiagnosticsScreen(
     onRunDiagnostics: () -> Unit,
     onCopyReport: () -> Unit,
     onRerollEndpoint: () -> Unit,
+    onRerollSni: () -> Unit = {},
     onCycleJunk: () -> Unit,
     onAutoPickPort: () -> Unit = {},
     onCancelAutoPickPort: () -> Unit = {},
@@ -196,7 +198,7 @@ fun DiagnosticsScreen(
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = "Автоподбор порта",
+                            text = "Автоподбор порта и SNI",
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
@@ -226,23 +228,42 @@ fun DiagnosticsScreen(
                         }
 
                         OutlinedButton(
-                            onClick = onCycleJunk,
+                            onClick = onRerollSni,
                             modifier = Modifier.weight(1f),
                             shape = RoundedCornerShape(14.dp),
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 11.dp)
                         ) {
                             Icon(
-                                imageVector = Icons.Rounded.AutoFixHigh,
+                                imageVector = Icons.Rounded.Language,
                                 contentDescription = null,
                                 modifier = Modifier.size(18.dp)
                             )
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(
-                                text = "Сменить мусор",
+                                text = "Сменить SNI",
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
+                    }
+
+                    OutlinedButton(
+                        onClick = onCycleJunk,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 11.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.AutoFixHigh,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "Сменить мусор",
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                 }
             }
@@ -429,7 +450,7 @@ private fun AutoPortPickerProgressCard(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Text(
-                    text = "Автоподбор порта (${state.currentStep}/${state.totalSteps})",
+                    text = "Автоподбор (${state.currentStep}/${state.totalSteps})",
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.onSurface,

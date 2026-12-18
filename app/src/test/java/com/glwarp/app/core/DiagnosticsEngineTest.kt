@@ -70,10 +70,10 @@ class DiagnosticsEngineTest {
     }
 
     @Test
-    fun `evaluateWhitelistMode warns without flagging whitelist when network is ERROR`() = runTest {
+    fun `evaluateWhitelistMode warns without flagging whitelist when network is ERROR or WARNING`() = runTest {
         var probed = false
 
-        val result = DiagnosticsEngine.evaluateWhitelistMode(
+        val errorResult = DiagnosticsEngine.evaluateWhitelistMode(
             vpnState = VpnConnectionState.DISCONNECTED,
             networkStatus = DiagnosticCheckStatus.ERROR
         ) { _, _, _ ->
@@ -82,9 +82,22 @@ class DiagnosticsEngineTest {
         }
 
         assertFalse(probed)
-        assertEquals(DiagnosticCheckStatus.WARNING, result.status)
-        assertFalse(result.suspected)
-        assertTrue(result.detail.contains("Нет активной сети"))
+        assertEquals(DiagnosticCheckStatus.WARNING, errorResult.status)
+        assertFalse(errorResult.suspected)
+        assertTrue(errorResult.detail.contains("Нет активной сети"))
+
+        val warningResult = DiagnosticsEngine.evaluateWhitelistMode(
+            vpnState = VpnConnectionState.DISCONNECTED,
+            networkStatus = DiagnosticCheckStatus.WARNING
+        ) { _, _, _ ->
+            probed = true
+            false
+        }
+
+        assertFalse(probed)
+        assertEquals(DiagnosticCheckStatus.WARNING, warningResult.status)
+        assertFalse(warningResult.suspected)
+        assertTrue(warningResult.detail.contains("проверка БС пропущена"))
     }
 
     @Test
@@ -123,5 +136,26 @@ class DiagnosticsEngineTest {
 
         assertEquals("Возможен режим белых списков (БС)", title)
         assertTrue(advice.contains("1.1.1.1:443 и 8.8.8.8:443"))
+    }
+
+    @Test
+    fun `buildSummary flags Telegram failure when connected with working handshake`() {
+        val report = DiagnosticReport(
+            checks = listOf(
+                DiagnosticCheckItem("network", "Сеть устройства", DiagnosticCheckStatus.OK, "Мобильная сеть + VPN"),
+                DiagnosticCheckItem("whitelist", "Режим белых списков (БС)", DiagnosticCheckStatus.OK, "Пропущено"),
+                DiagnosticCheckItem("tunnel", "Туннель и Handshake", DiagnosticCheckStatus.OK, "Подключён"),
+                DiagnosticCheckItem("telegram", "Доступ к Telegram", DiagnosticCheckStatus.ERROR, "Не отвечает")
+            ),
+            whitelistSuspected = false
+        )
+
+        val (title, advice) = DiagnosticsEngine.buildSummary(
+            report = report,
+            vpnStatus = VpnStatus(state = VpnConnectionState.CONNECTED)
+        )
+
+        assertEquals("Туннель поднят, но трафик/Telegram не проходит", title)
+        assertTrue(advice.contains("Сменить SNI"))
     }
 }

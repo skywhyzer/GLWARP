@@ -3,6 +3,7 @@ package com.glwarp.app.data
 import android.content.Context
 import com.glwarp.app.model.AppSplitMode
 import com.glwarp.app.model.AppThemeMode
+import com.glwarp.app.model.Awg3Mode
 import com.glwarp.app.model.DnsOption
 import com.glwarp.app.model.GeneratorSettings
 import com.glwarp.app.model.JunkPreset
@@ -84,6 +85,10 @@ class SettingsRepository(context: Context) {
         put("customJc", s.customJc)
         put("customJmin", s.customJmin)
         put("customJmax", s.customJmax)
+        put("awg3Mode", s.awg3Mode.id)
+        put("customContentPadding", s.customContentPadding)
+        put("customRekeyAfterTime", s.customRekeyAfterTime)
+        put("customDisableCookies", s.customDisableCookies)
         put("customEndpoint", s.customEndpoint)
         put("quickConnectVariant", s.quickConnectVariant)
         put("themeMode", s.themeMode.name)
@@ -129,6 +134,10 @@ class SettingsRepository(context: Context) {
             customJc = obj.optStringOrDefault("customJc", defaults.customJc),
             customJmin = obj.optStringOrDefault("customJmin", defaults.customJmin),
             customJmax = obj.optStringOrDefault("customJmax", defaults.customJmax),
+            awg3Mode = Awg3Mode.fromId(obj.optStringOrDefault("awg3Mode", defaults.awg3Mode.id)),
+            customContentPadding = obj.optStringOrDefault("customContentPadding", defaults.customContentPadding),
+            customRekeyAfterTime = obj.optStringOrDefault("customRekeyAfterTime", defaults.customRekeyAfterTime),
+            customDisableCookies = obj.optBoolean("customDisableCookies", defaults.customDisableCookies),
             customEndpoint = obj.optStringOrDefault("customEndpoint", defaults.customEndpoint),
             quickConnectVariant = obj.optInt("quickConnectVariant", defaults.quickConnectVariant).coerceIn(1, 4),
             themeMode = AppThemeMode.fromName(obj.optStringOrDefault("themeMode", defaults.themeMode.name)),

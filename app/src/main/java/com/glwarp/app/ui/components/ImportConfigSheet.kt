@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -25,6 +26,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -46,7 +48,7 @@ import androidx.compose.ui.unit.dp
 fun ImportConfigSheet(
     onDismiss: () -> Unit,
     onPickFile: () -> Unit,
-    onImportText: (rawInput: String, preferredFileName: String?) -> Boolean
+    onImportText: (rawInput: String, preferredFileName: String?) -> String?
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val clipboardManager = LocalClipboardManager.current
@@ -54,6 +56,7 @@ fun ImportConfigSheet(
     var showImportHelp by remember { mutableStateOf(false) }
     var nameText by remember { mutableStateOf("") }
     var rawText by remember { mutableStateOf("") }
+    var errorMessage by remember { mutableStateOf<String?>(null) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -64,6 +67,7 @@ fun ImportConfigSheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
+                .imePadding()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 20.dp),
@@ -139,7 +143,10 @@ fun ImportConfigSheet(
 
             OutlinedTextField(
                 value = nameText,
-                onValueChange = { nameText = it },
+                onValueChange = {
+                    nameText = it
+                    errorMessage = null
+                },
                 label = { Text("Название (необязательно)") },
                 placeholder = { Text("my-warp.conf") },
                 singleLine = true,
@@ -163,6 +170,7 @@ fun ImportConfigSheet(
                             val clipText = clipboardManager.getText()?.text
                             if (!clipText.isNullOrBlank()) {
                                 rawText = clipText
+                                errorMessage = null
                             }
                         },
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
@@ -179,7 +187,10 @@ fun ImportConfigSheet(
 
                 OutlinedTextField(
                     value = rawText,
-                    onValueChange = { rawText = it },
+                    onValueChange = {
+                        rawText = it
+                        errorMessage = null
+                    },
                     placeholder = {
                         Text(
                             text = "[Interface]\nPrivateKey = ...\nили wg://...",
@@ -194,10 +205,28 @@ fun ImportConfigSheet(
                 )
             }
 
+            errorMessage?.let { error ->
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.errorContainer
+                ) {
+                    Text(
+                        text = error,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                    )
+                }
+            }
+
             Button(
                 onClick = {
-                    if (onImportText(rawText, nameText.ifBlank { null })) {
+                    val err = onImportText(rawText, nameText.ifBlank { null })
+                    if (err == null) {
                         onDismiss()
+                    } else {
+                        errorMessage = err
                     }
                 },
                 enabled = rawText.isNotBlank(),

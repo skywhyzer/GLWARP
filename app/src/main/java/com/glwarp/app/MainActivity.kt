@@ -99,7 +99,7 @@ class MainActivity : ComponentActivity() {
                     out.toByteArray()
                 } ?: throw IOException("Не удалось открыть выбранный файл")
 
-                String(bytes, Charsets.UTF_8) to displayName
+                decodeConfigBytes(bytes) to displayName
             }
 
             withContext(Dispatchers.Main) {
@@ -219,6 +219,23 @@ class MainActivity : ComponentActivity() {
                 )
             }
         }
+    }
+
+    private fun decodeConfigBytes(bytes: ByteArray): String {
+        val raw = when {
+            bytes.size >= 3 &&
+                bytes[0] == 0xEF.toByte() &&
+                bytes[1] == 0xBB.toByte() &&
+                bytes[2] == 0xBF.toByte() -> String(bytes, 3, bytes.size - 3, Charsets.UTF_8)
+            bytes.size >= 2 &&
+                bytes[0] == 0xFF.toByte() &&
+                bytes[1] == 0xFE.toByte() -> String(bytes, 2, bytes.size - 2, Charsets.UTF_16LE)
+            bytes.size >= 2 &&
+                bytes[0] == 0xFE.toByte() &&
+                bytes[1] == 0xFF.toByte() -> String(bytes, 2, bytes.size - 2, Charsets.UTF_16BE)
+            else -> String(bytes, Charsets.UTF_8)
+        }
+        return raw.removePrefix("\uFEFF")
     }
 
     private companion object {

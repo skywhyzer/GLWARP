@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -61,6 +62,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.glwarp.app.model.AppThemeMode
+import com.glwarp.app.model.Awg3Mode
 import com.glwarp.app.model.DnsOption
 import com.glwarp.app.model.GeneratorSettings
 import com.glwarp.app.model.JunkPreset
@@ -73,7 +75,14 @@ import com.glwarp.app.ui.components.HelpTopic
 
 private const val BOT_URL = "https://t.me/warp_generator_bot?start=user_cabinet"
 private const val IPLIST_URL = "https://iplist.opencck.org/"
-private val QUICK_SNI_DOMAINS = listOf("about.gitlab.com", "osu.ppy.sh", "code.blender.org")
+private val QUICK_SNI_DOMAINS = listOf(
+    "dnevnik.ru",
+    "ozon.ru",
+    "yandex.ru",
+    "vk.ru",
+    "about.gitlab.com",
+    "osu.ppy.sh"
+)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -86,6 +95,9 @@ fun SettingsScreen(
     onServerSelected: (ServerOption) -> Unit,
     onJunkPresetSelected: (JunkPreset) -> Unit,
     onCustomJunkChanged: (jc: String, jmin: String, jmax: String) -> Unit,
+    onAwg3ModeSelected: (Awg3Mode) -> Unit,
+    onCustomAwg3Changed: (contentPadding: String, rekeyAfterTime: String) -> Unit,
+    onCustomDisableCookiesToggled: (Boolean) -> Unit,
     onExcludeLanToggled: (Boolean) -> Unit,
     onSiteToggled: (SplitTunnelSite) -> Unit,
     onOpenAppSplitTunnel: () -> Unit,
@@ -100,6 +112,7 @@ fun SettingsScreen(
     onThemeModeChanged: (AppThemeMode) -> Unit,
     onDynamicColorToggled: (Boolean) -> Unit,
     onResetSettings: () -> Unit,
+    onOpenUrlFailed: () -> Unit = {},
     onShowHelp: (HelpTopic) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -136,6 +149,9 @@ fun SettingsScreen(
                 onServerSelected = onServerSelected,
                 onJunkPresetSelected = onJunkPresetSelected,
                 onCustomJunkChanged = onCustomJunkChanged,
+                onAwg3ModeSelected = onAwg3ModeSelected,
+                onCustomAwg3Changed = onCustomAwg3Changed,
+                onCustomDisableCookiesToggled = onCustomDisableCookiesToggled,
                 onExcludeLanToggled = onExcludeLanToggled,
                 onSiteToggled = onSiteToggled,
                 onOpenAppSplitTunnel = onOpenAppSplitTunnel,
@@ -147,6 +163,7 @@ fun SettingsScreen(
                 onKeepaliveSecondsChanged = onKeepaliveSecondsChanged,
                 onCustomI1Toggled = onCustomI1Toggled,
                 onCustomI1DomainChanged = onCustomI1DomainChanged,
+                onOpenUrlFailed = onOpenUrlFailed,
                 onShowHelp = onShowHelp
             )
 
@@ -169,6 +186,9 @@ private fun AwgGeneralSettingsContent(
     onServerSelected: (ServerOption) -> Unit,
     onJunkPresetSelected: (JunkPreset) -> Unit,
     onCustomJunkChanged: (jc: String, jmin: String, jmax: String) -> Unit,
+    onAwg3ModeSelected: (Awg3Mode) -> Unit,
+    onCustomAwg3Changed: (contentPadding: String, rekeyAfterTime: String) -> Unit,
+    onCustomDisableCookiesToggled: (Boolean) -> Unit,
     onExcludeLanToggled: (Boolean) -> Unit,
     onSiteToggled: (SplitTunnelSite) -> Unit,
     onOpenAppSplitTunnel: () -> Unit,
@@ -180,16 +200,84 @@ private fun AwgGeneralSettingsContent(
     onKeepaliveSecondsChanged: (String) -> Unit,
     onCustomI1Toggled: (Boolean) -> Unit,
     onCustomI1DomainChanged: (String) -> Unit,
+    onOpenUrlFailed: () -> Unit,
     onShowHelp: (HelpTopic) -> Unit
 ) {
     val uriHandler = LocalUriHandler.current
     var advancedExpanded by rememberSaveable { mutableStateOf(false) }
 
     LazyColumn(
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier
+            .fillMaxSize()
+            .imePadding(),
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
+        // AWG 3.1 Traffic Protection Card
+        item(key = "awg_v3") {
+            SettingsCard(
+                title = "Защита трафика (AWG 3.1)",
+                subtitle = "Скрывает размеры транспортных пакетов и тайминги от поведенческого DPI",
+                onHelpClick = { onShowHelp(GlwarpHelpTopics.settingsAwg3) }
+            ) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Awg3Mode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = settings.awg3Mode == mode,
+                            onClick = { onAwg3ModeSelected(mode) },
+                            label = { Text(mode.label) }
+                        )
+                    }
+                }
+
+                Text(
+                    text = awg3ModeDescription(settings.awg3Mode),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                AnimatedVisibility(visible = settings.awg3Mode == Awg3Mode.CUSTOM) {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        OutlinedTextField(
+                            value = settings.customContentPadding,
+                            onValueChange = {
+                                onCustomAwg3Changed(it, settings.customRekeyAfterTime)
+                            },
+                            label = { Text("ContentPaddingAddition (байт)") },
+                            placeholder = { Text("27-97") },
+                            supportingText = {
+                                Text("Случайный padding к каждому пакету (например, 16-64 или 27-97)")
+                            },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = settings.customRekeyAfterTime,
+                            onValueChange = {
+                                onCustomAwg3Changed(settings.customContentPadding, it)
+                            },
+                            label = { Text("RekeyAfterTime (сек.)") },
+                            placeholder = { Text("110-140") },
+                            supportingText = {
+                                Text("Интервал или диапазон смены ключей сессии (например, 110-140)")
+                            },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        SwitchSettingRow(
+                            title = "DisableCookies",
+                            subtitle = "Отключает cookie-ответы при активном зондировании DPI",
+                            checked = settings.customDisableCookies,
+                            onCheckedChange = onCustomDisableCookiesToggled
+                        )
+                    }
+                }
+            }
+        }
+
         // Junk Preset Card
         item(key = "awg_junk") {
             SettingsCard(
@@ -349,7 +437,7 @@ private fun AwgGeneralSettingsContent(
                     subtitle = if (settings.selectedSites.isNotEmpty()) {
                         "Отключите выбор сервисов ниже, чтобы использовать исключение LAN"
                     } else {
-                        "Локальная сеть (роутер, принтеры, NAS) пойдёт напрямую без VPN"
+                        "Локальная сеть (роутер, принтеры, NAS) пойдёт напрямую без VPN. На Android 13+ сохраняется основной маршрут."
                     },
                     checked = settings.excludeLan,
                     enabled = excludeLanEnabled,
@@ -384,7 +472,10 @@ private fun AwgGeneralSettingsContent(
 
                 ExternalHintLink(
                     text = "Списки IP-адресов: iplist.opencck.org",
-                    onClick = { uriHandler.openUri(IPLIST_URL) }
+                    onClick = {
+                        runCatching { uriHandler.openUri(IPLIST_URL) }
+                            .onFailure { onOpenUrlFailed() }
+                    }
                 )
             }
         }
@@ -507,20 +598,19 @@ private fun AwgGeneralSettingsContent(
                                 OutlinedTextField(
                                     value = settings.keepaliveSeconds,
                                     onValueChange = onKeepaliveSecondsChanged,
-                                    label = { Text("Интервал (секунды)") },
+                                    label = { Text("Интервал (секунды или диапазон)") },
                                     placeholder = { Text("25") },
                                     supportingText = {
-                                        Text("Рекомендуется 25 секунд для удержания соединения")
+                                        Text("Например: 25 или диапазон AWG 3.1 (20-30)")
                                     },
                                     singleLine = true,
-                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                                     modifier = Modifier.fillMaxWidth()
                                 )
                             }
 
                             SwitchSettingRow(
                                 title = "Собственный I1 (SNI)",
-                                subtitle = "Маскировка под реальный домен на Cloudflare: about.gitlab.com, osu.ppy.sh, code.blender.org",
+                                subtitle = "Для мобильного интернета (LTE) лучше подходят российские домены (dnevnik.ru, ozon.ru, yandex.ru)",
                                 checked = settings.customI1Enabled,
                                 onCheckedChange = onCustomI1Toggled
                             )
@@ -531,9 +621,9 @@ private fun AwgGeneralSettingsContent(
                                         value = settings.customI1Domain,
                                         onValueChange = onCustomI1DomainChanged,
                                         label = { Text("Домен для I1") },
-                                        placeholder = { Text("about.gitlab.com") },
+                                        placeholder = { Text("dnevnik.ru") },
                                         supportingText = {
-                                            Text("Выберите готовый домен Cloudflare ниже или введите свой")
+                                            Text("Выберите готовый домен ниже или введите свой")
                                         },
                                         singleLine = true,
                                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
@@ -605,7 +695,10 @@ private fun AwgGeneralSettingsContent(
                             }
                             ExternalHintLink(
                                 text = "Регистрация в Telegram-боте @warp_generator_bot для серверов llimonix",
-                                onClick = { uriHandler.openUri(BOT_URL) }
+                                onClick = {
+                                    runCatching { uriHandler.openUri(BOT_URL) }
+                                        .onFailure { onOpenUrlFailed() }
+                                }
                             )
                         }
                     }
@@ -747,6 +840,13 @@ private fun SettingsCard(
             content()
         }
     }
+}
+
+private fun awg3ModeDescription(mode: Awg3Mode): String = when (mode) {
+    Awg3Mode.OFF -> "Классический режим AWG 2.0: обфускация только стартовых пакетов (Jc/I1–I3)."
+    Awg3Mode.STANDARD -> "Рекомендуется для WARP: ContentPaddingAddition (16-64), плавающий RekeyAfterTime (110-140) и KeepaliveTimeout (8-14)."
+    Awg3Mode.ENHANCED -> "Максимальная маскировка для жёсткого DPI: усиленный padding (27-97), рандомизация всех таймеров и DisableCookies."
+    Awg3Mode.CUSTOM -> "Ручная настройка ContentPaddingAddition, RekeyAfterTime и DisableCookies."
 }
 
 private fun junkPresetDescription(preset: JunkPreset): String = when (preset) {

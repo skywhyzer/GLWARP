@@ -5,10 +5,12 @@ import com.glwarp.app.model.EndpointMemorySnapshot
 import com.glwarp.app.model.GeneratedConfig
 import com.glwarp.app.model.GeneratorSettings
 import com.glwarp.app.model.GeneratorTarget
+import com.glwarp.app.model.NetworkBucket
 import com.glwarp.app.model.ServerOption
 import com.glwarp.app.model.SplitTunnelSite
 import com.glwarp.app.model.WarpCredentials
 import com.glwarp.app.model.extractEndpoint
+import com.glwarp.app.model.resolveSniDomain
 import java.net.URLEncoder
 import java.util.Locale
 import java.util.UUID
@@ -32,7 +34,8 @@ class ConfigGenerator(
         settings: GeneratorSettings,
         creds: WarpCredentials,
         customI1Override: String? = null,
-        endpointMemory: EndpointMemorySnapshot = EndpointMemorySnapshot()
+        endpointMemory: EndpointMemorySnapshot = EndpointMemorySnapshot(),
+        preferFreshSni: Boolean = false
     ): GeneratedConfig {
         require(variant in 1..4) { "Unsupported AmneziaWG variant: $variant" }
 
@@ -41,7 +44,15 @@ class ConfigGenerator(
         val hasCustomI1 = settings.customI1Enabled && settings.customI1Domain.isNotBlank()
         val selectedSni: String? = when {
             hasCustomI1 -> settings.customI1Domain.trim()
-            variant == 2 || variant == 4 -> selectQuicSniDomain(endpointMemory.preferredSni)
+            variant == 2 || variant == 4 -> {
+                val effectivePreferred = if (preferFreshSni) null else endpointMemory.preferredSni
+                val preferRu = endpointMemory.networkBucket == NetworkBucket.MOBILE
+                selectQuicSniDomain(
+                    preferredSni = effectivePreferred,
+                    excludeDomains = endpointMemory.recentlyFailedSni,
+                    preferRuDomains = preferRu
+                )
+            }
             else -> null
         }
         val i1Value = when {
@@ -86,6 +97,17 @@ class ConfigGenerator(
             appendLine("H3 = 3")
             appendLine("H4 = 4")
             append(i1Value)
+            if (settings.isAwg3Enabled) {
+                settings.effectiveContentPadding?.let { append("\nContentPaddingAddition = $it") }
+                settings.effectiveRekeyAfterTime?.let { append("\nRekeyAfterTime = $it") }
+                settings.effectiveRekeyTimeout?.let { append("\nRekeyTimeout = $it") }
+                settings.effectiveRejectAfterTime?.let { append("\nRejectAfterTime = $it") }
+                settings.effectiveKeepaliveTimeout?.let { append("\nKeepaliveTimeout = $it") }
+                settings.effectiveMaxHandshakeAttempts?.let { append("\nMaxHandshakeAttempts = $it") }
+                if (settings.effectiveDisableCookies) {
+                    append("\nDisableCookies = 1")
+                }
+            }
             appendLine()
             appendLine()
             appendLine("[Peer]")
@@ -102,30 +124,55 @@ class ConfigGenerator(
             else -> GeneratorTarget.AWG_V4
         }
         val fileName = buildConfigFilename("WARPv$variant", randomNumber, settings)
+        val awgLabel = if (settings.isAwg3Enabled) "AWG 3.1" else "AWG 2.0"
         return GeneratedConfig(
             id = UUID.randomUUID().toString(),
             fileName = fileName,
             content = content,
             target = target,
             createdAtMillis = System.currentTimeMillis(),
-            summary = "AWG 2.0 • ${settings.server.label}",
+            summary = "$awgLabel • ${settings.server.label}",
             usedSniDomain = selectedSni
         )
     }
 
     /**
-     * Selects a clean QUIC SNI domain, prioritizing [preferredSni] when valid and not blocked,
-     * otherwise choosing 70% from [priorityCloudflareDomains] and 30% from [neutralRuDomains].
+     * Selects a clean QUIC SNI domain, prioritizing [preferredSni] when valid and not excluded,
+     * otherwise choosing strictly from [neutralRuDomains] when [preferRuDomains] is true (e.g.
+     * mobile LTE), or 70% from [neutralRuDomains] and 30% from [priorityCloudflareDomains].
      */
-    internal fun selectQuicSniDomain(preferredSni: String? = null): String {
+    internal fun selectQuicSniDomain(
+        preferredSni: String? = null,
+        excludeDomains: Set<String> = emptySet(),
+        preferRuDomains: Boolean = false
+    ): String {
+        val excludedLower = buildSet {
+            addAll(BLOCKED_SNI_DOMAINS)
+            excludeDomains.forEach { domain ->
+                val clean = domain.trim().lowercase(Locale.US)
+                if (clean.isNotEmpty()) add(clean)
+            }
+        }
         val preferred = preferredSni?.trim()?.takeIf {
-            it.isNotBlank() && it.lowercase(Locale.US) !in BLOCKED_SNI_DOMAINS
+            it.isNotBlank() && it.lowercase(Locale.US) !in excludedLower
         }
         if (preferred != null) return preferred
-        return if (random.nextInt(100) < 70) {
-            priorityCloudflareDomains.random(random)
+
+        val availableRu = neutralRuDomains.filter { it.lowercase(Locale.US) !in excludedLower }
+        val availableCf = priorityCloudflareDomains.filter { it.lowercase(Locale.US) !in excludedLower }
+
+        if (preferRuDomains) {
+            return when {
+                availableRu.isNotEmpty() -> availableRu.random(random)
+                availableCf.isNotEmpty() -> availableCf.random(random)
+                else -> neutralRuDomains.random(random)
+            }
+        }
+
+        return if (availableRu.isNotEmpty() && (availableCf.isEmpty() || random.nextInt(100) < 70)) {
+            availableRu.random(random)
         } else {
-            neutralRuDomains.random(random)
+            availableCf.ifEmpty { neutralRuDomains }.random(random)
         }
     }
 
@@ -166,16 +213,30 @@ class ConfigGenerator(
             interfaceParams["address"]?.takeIf { it.isNotBlank() }?.let {
                 add("local_address=${encodeUriComponent(it)}")
             }
+            interfaceParams["dns"]?.takeIf { it.isNotBlank() }?.let {
+                add("dns=${encodeUriComponent(it)}")
+            }
             interfaceParams["mtu"]?.takeIf { it.isNotBlank() }?.let {
                 add("mtu=${encodeUriComponent(it)}")
             }
             add("enable_amnezia=true")
-            listOf("jc", "jmin", "jmax", "h1", "h2", "h3", "h4", "i1", "i2", "i3").forEach { key ->
+            listOf("s1", "s2", "s3", "s4", "jc", "jmin", "jmax", "h1", "h2", "h3", "h4", "i1", "i2", "i3", "i4", "i5").forEach { key ->
                 interfaceParams[key]?.takeIf { it.isNotBlank() }?.let {
                     add("$key=${encodeUriComponent(it)}")
                 }
             }
+            AWG3_URI_KEY_MAP.forEach { (confKey, uriKey) ->
+                interfaceParams[confKey]?.takeIf { it.isNotBlank() }?.let {
+                    add("$uriKey=${encodeUriComponent(it)}")
+                }
+            }
             add("public_key=${encodeUriComponent(publicKey)}")
+            peerParams["presharedkey"]?.takeIf { it.isNotBlank() }?.let {
+                add("preshared_key=${encodeUriComponent(it)}")
+            }
+            peerParams["allowedips"]?.takeIf { it.isNotBlank() }?.let {
+                add("allowed_ips=${encodeUriComponent(it)}")
+            }
             peerParams["persistentkeepalive"]?.takeIf { it.isNotBlank() }?.let {
                 add("persistent_keepalive_interval=${encodeUriComponent(it)}")
             }
@@ -205,7 +266,7 @@ class ConfigGenerator(
             if (currentEndpoint != null) add(currentEndpoint)
         }
         val newEndpoint = if (settings.customEndpoint.isNotBlank()) {
-            val host = extractHost(settings.customEndpoint.trim())
+            val host = parseCustomEndpoint(settings.customEndpoint).formattedHost
             val verifiedMatch = endpointMemory.verifiedEndpoints.firstOrNull {
                 extractHost(it).equals(host, ignoreCase = true) &&
                     it !in effectiveExclusions &&
@@ -219,7 +280,7 @@ class ConfigGenerator(
                     candidate !in effectiveExclusions &&
                         candidate !in endpointMemory.recentlyFailedEndpoints
                 }.ifEmpty {
-                    val currentPort = currentEndpoint?.substringAfterLast(":", "")?.toIntOrNull()
+                    val currentPort = extractPort(currentEndpoint)
                     if (currentPort != null && ports.size > 1) {
                         ports.filter { it != currentPort }
                     } else {
@@ -241,8 +302,9 @@ class ConfigGenerator(
      */
     fun replaceEndpoint(config: GeneratedConfig, newEndpoint: String): GeneratedConfig {
         val cleanEndpoint = newEndpoint.trim()
+        val replacement = Regex.escapeReplacement("Endpoint = $cleanEndpoint")
         val updatedContent = if (ENDPOINT_LINE_REGEX.containsMatchIn(config.content)) {
-            ENDPOINT_LINE_REGEX.replaceFirst(config.content, "Endpoint = $cleanEndpoint")
+            ENDPOINT_LINE_REGEX.replaceFirst(config.content, replacement)
         } else {
             "${config.content.trimEnd()}\nEndpoint = $cleanEndpoint"
         }
@@ -252,6 +314,124 @@ class ConfigGenerator(
             createdAtMillis = System.currentTimeMillis(),
             summary = "${config.target.displayTitle} • $cleanEndpoint"
         )
+    }
+
+    /**
+     * Replaces or adds the QUIC `I1` obfuscation line in [config] using [explicitDomain] or a
+     * freshly selected Russian `.ru` SNI domain, preserving keys, Endpoint, AWG 3.1 parameters,
+     * Variant 4 `I2`/`I3` tags, and keepalive lines.
+     */
+    fun rerollSni(
+        config: GeneratedConfig,
+        endpointMemory: EndpointMemorySnapshot = EndpointMemorySnapshot(),
+        excludeSni: Set<String> = emptySet(),
+        explicitDomain: String? = null
+    ): GeneratedConfig {
+        val currentSni = config.resolveSniDomain()
+        val newSni = explicitDomain?.trim()?.takeIf { it.isNotBlank() }
+            ?: selectQuicSniDomain(
+                preferredSni = null,
+                excludeDomains = buildSet {
+                    addAll(excludeSni)
+                    addAll(endpointMemory.recentlyFailedSni)
+                    if (!currentSni.isNullOrBlank()) add(currentSni)
+                },
+                preferRuDomains = true
+            )
+        val newI1Line = QuicMaskGenerator.generateI1Line(newSni)
+        val contentWithoutSipI2 = removeExactLine(config.content, AWG_V3_I2)
+        val updatedContent = if (I1_LINE_REGEX.containsMatchIn(contentWithoutSipI2)) {
+            I1_LINE_REGEX.replaceFirst(contentWithoutSipI2, Regex.escapeReplacement(newI1Line))
+        } else {
+            insertLineInInterface(contentWithoutSipI2, newI1Line)
+        }
+        val endpoint = config.extractEndpoint()
+        val summary = buildString {
+            append(config.target.displayTitle)
+            append(" • SNI: ")
+            append(newSni)
+            if (!endpoint.isNullOrBlank()) {
+                append(" • ")
+                append(endpoint)
+            }
+        }
+        return config.copy(
+            id = UUID.randomUUID().toString(),
+            content = updatedContent,
+            createdAtMillis = System.currentTimeMillis(),
+            summary = summary,
+            usedSniDomain = newSni
+        )
+    }
+
+    /**
+     * Generates up to [count] candidate SNI domains for auto-picking, prioritizing
+     * [EndpointMemorySnapshot.preferredSni] (if not excluded), top Russian `.ru` domains, and
+     * remaining clean domains.
+     */
+    fun generateCandidateSniDomains(
+        currentSni: String?,
+        endpointMemory: EndpointMemorySnapshot = EndpointMemorySnapshot(),
+        count: Int = 6
+    ): List<String> {
+        if (count <= 0) return emptyList()
+        val excludedLower = buildSet {
+            addAll(BLOCKED_SNI_DOMAINS)
+            endpointMemory.recentlyFailedSni.forEach { add(it.trim().lowercase(Locale.US)) }
+            currentSni?.trim()?.takeIf { it.isNotBlank() }?.let { add(it.lowercase(Locale.US)) }
+        }
+        val candidates = LinkedHashSet<String>()
+
+        endpointMemory.preferredSni?.trim()
+            ?.takeIf { it.isNotBlank() && it.lowercase(Locale.US) !in excludedLower }
+            ?.let { candidates.add(it) }
+
+        val remainingTopRu = TOP_RU_SNI_DOMAINS.filter { it.lowercase(Locale.US) !in excludedLower }
+        for (domain in remainingTopRu) {
+            if (candidates.size >= count) break
+            candidates.add(domain)
+        }
+
+        val otherRu = neutralRuDomains
+            .filter { it !in TOP_RU_SNI_DOMAINS && it.lowercase(Locale.US) !in excludedLower }
+            .shuffled(random)
+        for (domain in otherRu) {
+            if (candidates.size >= count) break
+            candidates.add(domain)
+        }
+
+        for (domain in priorityCloudflareDomains.shuffled(random)) {
+            if (candidates.size >= count) break
+            if (domain.lowercase(Locale.US) !in excludedLower) {
+                candidates.add(domain)
+            }
+        }
+
+        return candidates.take(count).toList()
+    }
+
+    private fun removeExactLine(content: String, exactLine: String): String {
+        val lineSep = if (content.contains("\r\n")) "\r\n" else "\n"
+        return content.split('\n')
+            .map { it.removeSuffix("\r") }
+            .filterNot { it.trim() == exactLine }
+            .joinToString(lineSep)
+    }
+
+    private fun insertLineInInterface(content: String, lineToInsert: String): String {
+        val lineSep = if (content.contains("\r\n")) "\r\n" else "\n"
+        val lines = content.split('\n').map { it.removeSuffix("\r") }.toMutableList()
+        val peerIdx = lines.indexOfFirst { it.trim().equals("[Peer]", ignoreCase = true) }
+        if (peerIdx >= 0) {
+            var insertIdx = peerIdx
+            while (insertIdx > 0 && lines[insertIdx - 1].isBlank()) {
+                insertIdx--
+            }
+            lines.add(insertIdx, lineToInsert)
+        } else {
+            lines.add(lineToInsert)
+        }
+        return lines.joinToString(lineSep)
     }
 
     /**
@@ -273,7 +453,7 @@ class ConfigGenerator(
         val candidates = LinkedHashSet<String>()
 
         if (settings.customEndpoint.isNotBlank()) {
-            val host = extractHost(settings.customEndpoint.trim())
+            val host = parseCustomEndpoint(settings.customEndpoint).formattedHost
             endpointMemory.verifiedEndpoints
                 .asSequence()
                 .filter { extractHost(it).equals(host, ignoreCase = true) && it !in excluded }
@@ -376,25 +556,23 @@ class ConfigGenerator(
     ): String {
         val custom = settings.customEndpoint.trim()
         if (custom.isNotEmpty()) {
-            val hasPort = if (custom.startsWith("[")) {
-                custom.contains("]:")
-            } else {
-                custom.contains(":")
+            val parsed = parseCustomEndpoint(custom)
+            if (parsed.port != null) {
+                return "${parsed.formattedHost}:${parsed.port}"
             }
-            if (hasPort) return custom
 
             val verifiedCustom = endpointMemory.verifiedEndpoints.firstOrNull {
-                extractHost(it).equals(custom, ignoreCase = true) &&
+                extractHost(it).equals(parsed.formattedHost, ignoreCase = true) &&
                     it !in excludeEndpoints &&
                     it !in endpointMemory.recentlyFailedEndpoints
             }
             if (verifiedCustom != null) return verifiedCustom
 
             val availablePorts = ports.filter { port ->
-                val candidate = "$custom:$port"
+                val candidate = "${parsed.formattedHost}:$port"
                 candidate !in excludeEndpoints && candidate !in endpointMemory.recentlyFailedEndpoints
             }.ifEmpty { ports }
-            return "$custom:${availablePorts.random(random)}"
+            return "${parsed.formattedHost}:${availablePorts.random(random)}"
         }
 
         val verified = endpointMemory.verifiedEndpoints.firstOrNull {
@@ -434,13 +612,87 @@ class ConfigGenerator(
             "$prefix$octet:$port"
         }
 
-    private fun extractHost(endpoint: String): String {
+    internal data class ParsedEndpoint(
+        val formattedHost: String,
+        val port: Int?
+    )
+
+    internal fun parseCustomEndpoint(raw: String): ParsedEndpoint {
+        val s = raw.trim()
+        if (s.isEmpty()) {
+            throw IllegalArgumentException("Укажите корректный Endpoint")
+        }
+        if (s.any { it.isWhitespace() }) {
+            throw IllegalArgumentException("Endpoint не должен содержать пробелы: $s")
+        }
+        if (s.startsWith("[")) {
+            val closeIdx = s.indexOf(']')
+            if (closeIdx <= 1) {
+                throw IllegalArgumentException("Некорректный IPv6-адрес в Endpoint: $s")
+            }
+            val inner = s.substring(1, closeIdx)
+            if (!inner.contains(':') || !isValidIpv6Literal(inner)) {
+                throw IllegalArgumentException("Некорректный IPv6-адрес в Endpoint: $s")
+            }
+            val rest = s.substring(closeIdx + 1)
+            return when {
+                rest.isEmpty() -> ParsedEndpoint("[$inner]", null)
+                rest.startsWith(":") -> {
+                    val portStr = rest.substring(1)
+                    val port = portStr.toIntOrNull()?.takeIf { it in 1..65535 }
+                        ?: throw IllegalArgumentException("Некорректный порт в Endpoint (1–65535): $portStr")
+                    ParsedEndpoint("[$inner]", port)
+                }
+                else -> throw IllegalArgumentException("Некорректный формат Endpoint: $s")
+            }
+        }
+        if (s.contains(']')) {
+            throw IllegalArgumentException("Некорректный формат Endpoint: $s")
+        }
+        val colonCount = s.count { it == ':' }
         return when {
-            endpoint.startsWith("[") && endpoint.contains("]:") ->
-                endpoint.substringBefore("]:") + "]"
-            !endpoint.startsWith("[") && endpoint.contains(":") ->
-                endpoint.substringBeforeLast(":")
-            else -> endpoint
+            colonCount >= 2 -> {
+                if (!isValidIpv6Literal(s)) {
+                    throw IllegalArgumentException("Некорректный IPv6-адрес в Endpoint: $s")
+                }
+                ParsedEndpoint("[$s]", null)
+            }
+            colonCount == 1 -> {
+                val host = s.substringBefore(':')
+                val portStr = s.substringAfter(':')
+                if (host.isBlank()) {
+                    throw IllegalArgumentException("Не указан адрес в Endpoint: $s")
+                }
+                val port = portStr.toIntOrNull()?.takeIf { it in 1..65535 }
+                    ?: throw IllegalArgumentException("Некорректный порт в Endpoint (1–65535): $portStr")
+                ParsedEndpoint(host, port)
+            }
+            else -> ParsedEndpoint(s, null)
+        }
+    }
+
+    private fun isValidIpv6Literal(value: String): Boolean =
+        value.isNotEmpty() && value.all { ch ->
+            ch in '0'..'9' || ch in 'a'..'f' || ch in 'A'..'F' || ch == ':' || ch == '.'
+        }
+
+    private fun extractPort(endpoint: String?): Int? {
+        val s = endpoint?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        return when {
+            s.startsWith("[") -> s.substringAfter("]:", "").toIntOrNull()
+            s.count { it == ':' } == 1 -> s.substringAfter(':').toIntOrNull()
+            else -> null
+        }
+    }
+
+    private fun extractHost(endpoint: String): String {
+        val s = endpoint.trim()
+        return when {
+            s.startsWith("[") && s.contains("]:") -> s.substringBefore("]:") + "]"
+            s.startsWith("[") && s.endsWith("]") -> s
+            !s.startsWith("[") && s.count { it == ':' } >= 2 -> "[$s]"
+            !s.startsWith("[") && s.contains(":") -> s.substringBeforeLast(":")
+            else -> s
         }
     }
 
@@ -465,29 +717,43 @@ class ConfigGenerator(
     }
 
     private fun resolveAllowedIps(settings: GeneratorSettings): String {
-        if (settings.excludeLan) {
-            return splitTunnelProvider.getExcludeLanCidrs()
+        val raw = when {
+            settings.excludeLan -> splitTunnelProvider.getExcludeLanCidrs()
+            settings.selectedSites.isEmpty() -> if (settings.ipv6Enabled) "0.0.0.0/0, ::/0" else "0.0.0.0/0"
+            else -> SplitTunnelSite.entries
+                .filter { it in settings.selectedSites }
+                .joinToString(", ") { splitTunnelProvider.getSiteCidrs(it) }
         }
-        if (settings.selectedSites.isEmpty()) {
-            return if (settings.ipv6Enabled) "0.0.0.0/0, ::/0" else "0.0.0.0/0"
-        }
-        return SplitTunnelSite.entries
-            .filter { it in settings.selectedSites }
-            .joinToString(", ") { splitTunnelProvider.getSiteCidrs(it) }
+        if (settings.ipv6Enabled) return raw
+        return raw.split(",")
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && !it.contains(":") }
+            .joinToString(", ")
+            .ifEmpty { "0.0.0.0/0" }
     }
 
     private fun resolvePersistentKeepalive(enabled: Boolean, seconds: String): String {
         if (!enabled) return ""
         val trimmed = seconds.trim()
-        return when {
-            trimmed.isNotEmpty() && trimmed.all { it.isDigit() } -> "\nPersistentKeepalive = $trimmed"
-            trimmed.isEmpty() -> "\nPersistentKeepalive = 25"
-            else -> ""
-        }
+        if (trimmed.isEmpty()) return "\nPersistentKeepalive = 25"
+        val valid = GeneratorSettings.sanitizeAwgRange(trimmed)
+        return if (valid != null) "\nPersistentKeepalive = $valid" else ""
     }
 
     companion object {
-        private val ENDPOINT_LINE_REGEX = Regex("(?m)^Endpoint\\s*=\\s*([^\\r\\n]*)")
+        private val ENDPOINT_LINE_REGEX = Regex("(?im)^\\s*Endpoint\\s*=\\s*([^\\r\\n]*)")
+        private val I1_LINE_REGEX = Regex("(?im)^\\s*I1\\s*=\\s*([^\\r\\n]*)")
+        private val AWG3_URI_KEY_MAP = listOf(
+            "headerprotectionkey" to "header_protection_key",
+            "contentpaddingaddition" to "content_padding_addition",
+            "rekeyaftertime" to "rekey_after_time",
+            "rekeytimeout" to "rekey_timeout",
+            "rejectaftertime" to "reject_after_time",
+            "keepalivetimeout" to "keepalive_timeout",
+            "maxhandshakeattempts" to "max_handshake_attempts",
+            "randomtrailers" to "random_trailers",
+            "disablecookies" to "disable_cookies"
+        )
 
         private val BLOCKED_SNI_DOMAINS = setOf(
             "youtube.com",
@@ -510,15 +776,31 @@ class ConfigGenerator(
             "speed.cloudflare.com"
         )
 
-        val neutralRuDomains = listOf(
+        private val TOP_RU_SNI_DOMAINS = listOf(
+            "dnevnik.ru",
             "ozon.ru",
             "yandex.ru",
-            "mail.ru",
             "vk.ru",
+            "mail.ru",
+            "gosuslugi.ru"
+        )
+
+        val neutralRuDomains = listOf(
+            "dnevnik.ru",
+            "ozon.ru",
+            "yandex.ru",
+            "vk.ru",
+            "mail.ru",
+            "gosuslugi.ru",
+            "mos.ru",
+            "rzd.ru",
+            "kinopoisk.ru",
+            "wildberries.ru",
+            "avito.ru",
+            "sberbank.ru",
             "dzen.ru",
             "akbars.ru",
             "ivi.ru",
-            "dnevnik.ru",
             "edimdoma.ru",
             "is74.ru",
             "kopilkaurokov.ru",

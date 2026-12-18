@@ -1,10 +1,12 @@
 package com.glwarp.app.core
 
+import com.glwarp.app.model.Awg3Mode
 import com.glwarp.app.model.DnsOption
 import com.glwarp.app.model.EndpointMemorySnapshot
 import com.glwarp.app.model.GeneratorSettings
 import com.glwarp.app.model.GeneratorTarget
 import com.glwarp.app.model.JunkPreset
+import com.glwarp.app.model.NetworkBucket
 import com.glwarp.app.model.ServerOption
 import com.glwarp.app.model.SplitTunnelSite
 import com.glwarp.app.model.WarpCredentials
@@ -402,5 +404,334 @@ class ConfigGeneratorTest {
         assertTrue(uri!!.contains("i1="))
         assertTrue(uri.contains("i2="))
         assertTrue(uri.contains("i3="))
+    }
+
+    @Test
+    fun `customEndpoint supports bare IPv6, bracketed IPv6, IPv6 with port, and rejects invalid input`() {
+        val bareIpv6 = generator.generateAmneziaWg(
+            variant = 1,
+            settings = GeneratorSettings(customEndpoint = "2001:db8::1"),
+            creds = warpCreds
+        )
+        val bareEndpoint = bareIpv6.content.lines().first { it.startsWith("Endpoint = ") }
+        assertTrue(bareEndpoint.matches(Regex("^Endpoint = \\[2001:db8::1\\]:\\d+$")))
+
+        val bracketedOnly = generator.generateAmneziaWg(
+            variant = 1,
+            settings = GeneratorSettings(customEndpoint = "[2001:db8::1]"),
+            creds = warpCreds
+        )
+        val bracketedEndpoint = bracketedOnly.content.lines().first { it.startsWith("Endpoint = ") }
+        assertTrue(bracketedEndpoint.matches(Regex("^Endpoint = \\[2001:db8::1\\]:\\d+$")))
+
+        val withPort = generator.generateAmneziaWg(
+            variant = 1,
+            settings = GeneratorSettings(customEndpoint = "[2001:db8::1]:2408"),
+            creds = warpCreds
+        )
+        assertTrue(withPort.content.contains("Endpoint = [2001:db8::1]:2408"))
+
+        val rerolled = generator.rerollEndpoint(withPort, GeneratorSettings(customEndpoint = "2001:db8::1"))
+        val rerolledLine = rerolled.content.lines().first { it.startsWith("Endpoint = ") }
+        assertTrue(rerolledLine.matches(Regex("^Endpoint = \\[2001:db8::1\\]:\\d+$")))
+        assertNotEquals("Endpoint = [2001:db8::1]:2408", rerolledLine)
+
+        val invalidResult = runCatching {
+            generator.generateAmneziaWg(
+                variant = 1,
+                settings = GeneratorSettings(customEndpoint = "162.159.192.1:99999"),
+                creds = warpCreds
+            )
+        }
+        assertTrue(invalidResult.isFailure)
+    }
+
+    @Test
+    fun `excludeLan filters IPv6 CIDRs from AllowedIPs when ipv6Enabled is false`() {
+        val settings = GeneratorSettings(
+            excludeLan = true,
+            ipv6Enabled = false
+        )
+        val result = generator.generateAmneziaWg(1, settings, warpCreds)
+        assertTrue(result.content.contains("AllowedIPs = 1.0.0.0/8, 128.0.0.0/3\n"))
+        assertFalse(result.content.contains("::/1"))
+    }
+
+    @Test
+    fun `toWgUri and ConfigImporter round-trip preserves DNS, AllowedIPs, S1-S4, PSK, and I1-I3`() {
+        val raw = """
+            [Interface]
+            PrivateKey = cGFzc3dvcmQxMjM0NTY3ODkwMTIzNDU2Nzg5MDEyMzQ=
+            Address = 172.16.0.2/32, 2606:4700:110::2/128
+            DNS = 4.2.2.1, 4.2.2.2
+            MTU = 1360
+            S1 = 15
+            S2 = 25
+            S3 = 10
+            S4 = 20
+            Jc = 6
+            Jmin = 10
+            Jmax = 50
+            H1 = 1
+            H2 = 2
+            H3 = 3
+            H4 = 4
+            I1 = <c>
+            I2 = <r 24>
+            I3 = <r 53>
+
+            [Peer]
+            PublicKey = bm90YXJlYWxrZXkxMjM0NTY3ODkwMTIzNDU2Nzg5MDEyMzQ=
+            PresharedKey = cHJlc2hhcmVka2V5MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM=
+            AllowedIPs = 142.250.0.0/16, 149.154.160.0/20
+            Endpoint = 162.159.192.1:2408
+            PersistentKeepalive = 25
+        """.trimIndent()
+
+        val imported = ConfigImporter.importFromRaw(raw, "roundtrip.conf").getOrThrow()
+        val uri = generator.toWgUri(imported)
+        assertNotNull(uri)
+
+        val reimported = ConfigImporter.importFromRaw(uri!!).getOrThrow()
+        assertTrue(reimported.content.contains("DNS = 4.2.2.1, 4.2.2.2"))
+        assertTrue(reimported.content.contains("S1 = 15"))
+        assertTrue(reimported.content.contains("S2 = 25"))
+        assertTrue(reimported.content.contains("S3 = 10"))
+        assertTrue(reimported.content.contains("S4 = 20"))
+        assertTrue(reimported.content.contains("I1 = <c>"))
+        assertTrue(reimported.content.contains("I2 = <r 24>"))
+        assertTrue(reimported.content.contains("I3 = <r 53>"))
+        assertTrue(reimported.content.contains("PresharedKey = cHJlc2hhcmVka2V5MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM="))
+        assertTrue(reimported.content.contains("AllowedIPs = 142.250.0.0/16, 149.154.160.0/20"))
+        assertTrue(reimported.content.contains("PersistentKeepalive = 25"))
+    }
+
+    @Test
+    fun `replaceEndpoint replaces lowercase indented endpoint without creating duplicates`() {
+        val imported = ConfigImporter.importFromRaw(
+            """
+            [Interface]
+            PrivateKey = cGFzc3dvcmQxMjM0NTY3ODkwMTIzNDU2Nzg5MDEyMzQ=
+            Address = 172.16.0.2/32
+
+            [Peer]
+            PublicKey = bm90YXJlYWxrZXkxMjM0NTY3ODkwMTIzNDU2Nzg5MDEyMzQ=
+               endpoint = vpn.example.com:51820
+            """.trimIndent()
+        ).getOrThrow()
+
+        val updated = generator.replaceEndpoint(imported, "162.159.192.5:2408")
+        assertEquals(1, Regex("(?im)^\\s*endpoint\\s*=").findAll(updated.content).count())
+        assertTrue(updated.content.contains("Endpoint = 162.159.192.5:2408"))
+        assertFalse(updated.content.contains("vpn.example.com:51820"))
+    }
+
+    @Test
+    fun `Awg3Mode presets emit valid AWG 3_1 parameters parsed cleanly by Config_parse`() {
+        val clientKeyPair = KeyPair()
+        val peerKeyPair = KeyPair()
+        val realCreds = WarpCredentials(
+            privKey = clientKeyPair.privateKey.toBase64(),
+            peerPub = peerKeyPair.publicKey.toBase64(),
+            clientIpv4 = "172.16.0.2/32",
+            clientIpv6 = "2606:4700:110::2/128"
+        )
+
+        val offConfig = generator.generateAmneziaWg(
+            variant = 2,
+            settings = GeneratorSettings(awg3Mode = Awg3Mode.OFF),
+            creds = realCreds
+        )
+        assertFalse(offConfig.content.contains("ContentPaddingAddition"))
+        assertTrue(offConfig.summary.startsWith("AWG 2.0"))
+        Config.parse(BufferedReader(StringReader(offConfig.content)))
+
+        val standardConfig = generator.generateAmneziaWg(
+            variant = 2,
+            settings = GeneratorSettings(awg3Mode = Awg3Mode.STANDARD),
+            creds = realCreds
+        )
+        assertTrue(standardConfig.content.contains("ContentPaddingAddition = 16-64"))
+        assertTrue(standardConfig.content.contains("RekeyAfterTime = 110-140"))
+        assertTrue(standardConfig.content.contains("KeepaliveTimeout = 8-14"))
+        assertFalse(standardConfig.content.contains("DisableCookies"))
+        assertFalse(standardConfig.content.contains("HeaderProtectionKey"))
+        assertFalse(standardConfig.content.contains("RandomTrailers"))
+        assertTrue(standardConfig.summary.startsWith("AWG 3.1"))
+        val parsedStandard = Config.parse(BufferedReader(StringReader(standardConfig.content)))
+        assertEquals("16-64", parsedStandard.`interface`.contentPaddingAddition.orElse(null))
+
+        val enhancedConfig = generator.generateAmneziaWg(
+            variant = 4,
+            settings = GeneratorSettings(
+                awg3Mode = Awg3Mode.ENHANCED,
+                keepaliveEnabled = true,
+                keepaliveSeconds = "20-30"
+            ),
+            creds = realCreds
+        )
+        assertTrue(enhancedConfig.content.contains("ContentPaddingAddition = 27-97"))
+        assertTrue(enhancedConfig.content.contains("RekeyAfterTime = 95-130"))
+        assertTrue(enhancedConfig.content.contains("RekeyTimeout = 4-7"))
+        assertTrue(enhancedConfig.content.contains("RejectAfterTime = 165-195"))
+        assertTrue(enhancedConfig.content.contains("KeepaliveTimeout = 8-15"))
+        assertTrue(enhancedConfig.content.contains("MaxHandshakeAttempts = 18-24"))
+        assertTrue(enhancedConfig.content.contains("DisableCookies = 1"))
+        assertTrue(enhancedConfig.content.contains("PersistentKeepalive = 20-30"))
+        assertFalse(enhancedConfig.content.contains("HeaderProtectionKey"))
+        assertFalse(enhancedConfig.content.contains("RandomTrailers"))
+        val parsedEnhanced = Config.parse(BufferedReader(StringReader(enhancedConfig.content)))
+        assertEquals("20-30", parsedEnhanced.peers[0].persistentKeepalive.orElse(null))
+
+        val customConfig = generator.generateAmneziaWg(
+            variant = 2,
+            settings = GeneratorSettings(
+                awg3Mode = Awg3Mode.CUSTOM,
+                customContentPadding = "32-80",
+                customRekeyAfterTime = "100",
+                customDisableCookies = true
+            ),
+            creds = realCreds
+        )
+        assertTrue(customConfig.content.contains("ContentPaddingAddition = 32-80"))
+        assertTrue(customConfig.content.contains("RekeyAfterTime = 100"))
+        assertTrue(customConfig.content.contains("DisableCookies = 1"))
+        Config.parse(BufferedReader(StringReader(customConfig.content)))
+    }
+
+    @Test
+    fun `toWgUri and ConfigImporter round-trip preserves all 9 AWG 3_1 parameters`() {
+        val clientKeyPair = KeyPair()
+        val peerKeyPair = KeyPair()
+        val headerKey = KeyPair().publicKey.toBase64()
+        val raw = """
+            [Interface]
+            PrivateKey = ${clientKeyPair.privateKey.toBase64()}
+            Address = 172.16.0.2/32
+            DNS = 1.1.1.1
+            MTU = 1280
+            S1 = 15
+            S2 = 25
+            S3 = 12
+            S4 = 20
+            Jc = 6
+            Jmin = 10
+            Jmax = 50
+            H1 = 1001
+            H2 = 2002
+            H3 = 3003
+            H4 = 4004
+            I1 = <c>
+            HeaderProtectionKey = $headerKey
+            ContentPaddingAddition = 27-97
+            RekeyAfterTime = 110-140
+            RekeyTimeout = 4-7
+            RejectAfterTime = 165-195
+            KeepaliveTimeout = 8-15
+            MaxHandshakeAttempts = 18-24
+            RandomTrailers = 1
+            DisableCookies = 1
+
+            [Peer]
+            PublicKey = ${peerKeyPair.publicKey.toBase64()}
+            AllowedIPs = 0.0.0.0/0
+            Endpoint = 162.159.192.1:2408
+            PersistentKeepalive = 20-30
+        """.trimIndent()
+
+        val imported = ConfigImporter.importFromRaw(raw, "awg31.conf").getOrThrow()
+        assertTrue(imported.summary.contains("AWG 3.1"))
+
+        val uri = generator.toWgUri(imported)
+        assertNotNull(uri)
+
+        val reimported = ConfigImporter.importFromRaw(uri!!).getOrThrow()
+        assertTrue(reimported.summary.contains("AWG 3.1"))
+        val parsed = Config.parse(BufferedReader(StringReader(reimported.content)))
+        assertEquals(headerKey, parsed.`interface`.headerProtectionKey.get().toBase64())
+        assertEquals("27-97", parsed.`interface`.contentPaddingAddition.get())
+        assertEquals("110-140", parsed.`interface`.rekeyAfterTime.get())
+        assertEquals("4-7", parsed.`interface`.rekeyTimeout.get())
+        assertEquals("165-195", parsed.`interface`.rejectAfterTime.get())
+        assertEquals("8-15", parsed.`interface`.keepaliveTimeout.get())
+        assertEquals("18-24", parsed.`interface`.maxHandshakeAttempts.get())
+        assertEquals("1", parsed.`interface`.randomTrailers.get())
+        assertEquals("1", parsed.`interface`.disableCookies.get())
+        assertEquals("20-30", parsed.peers[0].persistentKeepalive.get())
+    }
+
+    @Test
+    fun `rerollSni replaces I1 with fresh RU domain, strips SIP I2, and preserves keys, Endpoint, and AWG 3_1`() {
+        val clientKeyPair = KeyPair()
+        val peerKeyPair = KeyPair()
+        val realCreds = WarpCredentials(
+            privKey = clientKeyPair.privateKey.toBase64(),
+            peerPub = peerKeyPair.publicKey.toBase64(),
+            clientIpv4 = "172.16.0.2/32",
+            clientIpv6 = "2606:4700:110::2/128"
+        )
+        val v3 = generator.generateAmneziaWg(
+            variant = 3,
+            settings = GeneratorSettings(
+                awg3Mode = Awg3Mode.STANDARD,
+                keepaliveEnabled = true,
+                keepaliveSeconds = "25",
+                customEndpoint = "188.114.97.8:1180"
+            ),
+            creds = realCreds
+        )
+        assertTrue(v3.content.contains(ConfigGenerator.AWG_V3_I2))
+
+        val rerolled = generator.rerollSni(v3)
+        assertNotEquals(v3.id, rerolled.id)
+        assertFalse(rerolled.content.contains(ConfigGenerator.AWG_V3_I2))
+        assertTrue(rerolled.usedSniDomain in ConfigGenerator.neutralRuDomains)
+        assertEquals(rerolled.usedSniDomain, QuicMaskGenerator.extractSniFromConfig(rerolled.content))
+        assertTrue(rerolled.content.contains("Endpoint = 188.114.97.8:1180"))
+        assertTrue(rerolled.content.contains("ContentPaddingAddition = 16-64"))
+        assertTrue(rerolled.content.contains("PersistentKeepalive = 25"))
+        Config.parse(BufferedReader(StringReader(rerolled.content)))
+
+        val v4 = generator.generateAmneziaWg(
+            variant = 4,
+            settings = GeneratorSettings(customEndpoint = "188.114.97.8:1180"),
+            creds = realCreds,
+            endpointMemory = EndpointMemorySnapshot(preferredSni = "cdnjs.cloudflare.com")
+        )
+        val rerolledV4 = generator.rerollSni(v4)
+        assertNotEquals("cdnjs.cloudflare.com", rerolledV4.usedSniDomain)
+        assertTrue(rerolledV4.usedSniDomain in ConfigGenerator.neutralRuDomains)
+        assertTrue(rerolledV4.content.contains(ConfigGenerator.AWG_V4_I2))
+        assertTrue(rerolledV4.content.contains(ConfigGenerator.AWG_V4_I3))
+    }
+
+    @Test
+    fun `mobile bucket prefers RU domains and preferFreshSni skips preferredSni`() {
+        val mobileMem = EndpointMemorySnapshot(
+            preferredSni = "cdnjs.cloudflare.com",
+            networkBucket = NetworkBucket.MOBILE
+        )
+        val fresh = generator.generateAmneziaWg(
+            variant = 2,
+            settings = GeneratorSettings(),
+            creds = warpCreds,
+            endpointMemory = mobileMem,
+            preferFreshSni = true
+        )
+        assertNotEquals("cdnjs.cloudflare.com", fresh.usedSniDomain)
+        assertTrue(fresh.usedSniDomain in ConfigGenerator.neutralRuDomains)
+
+        val candidates = generator.generateCandidateSniDomains(
+            currentSni = "dnevnik.ru",
+            endpointMemory = EndpointMemorySnapshot(
+                recentlyFailedSni = setOf("ozon.ru"),
+                networkBucket = NetworkBucket.MOBILE
+            ),
+            count = 5
+        )
+        assertEquals(5, candidates.size)
+        assertFalse("dnevnik.ru" in candidates)
+        assertFalse("ozon.ru" in candidates)
+        assertTrue(candidates.first() in ConfigGenerator.neutralRuDomains)
     }
 }

@@ -197,6 +197,17 @@ enum class JunkPreset(
     }
 }
 
+enum class Awg3Mode(val id: String, val label: String) {
+    OFF("off", "Выкл (AWG 2.0)"),
+    STANDARD("standard", "Стандарт 3.1"),
+    ENHANCED("enhanced", "Усиленный 3.1"),
+    CUSTOM("custom", "Свой");
+
+    companion object {
+        fun fromId(id: String?): Awg3Mode = entries.firstOrNull { it.id == id } ?: STANDARD
+    }
+}
+
 data class GeneratorSettings(
     val dns: DnsOption = DnsOption.CLOUDFLARE,
     val server: ServerOption = ServerOption.DEFAULT,
@@ -212,6 +223,10 @@ data class GeneratorSettings(
     val customJc: String = "6",
     val customJmin: String = "10",
     val customJmax: String = "50",
+    val awg3Mode: Awg3Mode = Awg3Mode.STANDARD,
+    val customContentPadding: String = "27-97",
+    val customRekeyAfterTime: String = "110-140",
+    val customDisableCookies: Boolean = false,
     val customEndpoint: String = "",
     val quickConnectVariant: Int = 2,
     val themeMode: AppThemeMode = AppThemeMode.SYSTEM,
@@ -246,6 +261,65 @@ data class GeneratorSettings(
 
     val hasJunkMtuConflict: Boolean
         get() = effectiveJmax >= resolvedMtu
+
+    val isAwg3Enabled: Boolean
+        get() = awg3Mode != Awg3Mode.OFF
+
+    val effectiveContentPadding: String?
+        get() = when (awg3Mode) {
+            Awg3Mode.OFF -> null
+            Awg3Mode.STANDARD -> "16-64"
+            Awg3Mode.ENHANCED -> "27-97"
+            Awg3Mode.CUSTOM -> sanitizeAwgRange(customContentPadding)
+        }
+
+    val effectiveRekeyAfterTime: String?
+        get() = when (awg3Mode) {
+            Awg3Mode.OFF -> null
+            Awg3Mode.STANDARD -> "110-140"
+            Awg3Mode.ENHANCED -> "95-130"
+            Awg3Mode.CUSTOM -> sanitizeAwgRange(customRekeyAfterTime)
+        }
+
+    val effectiveRekeyTimeout: String?
+        get() = if (awg3Mode == Awg3Mode.ENHANCED) "4-7" else null
+
+    val effectiveRejectAfterTime: String?
+        get() = if (awg3Mode == Awg3Mode.ENHANCED) "165-195" else null
+
+    val effectiveKeepaliveTimeout: String?
+        get() = when (awg3Mode) {
+            Awg3Mode.STANDARD -> "8-14"
+            Awg3Mode.ENHANCED -> "8-15"
+            Awg3Mode.OFF, Awg3Mode.CUSTOM -> null
+        }
+
+    val effectiveMaxHandshakeAttempts: String?
+        get() = if (awg3Mode == Awg3Mode.ENHANCED) "18-24" else null
+
+    val effectiveDisableCookies: Boolean
+        get() = when (awg3Mode) {
+            Awg3Mode.ENHANCED -> true
+            Awg3Mode.CUSTOM -> customDisableCookies
+            Awg3Mode.OFF, Awg3Mode.STANDARD -> false
+        }
+
+    companion object {
+        fun sanitizeAwgRange(raw: String): String? {
+            val clean = raw.trim()
+            if (clean.isEmpty()) return null
+            if (!clean.contains('-')) {
+                val single = clean.toIntOrNull() ?: return null
+                return if (single > 0) single.toString() else null
+            }
+            val parts = clean.split('-')
+            if (parts.size != 2) return null
+            val min = parts[0].trim().toIntOrNull() ?: return null
+            val max = parts[1].trim().toIntOrNull() ?: return null
+            if (min < 0 || max <= 0 || min > max) return null
+            return "$min-$max"
+        }
+    }
 }
 
 enum class WarpKeySource(val displayLabel: String) {
@@ -295,6 +369,10 @@ data class GeneratedConfig(
     val summary: String,
     val usedSniDomain: String? = null
 )
+
+fun GeneratedConfig.resolveSniDomain(): String? =
+    usedSniDomain?.trim()?.takeIf { it.isNotBlank() }
+        ?: com.glwarp.app.core.QuicMaskGenerator.extractSniFromConfig(content)
 
 fun GeneratedConfig.extractEndpoint(): String? =
     content.lineSequence()
@@ -355,7 +433,8 @@ data class VpnStatus(
 data class VpnTrafficStats(
     val rxBytes: Long = 0L,
     val txBytes: Long = 0L,
-    val lastHandshakeMillis: Long = 0L
+    val lastHandshakeMillis: Long = 0L,
+    val sessionId: Long = 0L
 )
 
 enum class DiagnosticCheckStatus {
@@ -395,10 +474,22 @@ data class EndpointStats(
     val avgHandshakeLatencyMs: Long = 0L
 )
 
+enum class NetworkBucket(val id: String, val label: String) {
+    WIFI("wifi", "Wi-Fi"),
+    MOBILE("mobile", "Мобильная сеть"),
+    OTHER("other", "Сеть");
+
+    companion object {
+        fun fromId(id: String?): NetworkBucket = entries.firstOrNull { it.id == id } ?: OTHER
+    }
+}
+
 data class EndpointMemorySnapshot(
     val verifiedEndpoints: List<String> = emptyList(),
     val recentlyFailedEndpoints: Set<String> = emptySet(),
-    val preferredSni: String? = null
+    val preferredSni: String? = null,
+    val recentlyFailedSni: Set<String> = emptySet(),
+    val networkBucket: NetworkBucket = NetworkBucket.OTHER
 )
 
 data class AutoPortPickerState(
