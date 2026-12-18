@@ -61,6 +61,7 @@ import androidx.compose.ui.unit.dp
 import androidx.core.graphics.drawable.toBitmap
 import com.glwarp.app.model.AppSplitMode
 import com.glwarp.app.model.InstalledAppInfo
+import com.glwarp.app.ui.components.CompactInfoChip
 import com.glwarp.app.ui.components.GlwarpHelpTopics
 import com.glwarp.app.ui.components.HelpIconButton
 import com.glwarp.app.ui.components.HelpTopic
@@ -418,18 +419,11 @@ private fun AppSplitTunnelRow(
                     modifier = Modifier.weight(1f, fill = false)
                 )
                 if (app.isRussian) {
-                    Surface(
-                        shape = RoundedCornerShape(6.dp),
-                        color = MaterialTheme.colorScheme.tertiaryContainer
-                    ) {
-                        Text(
-                            text = "РФ",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.onTertiaryContainer,
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                        )
-                    }
+                    CompactInfoChip(
+                        text = "РФ",
+                        containerColor = MaterialTheme.colorScheme.tertiaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onTertiaryContainer
+                    )
                 }
             }
             Text(
