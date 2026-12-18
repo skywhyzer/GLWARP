@@ -2,11 +2,14 @@ package com.glwarp.app.vpn
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.VpnService
 import androidx.core.content.ContextCompat
+import com.glwarp.app.model.AppSplitMode
 import com.glwarp.app.model.GeneratedConfig
 import com.glwarp.app.model.VpnConnectionState
 import com.glwarp.app.model.VpnStatus
+import com.glwarp.app.model.VpnTrafficStats
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -38,6 +41,9 @@ class GlwarpVpnManager private constructor(private val appContext: Context) {
     private val _vpnStatus = MutableStateFlow(VpnStatus())
     val vpnStatus: StateFlow<VpnStatus> = _vpnStatus.asStateFlow()
 
+    private val _vpnTrafficStats = MutableStateFlow(VpnTrafficStats())
+    val vpnTrafficStats: StateFlow<VpnTrafficStats> = _vpnTrafficStats.asStateFlow()
+
     private var statsJob: Job? = null
 
     private val noOpHandler = object : TunnelActionHandler {
@@ -61,6 +67,7 @@ class GlwarpVpnManager private constructor(private val appContext: Context) {
                 statsJob?.cancel()
                 statsJob = null
                 stopTunnelService()
+                _vpnTrafficStats.value = VpnTrafficStats()
                 _vpnStatus.value = VpnStatus(state = VpnConnectionState.DISCONNECTED)
             }
         }
@@ -72,7 +79,11 @@ class GlwarpVpnManager private constructor(private val appContext: Context) {
 
     fun prepareVpnIntent(context: Context): Intent? = VpnService.prepare(context)
 
-    suspend fun connect(config: GeneratedConfig): Result<Unit> = withContext(Dispatchers.IO) {
+    suspend fun connect(
+        config: GeneratedConfig,
+        appSplitMode: AppSplitMode = AppSplitMode.ALL,
+        splitAppPackages: Set<String> = emptySet()
+    ): Result<Unit> = withContext(Dispatchers.IO) {
         mutex.withLock {
             if (!config.target.supportsBuiltInVpn) {
                 return@withLock Result.failure(
@@ -84,8 +95,21 @@ class GlwarpVpnManager private constructor(private val appContext: Context) {
 
             try {
                 val sanitized = AwgConfigSanitizer.sanitizeForAwg2Backend(config.content)
+                val validPackages = if (appSplitMode == AppSplitMode.ALL || splitAppPackages.isEmpty()) {
+                    emptySet()
+                } else {
+                    val pm = appContext.packageManager
+                    splitAppPackages.filterTo(mutableSetOf()) { pkg ->
+                        pkg != appContext.packageName && isPackageInstalled(pm, pkg)
+                    }
+                }
+                val finalConfigText = AwgConfigSanitizer.applyAppSplitTunneling(
+                    rawConfig = sanitized.sanitizedConfig,
+                    mode = appSplitMode,
+                    packages = validPackages
+                )
                 val parsedConfig = Config.parse(
-                    BufferedReader(StringReader(sanitized.sanitizedConfig))
+                    BufferedReader(StringReader(finalConfigText))
                 )
                 val endpoint = AwgConfigSanitizer.extractEndpoint(config.content)
                 val displayLabel = endpoint.ifBlank { config.fileName }
@@ -94,6 +118,7 @@ class GlwarpVpnManager private constructor(private val appContext: Context) {
                 statsJob = null
                 runCatching { goBackend.setState(tunnel, Tunnel.State.DOWN, null) }
 
+                _vpnTrafficStats.value = VpnTrafficStats()
                 _vpnStatus.value = VpnStatus(
                     state = VpnConnectionState.CONNECTING,
                     activeConfig = config,
@@ -129,6 +154,7 @@ class GlwarpVpnManager private constructor(private val appContext: Context) {
                 statsJob = null
                 runCatching { goBackend.setState(tunnel, Tunnel.State.DOWN, null) }
                 stopTunnelService()
+                _vpnTrafficStats.value = VpnTrafficStats()
                 _vpnStatus.value = VpnStatus(state = VpnConnectionState.DISCONNECTED)
                 throw e
             } catch (e: Exception) {
@@ -136,6 +162,7 @@ class GlwarpVpnManager private constructor(private val appContext: Context) {
                 statsJob = null
                 runCatching { goBackend.setState(tunnel, Tunnel.State.DOWN, null) }
                 stopTunnelService()
+                _vpnTrafficStats.value = VpnTrafficStats()
                 val readableError = e.localizedMessage?.takeIf { it.isNotBlank() }
                     ?: e.javaClass.simpleName
                 _vpnStatus.value = VpnStatus(
@@ -162,6 +189,7 @@ class GlwarpVpnManager private constructor(private val appContext: Context) {
                 }
                 runCatching { goBackend.setState(tunnel, Tunnel.State.DOWN, null) }
                 stopTunnelService()
+                _vpnTrafficStats.value = VpnTrafficStats()
                 _vpnStatus.value = VpnStatus(state = VpnConnectionState.DISCONNECTED)
             }
         }
@@ -176,8 +204,11 @@ class GlwarpVpnManager private constructor(private val appContext: Context) {
     private fun startStatsPolling(displayLabel: String) {
         statsJob?.cancel()
         statsJob = scope.launch {
+            var lastNotificationUpdateMillis = 0L
+            var lastSubtitle = ""
             while (isActive) {
                 delay(STATS_POLL_INTERVAL_MS)
+                if (_vpnStatus.value.state != VpnConnectionState.CONNECTED) continue
                 val stats = runCatching { goBackend.getStatistics(tunnel) }.getOrNull() ?: continue
                 val rx = stats.totalRx()
                 val tx = stats.totalTx()
@@ -185,25 +216,38 @@ class GlwarpVpnManager private constructor(private val appContext: Context) {
                     .maxOfOrNull { key -> stats.peer(key)?.latestHandshakeEpochMillis ?: 0L }
                     ?: 0L
 
-                var isConnected = false
-                _vpnStatus.update { current ->
-                    if (current.state == VpnConnectionState.CONNECTED) {
-                        isConnected = true
-                        current.copy(
+                if (_vpnStatus.value.state != VpnConnectionState.CONNECTED) continue
+
+                _vpnTrafficStats.update { current ->
+                    val nextHandshake = maxOf(current.lastHandshakeMillis, latestHandshake)
+                    if (current.rxBytes == rx &&
+                        current.txBytes == tx &&
+                        current.lastHandshakeMillis == nextHandshake
+                    ) {
+                        current
+                    } else {
+                        VpnTrafficStats(
                             rxBytes = rx,
                             txBytes = tx,
-                            lastHandshakeMillis = maxOf(current.lastHandshakeMillis, latestHandshake)
+                            lastHandshakeMillis = nextHandshake
                         )
-                    } else {
-                        current
                     }
                 }
 
-                if (isConnected) {
-                    updateTunnelServiceNotification(
-                        title = "GLWARP VPN • $displayLabel",
-                        subtitle = "↓ ${formatBytes(rx)}  ↑ ${formatBytes(tx)}"
-                    )
+                val now = System.currentTimeMillis()
+                val subtitle = "↓ ${formatBytes(rx)}  ↑ ${formatBytes(tx)}"
+                if (now - lastNotificationUpdateMillis >= NOTIFICATION_UPDATE_INTERVAL_MS &&
+                    subtitle != lastSubtitle
+                ) {
+                    lastNotificationUpdateMillis = now
+                    lastSubtitle = subtitle
+                    runCatching {
+                        GlwarpTunnelService.updateNotificationIfRunning(
+                            context = appContext,
+                            title = "GLWARP VPN • $displayLabel",
+                            subtitle = subtitle
+                        )
+                    }
                 }
             }
         }
@@ -242,6 +286,15 @@ class GlwarpVpnManager private constructor(private val appContext: Context) {
         }
     }
 
+    private fun isPackageInstalled(packageManager: PackageManager, packageName: String): Boolean {
+        return try {
+            packageManager.getApplicationInfo(packageName, 0)
+            true
+        } catch (_: PackageManager.NameNotFoundException) {
+            false
+        }
+    }
+
     private fun formatBytes(bytes: Long): String {
         if (bytes < 1024L) return "$bytes B"
         val kb = bytes / 1024.0
@@ -253,7 +306,8 @@ class GlwarpVpnManager private constructor(private val appContext: Context) {
     }
 
     companion object {
-        private const val STATS_POLL_INTERVAL_MS = 1000L
+        private const val STATS_POLL_INTERVAL_MS = 2000L
+        private const val NOTIFICATION_UPDATE_INTERVAL_MS = 5000L
 
         @Volatile
         private var instance: GlwarpVpnManager? = null

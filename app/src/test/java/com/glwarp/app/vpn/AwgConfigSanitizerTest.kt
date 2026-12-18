@@ -1,5 +1,6 @@
 package com.glwarp.app.vpn
 
+import com.glwarp.app.model.AppSplitMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -132,5 +133,101 @@ class AwgConfigSanitizerTest {
             PrivateKey = abc
         """.trimIndent()
         assertEquals("", AwgConfigSanitizer.extractEndpoint(missing))
+    }
+
+    @Test
+    fun `applyAppSplitTunneling adds ExcludedApplications in EXCLUDE mode`() {
+        val raw = """
+            [Interface]
+            PrivateKey = cGFzc3dvcmQxMjM0NTY3ODkwMTIzNDU2Nzg5MDEyMzQ=
+            Address = 172.16.0.2/32
+
+            [Peer]
+            PublicKey = bm90YXJlYWxrZXkxMjM0NTY3ODkwMTIzNDU2Nzg5MDEyMzQ=
+            Endpoint = 162.159.192.1:2408
+        """.trimIndent()
+
+        val result = AwgConfigSanitizer.applyAppSplitTunneling(
+            rawConfig = raw,
+            mode = AppSplitMode.EXCLUDE,
+            packages = setOf(" ru.rostel ", "com.sberbank.online", "")
+        )
+
+        assertTrue(result.contains("ExcludedApplications = com.sberbank.online, ru.rostel"))
+        assertFalse(result.contains("IncludedApplications"))
+    }
+
+    @Test
+    fun `applyAppSplitTunneling adds IncludedApplications in INCLUDE mode`() {
+        val raw = """
+            [Interface]
+            PrivateKey = cGFzc3dvcmQxMjM0NTY3ODkwMTIzNDU2Nzg5MDEyMzQ=
+            Address = 172.16.0.2/32
+
+            [Peer]
+            PublicKey = bm90YXJlYWxrZXkxMjM0NTY3ODkwMTIzNDU2Nzg5MDEyMzQ=
+            Endpoint = 162.159.192.1:2408
+        """.trimIndent()
+
+        val result = AwgConfigSanitizer.applyAppSplitTunneling(
+            rawConfig = raw,
+            mode = AppSplitMode.INCLUDE,
+            packages = setOf("org.telegram.messenger", "com.discord")
+        )
+
+        assertTrue(result.contains("IncludedApplications = com.discord, org.telegram.messenger"))
+        assertFalse(result.contains("ExcludedApplications"))
+    }
+
+    @Test
+    fun `applyAppSplitTunneling removes split keys in ALL mode`() {
+        val raw = """
+            [Interface]
+            ExcludedApplications = ru.rostel
+            IncludedApplications = com.discord
+            PrivateKey = cGFzc3dvcmQxMjM0NTY3ODkwMTIzNDU2Nzg5MDEyMzQ=
+            Address = 172.16.0.2/32
+
+            [Peer]
+            PublicKey = bm90YXJlYWxrZXkxMjM0NTY3ODkwMTIzNDU2Nzg5MDEyMzQ=
+            Endpoint = 162.159.192.1:2408
+        """.trimIndent()
+
+        val result = AwgConfigSanitizer.applyAppSplitTunneling(
+            rawConfig = raw,
+            mode = AppSplitMode.ALL,
+            packages = setOf("ru.rostel")
+        )
+
+        assertFalse(result.contains("ExcludedApplications", ignoreCase = true))
+        assertFalse(result.contains("IncludedApplications", ignoreCase = true))
+        assertTrue(result.contains("PrivateKey = "))
+    }
+
+    @Test
+    fun `applyAppSplitTunneling replaces pre-existing ExcludedApplications and IncludedApplications`() {
+        val raw = """
+            [Interface]
+            PrivateKey = cGFzc3dvcmQxMjM0NTY3ODkwMTIzNDU2Nzg5MDEyMzQ=
+            excludedapplications = old.app.one
+            IncludedApplications = old.app.two
+            Address = 172.16.0.2/32
+
+            [Peer]
+            PublicKey = bm90YXJlYWxrZXkxMjM0NTY3ODkwMTIzNDU2Nzg5MDEyMzQ=
+            Endpoint = 162.159.192.1:2408
+        """.trimIndent()
+
+        val switchedToInclude = AwgConfigSanitizer.applyAppSplitTunneling(
+            rawConfig = raw,
+            mode = AppSplitMode.INCLUDE,
+            packages = setOf("com.google.android.youtube")
+        )
+
+        assertFalse(switchedToInclude.contains("old.app.one"))
+        assertFalse(switchedToInclude.contains("old.app.two"))
+        assertFalse(switchedToInclude.contains("ExcludedApplications", ignoreCase = true))
+        assertTrue(switchedToInclude.contains("IncludedApplications = com.google.android.youtube"))
+        assertEquals(1, Regex("IncludedApplications", RegexOption.IGNORE_CASE).findAll(switchedToInclude).count())
     }
 }

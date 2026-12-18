@@ -5,6 +5,7 @@ import android.app.Activity
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.provider.OpenableColumns
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -14,11 +15,17 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.glwarp.app.data.ConfigExporter
 import com.glwarp.app.ui.GlwarpApp
 import com.glwarp.app.ui.theme.GlwarpTheme
 import com.glwarp.app.viewmodel.GlwarpViewModel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
+import java.io.IOException
 
 class MainActivity : ComponentActivity() {
 
@@ -38,6 +45,76 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.RequestPermission()
     ) { _ ->
         // VPN connection proceeds regardless of notification permission outcome.
+    }
+
+    private val importConfigLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri == null) return@registerForActivityResult
+        val vm = ViewModelProvider(
+            this,
+            GlwarpViewModel.Factory(application)
+        )[GlwarpViewModel::class.java]
+
+        lifecycleScope.launch(Dispatchers.IO) {
+            val readResult = runCatching {
+                var displayName: String? = null
+                var reportedSize: Long? = null
+                contentResolver.query(
+                    uri,
+                    arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                    null,
+                    null,
+                    null
+                )?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val nameIndex = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        if (nameIndex >= 0 && !cursor.isNull(nameIndex)) {
+                            displayName = cursor.getString(nameIndex)
+                        }
+                        val sizeIndex = cursor.getColumnIndex(OpenableColumns.SIZE)
+                        if (sizeIndex >= 0 && !cursor.isNull(sizeIndex)) {
+                            reportedSize = cursor.getLong(sizeIndex)
+                        }
+                    }
+                }
+
+                if (reportedSize != null && reportedSize!! > MAX_IMPORT_FILE_BYTES) {
+                    throw IllegalArgumentException("Файл слишком большой (максимум 256 КБ)")
+                }
+
+                val bytes = contentResolver.openInputStream(uri)?.use { input ->
+                    val buffer = ByteArray(8192)
+                    val out = ByteArrayOutputStream()
+                    var totalRead = 0L
+                    while (true) {
+                        val count = input.read(buffer)
+                        if (count <= 0) break
+                        totalRead += count
+                        if (totalRead > MAX_IMPORT_FILE_BYTES) {
+                            throw IllegalArgumentException("Файл слишком большой (максимум 256 КБ)")
+                        }
+                        out.write(buffer, 0, count)
+                    }
+                    out.toByteArray()
+                } ?: throw IOException("Не удалось открыть выбранный файл")
+
+                String(bytes, Charsets.UTF_8) to displayName
+            }
+
+            withContext(Dispatchers.Main) {
+                readResult
+                    .onSuccess { (content, fileName) ->
+                        vm.onImportConfig(content, fileName)
+                    }
+                    .onFailure { error ->
+                        vm.notifyMessage(
+                            message = error.message ?: "Не удалось прочитать файл конфигурации",
+                            isError = true
+                        )
+                    }
+            }
+        }
     }
 
     private fun ensureNotificationPermission() {
@@ -61,13 +138,15 @@ class MainActivity : ComponentActivity() {
             val viewModel: GlwarpViewModel = viewModel(
                 factory = GlwarpViewModel.Factory(application)
             )
-            val uiState by viewModel.uiState.collectAsState()
+            val themeSettings by viewModel.themeSettings.collectAsState()
             val context = LocalContext.current
 
             GlwarpTheme(
-                themeMode = uiState.settings.themeMode,
-                dynamicColor = uiState.settings.dynamicColor
+                themeMode = themeSettings.first,
+                dynamicColor = themeSettings.second
             ) {
+                val uiState by viewModel.uiState.collectAsState()
+
                 GlwarpApp(
                     uiState = uiState,
                     viewModel = viewModel,
@@ -75,35 +154,74 @@ class MainActivity : ComponentActivity() {
                         ConfigExporter.copyToClipboard(context, config)
                         viewModel.notifyMessage("Конфиг скопирован в буфер обмена")
                     },
+                    onCopyText = { label, text, toastMessage ->
+                        ConfigExporter.copyText(context, label, text)
+                        viewModel.notifyMessage(toastMessage)
+                    },
+                    onCopyWgUri = { config ->
+                        val uri = viewModel.buildWgUri(config)
+                        if (uri != null) {
+                            ConfigExporter.copyText(context, "wg://", uri)
+                            viewModel.notifyMessage("Ссылка wg:// скопирована")
+                        } else {
+                            viewModel.notifyMessage(
+                                message = "Формат не поддерживает wg://",
+                                isError = true
+                            )
+                        }
+                    },
                     onSaveConfig = { config ->
-                        ConfigExporter.saveToDownloads(context, config)
-                            .onSuccess { savedPath ->
-                                viewModel.notifyMessage("Сохранено: $savedPath")
-                            }
-                            .onFailure { error ->
-                                viewModel.notifyMessage(
-                                    message = error.message ?: "Не удалось сохранить файл",
-                                    isError = true
-                                )
-                            }
+                        lifecycleScope.launch(Dispatchers.IO) {
+                            ConfigExporter.saveToDownloads(context, config)
+                                .onSuccess { savedPath ->
+                                    viewModel.notifyMessage("Сохранено: $savedPath")
+                                }
+                                .onFailure { error ->
+                                    viewModel.notifyMessage(
+                                        message = error.message ?: "Не удалось сохранить файл",
+                                        isError = true
+                                    )
+                                }
+                        }
                     },
                     onShareConfig = { config ->
-                        ConfigExporter.shareConfigFile(context, config)
-                            .onFailure { error ->
-                                viewModel.notifyMessage(
-                                    message = error.message ?: "Не удалось поделиться файлом",
-                                    isError = true
-                                )
+                        lifecycleScope.launch(Dispatchers.IO) {
+                            val intentResult = ConfigExporter.prepareShareIntent(context, config)
+                            withContext(Dispatchers.Main) {
+                                intentResult
+                                    .onSuccess { chooserIntent ->
+                                        runCatching { context.startActivity(chooserIntent) }
+                                            .onFailure { error ->
+                                                viewModel.notifyMessage(
+                                                    message = error.message ?: "Не удалось поделиться файлом",
+                                                    isError = true
+                                                )
+                                            }
+                                    }
+                                    .onFailure { error ->
+                                        viewModel.notifyMessage(
+                                            message = error.message ?: "Не удалось поделиться файлом",
+                                            isError = true
+                                        )
+                                    }
                             }
+                        }
                     },
                     onRequestVpnPermission = { intent ->
                         vpnPermissionLauncher.launch(intent)
                     },
                     onEnsureNotificationPermission = {
                         ensureNotificationPermission()
+                    },
+                    onPickConfigFile = {
+                        importConfigLauncher.launch(arrayOf("*/*"))
                     }
                 )
             }
         }
+    }
+
+    private companion object {
+        private const val MAX_IMPORT_FILE_BYTES = 256L * 1024L
     }
 }

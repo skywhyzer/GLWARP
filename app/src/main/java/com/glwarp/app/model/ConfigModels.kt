@@ -108,24 +108,6 @@ enum class SplitTunnelSite(val id: String, val label: String) {
     }
 }
 
-data class Awg3Params(
-    val contentPaddingAddition: String = "",
-    val maxHandshakeAttempts: String = "",
-    val keepaliveTimeout: String = "",
-    val rejectAfterTime: String = "",
-    val rekeyAfterTime: String = "",
-    val rekeyTimeout: String = ""
-) {
-    companion object {
-        const val PLACEHOLDER_CPA = "27-97"
-        const val PLACEHOLDER_MHA = "18-26"
-        const val PLACEHOLDER_KT = "9-16"
-        const val PLACEHOLDER_RAT = "171-196"
-        const val PLACEHOLDER_RKAT = "116-131"
-        const val PLACEHOLDER_RT = "6-9"
-    }
-}
-
 enum class AppThemeMode {
     SYSTEM,
     LIGHT,
@@ -136,9 +118,58 @@ enum class AppThemeMode {
     }
 }
 
+enum class AppRoute {
+    CONNECT,
+    CONFIGS,
+    GENERATOR,
+    SETTINGS,
+    DIAGNOSTICS,
+    APP_SPLIT_TUNNEL
+}
+
+object AppBackStack {
+    val INITIAL: List<AppRoute> = listOf(AppRoute.CONNECT)
+
+    fun navigateTo(stack: List<AppRoute>, route: AppRoute): List<AppRoute> {
+        val safeStack = stack.ifEmpty { INITIAL }
+        if (safeStack.last() == route) return safeStack
+        if (route == AppRoute.CONNECT) return INITIAL
+        val withoutDup = safeStack.filterNot { it == route }.ifEmpty { INITIAL }
+        return withoutDup + route
+    }
+
+    fun selectBottomTab(stack: List<AppRoute>, tab: AppRoute): List<AppRoute> {
+        val safeStack = stack.ifEmpty { INITIAL }
+        if (tab == AppRoute.CONNECT) return INITIAL
+        val current = safeStack.last()
+        if (current == tab) return safeStack
+        if (tab == AppRoute.CONFIGS && current == AppRoute.GENERATOR) {
+            val configsIdx = safeStack.lastIndexOf(AppRoute.CONFIGS)
+            return if (configsIdx >= 0) {
+                safeStack.subList(0, configsIdx + 1)
+            } else {
+                listOf(AppRoute.CONNECT, AppRoute.CONFIGS)
+            }
+        }
+        return navigateTo(safeStack, tab)
+    }
+
+    fun popBack(stack: List<AppRoute>): List<AppRoute> =
+        if (stack.size > 1) stack.dropLast(1) else INITIAL
+}
+
+enum class AppSplitMode(val id: String, val label: String) {
+    ALL("all", "Все приложения"),
+    EXCLUDE("exclude", "Исключить выбранные"),
+    INCLUDE("include", "Только выбранные");
+
+    companion object {
+        fun fromId(id: String?): AppSplitMode = entries.firstOrNull { it.id == id } ?: ALL
+    }
+}
+
 enum class SettingsSection {
     AWG,
-    CLASH,
     APP
 }
 
@@ -172,27 +203,17 @@ data class GeneratorSettings(
     val keepaliveSeconds: String = "",
     val customI1Enabled: Boolean = false,
     val customI1Domain: String = "",
-    val awg3Enabled: Boolean = false,
-    val awg3Params: Awg3Params = Awg3Params(),
-    val awg31Enabled: Boolean = false,
-    val awg31RandomTrailers: Boolean = true,
-    val awg31DisableCookies: Boolean = false,
     val junkPreset: JunkPreset = JunkPreset.STANDARD,
     val customJc: String = "6",
     val customJmin: String = "10",
     val customJmax: String = "50",
     val customEndpoint: String = "",
     val quickConnectVariant: Int = 2,
-    val clashForeignServers: Boolean = false,
-    val clashCombineMasque: Boolean = false,
-    val clashMtu: String = "",
-    val clashAwg3Enabled: Boolean = false,
-    val clashAwg3Params: Awg3Params = Awg3Params(),
-    val clashAwg31Enabled: Boolean = false,
-    val clashAwg31RandomTrailers: Boolean = true,
-    val clashAwg31DisableCookies: Boolean = false,
     val themeMode: AppThemeMode = AppThemeMode.SYSTEM,
-    val dynamicColor: Boolean = true
+    val dynamicColor: Boolean = true,
+    val selectedConfigId: String? = null,
+    val appSplitMode: AppSplitMode = AppSplitMode.ALL,
+    val splitAppPackages: Set<String> = emptySet()
 ) {
     val effectiveJc: Int
         get() = if (junkPreset == JunkPreset.CUSTOM) {
@@ -214,20 +235,6 @@ data class GeneratorSettings(
         } else {
             junkPreset.jmax
         }
-
-    val awgVersionLabel: String
-        get() = when {
-            awg31Enabled -> "3.1"
-            awg3Enabled -> "3.0"
-            else -> "2.0"
-        }
-
-    val clashAwgVersionLabel: String
-        get() = when {
-            clashAwg31Enabled -> "3.1"
-            clashAwg3Enabled -> "3.0"
-            else -> "2.0"
-        }
 }
 
 data class WarpCredentials(
@@ -238,9 +245,7 @@ data class WarpCredentials(
 )
 
 enum class ConfigFormat(val extension: String, val mimeType: String) {
-    CONF("conf", "text/plain"),
-    YAML("yaml", "text/yaml"),
-    JSON("json", "application/json")
+    CONF("conf", "text/plain")
 }
 
 enum class GeneratorTarget(
@@ -248,19 +253,18 @@ enum class GeneratorTarget(
     val category: String,
     val format: ConfigFormat
 ) {
-    AWG_V1("AWG (1 вариант)", "AmneziaWG", ConfigFormat.CONF),
-    AWG_V2("AWG (2 вариант)", "AmneziaWG", ConfigFormat.CONF),
-    AWG_V3("AWG (3 вариант)", "AmneziaWG", ConfigFormat.CONF),
-    CLASH_AWG("Clash AWG", "Clash", ConfigFormat.YAML),
-    CLASH_MASQUE("Clash MASQUE", "Clash", ConfigFormat.YAML),
-    WIRESOCK("WireSock AWG 2.0", "WireSock", ConfigFormat.CONF),
-    XRAY("Xray AWG 2.0", "Xray", ConfigFormat.JSON);
+    AWG_V1("1 вариант · Статическая", "AmneziaWG", ConfigFormat.CONF),
+    AWG_V2("2 вариант · QUIC", "AmneziaWG", ConfigFormat.CONF),
+    AWG_V3("3 вариант · SIP", "AmneziaWG", ConfigFormat.CONF),
+    IMPORTED("Свой конфиг", "Импорт", ConfigFormat.CONF);
 
     val supportsBuiltInVpn: Boolean
-        get() = this == AWG_V1 || this == AWG_V2 || this == AWG_V3
+        get() = true
 
     companion object {
         fun fromName(name: String?): GeneratorTarget = entries.firstOrNull { it.name == name } ?: AWG_V1
+
+        fun fromNameOrNull(name: String?): GeneratorTarget? = entries.firstOrNull { it.name == name }
     }
 }
 
@@ -272,6 +276,14 @@ data class GeneratedConfig(
     val createdAtMillis: Long,
     val summary: String
 )
+
+fun GeneratedConfig.extractEndpoint(): String? =
+    content.lineSequence()
+        .map { it.trim() }
+        .firstOrNull { it.startsWith("Endpoint", ignoreCase = true) && it.contains('=') }
+        ?.substringAfter('=')
+        ?.trim()
+        ?.takeIf { it.isNotBlank() }
 
 enum class VpnConnectionState {
     DISCONNECTED,
@@ -285,10 +297,47 @@ data class VpnStatus(
     val state: VpnConnectionState = VpnConnectionState.DISCONNECTED,
     val activeConfig: GeneratedConfig? = null,
     val endpoint: String = "",
-    val rxBytes: Long = 0L,
-    val txBytes: Long = 0L,
     val connectedSinceMillis: Long = 0L,
-    val lastHandshakeMillis: Long = 0L,
     val errorMessage: String? = null,
     val strippedAwg3Notice: Boolean = false
+)
+
+data class VpnTrafficStats(
+    val rxBytes: Long = 0L,
+    val txBytes: Long = 0L,
+    val lastHandshakeMillis: Long = 0L
+)
+
+enum class DiagnosticCheckStatus {
+    PENDING,
+    RUNNING,
+    OK,
+    WARNING,
+    ERROR
+}
+
+data class DiagnosticCheckItem(
+    val id: String,
+    val title: String,
+    val status: DiagnosticCheckStatus,
+    val detail: String
+)
+
+data class DiagnosticReport(
+    val isRunning: Boolean = false,
+    val completedAtMillis: Long = 0L,
+    val checks: List<DiagnosticCheckItem> = emptyList(),
+    val exitIp: String? = null,
+    val exitCountryCode: String? = null,
+    val exitColo: String? = null,
+    val warpState: String? = null,
+    val summaryTitle: String = "",
+    val summaryAdvice: String = ""
+)
+
+data class InstalledAppInfo(
+    val packageName: String,
+    val label: String,
+    val isSystem: Boolean,
+    val isRussian: Boolean
 )

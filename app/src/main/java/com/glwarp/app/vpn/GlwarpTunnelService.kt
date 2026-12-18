@@ -27,10 +27,11 @@ class GlwarpTunnelService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_START -> {
+                isServiceRunning = true
                 ensureNotificationChannel()
                 val title = intent.getStringExtra(EXTRA_TITLE) ?: DEFAULT_TITLE
                 val subtitle = intent.getStringExtra(EXTRA_SUBTITLE) ?: DEFAULT_SUBTITLE
-                val notification = buildNotification(title, subtitle)
+                val notification = buildNotification(this, title, subtitle)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                     startForeground(
                         NOTIFICATION_ID,
@@ -46,7 +47,7 @@ class GlwarpTunnelService : Service() {
                 ensureNotificationChannel()
                 val title = intent.getStringExtra(EXTRA_TITLE) ?: DEFAULT_TITLE
                 val subtitle = intent.getStringExtra(EXTRA_SUBTITLE) ?: DEFAULT_SUBTITLE
-                notificationManager.notify(NOTIFICATION_ID, buildNotification(title, subtitle))
+                notificationManager.notify(NOTIFICATION_ID, buildNotification(this, title, subtitle))
             }
 
             ACTION_DISCONNECT -> {
@@ -54,6 +55,7 @@ class GlwarpTunnelService : Service() {
             }
 
             ACTION_STOP -> {
+                isServiceRunning = false
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
             }
@@ -62,6 +64,11 @@ class GlwarpTunnelService : Service() {
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onDestroy() {
+        isServiceRunning = false
+        super.onDestroy()
+    }
 
     private fun ensureNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -72,38 +79,6 @@ class GlwarpTunnelService : Service() {
             )
             notificationManager.createNotificationChannel(channel)
         }
-    }
-
-    private fun buildNotification(title: String, subtitle: String): Notification {
-        val openIntent = Intent(this, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-        }
-        val contentPendingIntent = PendingIntent.getActivity(
-            this,
-            0,
-            openIntent,
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
-
-        val disconnectIntent = Intent(this, GlwarpTunnelService::class.java).apply {
-            action = ACTION_DISCONNECT
-        }
-        val disconnectPendingIntent = PendingIntent.getService(
-            this,
-            1,
-            disconnectIntent,
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
-
-        return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.ic_lock_lock)
-            .setContentTitle(title)
-            .setContentText(subtitle)
-            .setOngoing(true)
-            .setOnlyAlertOnce(true)
-            .setContentIntent(contentPendingIntent)
-            .addAction(0, "Отключить", disconnectPendingIntent)
-            .build()
     }
 
     companion object {
@@ -121,5 +96,48 @@ class GlwarpTunnelService : Service() {
 
         private const val DEFAULT_TITLE = "GLWARP VPN"
         private const val DEFAULT_SUBTITLE = "Подключение..."
+
+        @Volatile
+        private var isServiceRunning = false
+
+        fun updateNotificationIfRunning(context: Context, title: String, subtitle: String) {
+            if (!isServiceRunning) return
+            val appCtx = context.applicationContext
+            val manager = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                ?: return
+            manager.notify(NOTIFICATION_ID, buildNotification(appCtx, title, subtitle))
+        }
+
+        private fun buildNotification(context: Context, title: String, subtitle: String): Notification {
+            val openIntent = Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+            val contentPendingIntent = PendingIntent.getActivity(
+                context,
+                0,
+                openIntent,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+
+            val disconnectIntent = Intent(context, GlwarpTunnelService::class.java).apply {
+                action = ACTION_DISCONNECT
+            }
+            val disconnectPendingIntent = PendingIntent.getService(
+                context,
+                1,
+                disconnectIntent,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+
+            return NotificationCompat.Builder(context, CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.ic_lock_lock)
+                .setContentTitle(title)
+                .setContentText(subtitle)
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .setContentIntent(contentPendingIntent)
+                .addAction(0, "Отключить", disconnectPendingIntent)
+                .build()
+        }
     }
 }

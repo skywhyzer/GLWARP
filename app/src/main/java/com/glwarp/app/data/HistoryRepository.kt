@@ -3,9 +3,14 @@ package com.glwarp.app.data
 import android.content.Context
 import com.glwarp.app.model.GeneratedConfig
 import com.glwarp.app.model.GeneratorTarget
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -17,35 +22,82 @@ class HistoryRepository(context: Context) {
 
     private val historyFile = File(context.applicationContext.filesDir, FILE_NAME)
     private val lock = Any()
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
+    private val initialLoadDeferred = CompletableDeferred<Unit>()
+    private var initialLoadCompleted = false
+    private var clearedBeforeLoad = false
+    private val removedIdsBeforeLoad = mutableSetOf<String>()
 
-    private val _history = MutableStateFlow(load())
+    private val _history = MutableStateFlow<List<GeneratedConfig>>(emptyList())
     val history: StateFlow<List<GeneratedConfig>> = _history.asStateFlow()
+
+    init {
+        ioScope.launch {
+            try {
+                val loaded = load()
+                synchronized(lock) {
+                    initialLoadCompleted = true
+                    if (!clearedBeforeLoad) {
+                        val filteredLoaded = if (removedIdsBeforeLoad.isEmpty()) {
+                            loaded
+                        } else {
+                            loaded.filterNot { it.id in removedIdsBeforeLoad }
+                        }
+                        val merged = (_history.value + filteredLoaded)
+                            .distinctBy { it.id }
+                            .take(MAX_ENTRIES)
+                        _history.value = merged
+                    }
+                    removedIdsBeforeLoad.clear()
+                }
+            } finally {
+                initialLoadDeferred.complete(Unit)
+            }
+        }
+    }
+
+    suspend fun awaitLoaded() {
+        initialLoadDeferred.await()
+    }
 
     fun add(config: GeneratedConfig) {
         synchronized(lock) {
+            removedIdsBeforeLoad.remove(config.id)
             val updated = (listOf(config) + _history.value.filterNot { it.id == config.id })
                 .take(MAX_ENTRIES)
-            save(updated)
             _history.value = updated
+            scheduleSave()
         }
     }
 
     fun remove(id: String) {
         synchronized(lock) {
+            if (!initialLoadCompleted) {
+                removedIdsBeforeLoad.add(id)
+            }
             val updated = _history.value.filterNot { it.id == id }
             if (updated.size != _history.value.size) {
-                save(updated)
                 _history.value = updated
+                scheduleSave()
             }
         }
     }
 
     fun clearAll() {
         synchronized(lock) {
-            if (_history.value.isNotEmpty() || historyFile.exists()) {
-                save(emptyList())
-                _history.value = emptyList()
+            if (!initialLoadCompleted) {
+                clearedBeforeLoad = true
             }
+            removedIdsBeforeLoad.clear()
+            _history.value = emptyList()
+            scheduleSave()
+        }
+    }
+
+    private fun scheduleSave() {
+        ioScope.launch {
+            val snapshot = synchronized(lock) { _history.value }
+            save(snapshot)
         }
     }
 
@@ -92,11 +144,12 @@ class HistoryRepository(context: Context) {
         val fileName = obj.optString("fileName")
         val content = obj.optString("content")
         if (id.isBlank() || fileName.isBlank()) return null
+        val target = GeneratorTarget.fromNameOrNull(obj.optString("target")) ?: return null
         return GeneratedConfig(
             id = id,
             fileName = fileName,
             content = content,
-            target = GeneratorTarget.fromName(obj.optString("target")),
+            target = target,
             createdAtMillis = obj.optLong("createdAtMillis", 0L),
             summary = obj.optString("summary", "")
         )

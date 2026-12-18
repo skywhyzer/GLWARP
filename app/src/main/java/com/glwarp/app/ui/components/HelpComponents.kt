@@ -1,0 +1,536 @@
+package com.glwarp.app.ui.components
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.HelpOutline
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+
+data class HelpItem(
+    val title: String,
+    val description: String
+)
+
+data class HelpTopic(
+    val title: String,
+    val subtitle: String? = null,
+    val items: List<HelpItem>
+)
+
+@Composable
+fun HelpIconButton(
+    onClick: () -> Unit,
+    contentDescription: String = "Справка",
+    modifier: Modifier = Modifier
+) {
+    IconButton(
+        onClick = onClick,
+        modifier = modifier
+    ) {
+        Icon(
+            imageVector = Icons.AutoMirrored.Rounded.HelpOutline,
+            contentDescription = contentDescription,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(20.dp)
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun HelpBottomSheet(
+    topic: HelpTopic,
+    onDismiss: () -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = topic.title,
+                        style = MaterialTheme.typography.titleLarge
+                    )
+                    if (!topic.subtitle.isNullOrBlank()) {
+                        Text(
+                            text = topic.subtitle,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                IconButton(onClick = onDismiss) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "Закрыть"
+                    )
+                }
+            }
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 420.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                topic.items.forEach { item ->
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainer
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = item.title,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = item.description,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
+
+            Button(
+                onClick = onDismiss,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("Понятно")
+            }
+        }
+    }
+}
+
+@Composable
+fun HelpDialog(
+    topic: HelpTopic,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = topic.title,
+                    style = MaterialTheme.typography.titleLarge
+                )
+                if (!topic.subtitle.isNullOrBlank()) {
+                    Text(
+                        text = topic.subtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 360.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                topic.items.forEach { item ->
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = item.title,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = item.description,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Понятно")
+            }
+        }
+    )
+}
+
+object GlwarpHelpTopics {
+
+    val connectOverview = HelpTopic(
+        title = "Главный экран",
+        subtitle = "Быстрое подключение и управление туннелем",
+        items = listOf(
+            HelpItem(
+                title = "Кнопка подключения",
+                description = "Включает или отключает встроенный VPN AmneziaWG. Если у вас ещё нет ни одного конфига, при первом нажатии он создастся автоматически."
+            ),
+            HelpItem(
+                title = "Карточка профиля",
+                description = "Показывает выбранный профиль, адрес сервера, профиль мусора и DNS. Нажмите на неё, чтобы быстро переключиться на другой сохранённый конфиг."
+            ),
+            HelpItem(
+                title = "Handshake и статус связи",
+                description = "Когда туннель активен, карточка статистики показывает время, скачанный/отданный трафик и время последнего Handshake — подтверждения живой связи с Cloudflare."
+            ),
+            HelpItem(
+                title = "Кнопки восстановления",
+                description = "«Сменить порт» меняет порт и адрес без потери ключей, «Сменить мусор» перебирает профиль обфускации, а «Новый конфиг» открывает генератор."
+            )
+        )
+    )
+
+    val connectHandshake = HelpTopic(
+        title = "Что означает Handshake",
+        subtitle = "Индикатор реальной связи с сервером",
+        items = listOf(
+            HelpItem(
+                title = "Есть время (например, «5с назад»)",
+                description = "Связь с Cloudflare живая — пакеты успешно проходят через провайдера, интернет работает через туннель."
+            ),
+            HelpItem(
+                title = "«Ожидание…» дольше 10 секунд",
+                description = "Провайдер или ТСПУ блокирует текущий UDP-порт либо профиль маскировки. Нажмите «Сменить порт» или «Сменить мусор», чтобы сразу подобрать рабочий вариант."
+            )
+        )
+    )
+
+    val connectRecovery = HelpTopic(
+        title = "Быстрое восстановление",
+        subtitle = "Что нажимать, если сайты не открываются",
+        items = listOf(
+            HelpItem(
+                title = "Сменить порт",
+                description = "ТСПУ часто блокирует конкретный UDP-порт. Смена порта и адреса из 54 доступных вариантов за секунду «оживляет» туннель без потери ваших ключей WARP."
+            ),
+            HelpItem(
+                title = "Сменить мусор",
+                description = "Переключает профиль обфускации Jc/Jmin/Jmax на следующий. Помогает, если на текущем провайдере туннель не пробивает DPI-фильтрацию."
+            ),
+            HelpItem(
+                title = "Новый конфиг",
+                description = "Открывает экран создания конфига, где можно выбрать другой вариант маскировки (например, QUIC, статическую или SIP-маску)."
+            )
+        )
+    )
+
+    val configsOverview = HelpTopic(
+        title = "Раздел «Конфиги»",
+        subtitle = "Управление сохранёнными профилями",
+        items = listOf(
+            HelpItem(
+                title = "Статусы «Активен» и «Выбран»",
+                description = "«Активен» — туннель сейчас работает по этому профилю. «Выбран» — этот конфиг запустится при нажатии главной кнопки подключения."
+            ),
+            HelpItem(
+                title = "Кнопка «+ Создать конфиг»",
+                description = "Открывает генератор новых профилей AmneziaWG с вашими текущими настройками DNS, мусора и маршрутизации."
+            ),
+            HelpItem(
+                title = "Обновить ключи WARP",
+                description = "Сбрасывает кэшированную регистрацию Cloudflare, чтобы следующий конфиг получил полностью новую пару ключей."
+            ),
+            HelpItem(
+                title = "Экспорт .conf и wg://",
+                description = "Нажмите на любую карточку, чтобы просмотреть текст конфигурации, сохранить файл .conf или скопировать ссылку wg:// для сторонних клиентов."
+            )
+        )
+    )
+
+    val generatorOverview = HelpTopic(
+        title = "Варианты маскировки",
+        subtitle = "Какой вариант AmneziaWG выбрать",
+        items = listOf(
+            HelpItem(
+                title = "2 вариант · QUIC (рекомендуется)",
+                description = "Маскируется под обычный HTTPS/QUIC-трафик (как браузер). Лучше всего проходит современные блокировки провайдеров."
+            ),
+            HelpItem(
+                title = "1 вариант · Статическая маска",
+                description = "Классический стабильный пресет. Выбирайте его, если QUIC-вариант на вашем операторе работает нестабильно."
+            ),
+            HelpItem(
+                title = "3 вариант · SIP маска",
+                description = "Маскировка под VoIP/SIP-пакеты (интернет-телефония). Хороший запасной вариант для провайдеров с жёстким DPI."
+            ),
+            HelpItem(
+                title = "Обновить ключи WARP",
+                description = "Сбрасывает кэшированную регистрацию Cloudflare, чтобы следующий конфиг получил полностью новую пару ключей."
+            )
+        )
+    )
+
+    val warpKeys = HelpTopic(
+        title = "Ключи WARP",
+        subtitle = "Кэшированная регистрация Cloudflare",
+        items = listOf(
+            HelpItem(
+                title = "Зачем кэшируются ключи",
+                description = "Чтобы не создавать новое устройство в Cloudflare при каждой генерации — новые конфиги создаются почти мгновенно."
+            ),
+            HelpItem(
+                title = "Кнопка «Обновить ключи WARP»",
+                description = "Сбрасывает кэшированную регистрацию Cloudflare, чтобы следующий конфиг получил полностью новую пару ключей и новый внутренний адрес."
+            )
+        )
+    )
+
+    val settingsOverview = HelpTopic(
+        title = "Настройки GLWARP",
+        subtitle = "Параметры VPN-туннеля и интерфейса",
+        items = listOf(
+            HelpItem(
+                title = "Вкладка «VPN»",
+                description = "Настройки применяются ко всем новым конфигам: профиль мусора, DNS, раздельное туннелирование, MTU, IPv6, Keepalive, собственный I1 и сервер."
+            ),
+            HelpItem(
+                title = "Вкладка «Приложение»",
+                description = "Выбор темы оформления (системная, светлая, тёмная), динамические цвета Material You и сброс настроек конфига по умолчанию."
+            )
+        )
+    )
+
+    val settingsJunk = HelpTopic(
+        title = "Профиль мусора (Jc / Jmin / Jmax)",
+        subtitle = "Настройка обфускации первых пакетов",
+        items = listOf(
+            HelpItem(
+                title = "Что делают эти числа",
+                description = "Jc — сколько «мусорных» пакетов отправляется перед началом соединения; Jmin и Jmax — минимальный и максимальный размер каждого пакета. Это сбивает с толку DPI-фильтры."
+            ),
+            HelpItem(
+                title = "Стандарт (6 / 10 / 50)",
+                description = "Сбалансированный пресет по умолчанию — подходит большинству домашних и мобильных сетей."
+            ),
+            HelpItem(
+                title = "Декабрь (16 / 40 / 70)",
+                description = "Усиленный пресет с большим числом пакетов для провайдеров, которые режут базовые параметры."
+            ),
+            HelpItem(
+                title = "Большой (120 / 25 / 1000)",
+                description = "Максимальная плотность мусора. Пробуйте его, если стандартные пресеты не пробивают жёсткую блокировку."
+            ),
+            HelpItem(
+                title = "МГТС/МТС (5 / 40 / 70)",
+                description = "Специальный пресет, подобранный для стабильной работы на сетях МГТС и МТС."
+            ),
+            HelpItem(
+                title = "Мин (3 / 1 / 3) и Свой",
+                description = "«Мин» даёт минимальную задержку при старте, а «Свой» позволяет вручную задать Jc, Jmin и Jmax."
+            )
+        )
+    )
+
+    val settingsDns = HelpTopic(
+        title = "Выбор DNS",
+        subtitle = "Как разрешаются адреса сайтов",
+        items = listOf(
+            HelpItem(
+                title = "Обычный DNS (1.1.1.1, 8.8.8.8)",
+                description = "Быстрые публичные DNS от Cloudflare и Google. Работают стабильно в большинстве случаев."
+            ),
+            HelpItem(
+                title = "Транзитный DNS (4.2.2.1)",
+                description = "Полезен, если ваш провайдер блокирует или замедляет запросы к DNS Cloudflare (1.1.1.1)."
+            ),
+            HelpItem(
+                title = "DNS с разблокировкой (malw.link, geohide.ru, bezmezhau, geodema)",
+                description = "Пропускают отдельные сервисы через специальные прокси-DNS. Варианты с блокирующим режимом (malw.link, geohide.ru) автоматически отключают выбор отдельного сервера и сайтов."
+            )
+        )
+    )
+
+    val settingsSplitTunnel = HelpTopic(
+        title = "Раздельное туннелирование",
+        subtitle = "Какие приложения и адреса идут через VPN",
+        items = listOf(
+            HelpItem(
+                title = "По приложениям (для любого конфига)",
+                description = "Можно исключить выбранные приложения (например, банки, Госуслуги, маркетплейсы), чтобы они работали напрямую, или пустить через VPN только выбранные программы. Работает и для своих импортированных .conf."
+            ),
+            HelpItem(
+                title = "Кнопка «Исключить РФ-приложения»",
+                description = "Автоматически находит установленные российские сервисы (Сбер, Т-Банк, Альфа, ВТБ, Госуслуги, Ozon, Wildberries, Яндекс, VK и др.) и добавляет их в исключения. Telegram, WhatsApp, Discord и YouTube не исключаются."
+            ),
+            HelpItem(
+                title = "Исключить LAN",
+                description = "Пропускает домашнюю и офисную локальную сеть (роутер, принтеры, NAS, локальные серверы) напрямую, в обход VPN."
+            ),
+            HelpItem(
+                title = "Выбор конкретных сервисов (по IP)",
+                description = "Если отметить нужные сервисы (например, YouTube или Discord), в новых создаваемых конфигах через VPN пойдёт только их трафик."
+            )
+        )
+    )
+
+    val settingsAdvanced = HelpTopic(
+        title = "Дополнительные настройки",
+        subtitle = "Тонкая настройка соединения",
+        items = listOf(
+            HelpItem(
+                title = "Свой Endpoint",
+                description = "Адрес и порт сервера в формате IP:port (например, 162.159.192.1:2408). Оставьте пустым, чтобы приложение само выбирало из 54 портов WARP."
+            ),
+            HelpItem(
+                title = "MTU",
+                description = "Максимальный размер пакета: 1280 — самый стабильный для мобильных сетей, 1360 — баланс скорости и стабильности, 1420 — для чистых проводных сетей."
+            ),
+            HelpItem(
+                title = "IPv6",
+                description = "Включает маршрутизацию IPv6 внутри туннеля. Отключите, если провайдер плохо работает с IPv6 или сайты открываются с задержкой."
+            ),
+            HelpItem(
+                title = "PersistentKeepalive",
+                description = "Регулярно отправляет короткий сигнал, чтобы удерживать туннель живым через NAT и мобильную сеть (обычно 25 секунд)."
+            ),
+            HelpItem(
+                title = "Собственный I1 (SNI)",
+                description = "Маскирует стартовый пакет под обращение к реальному домену на Cloudflare (например, about.gitlab.com, osu.ppy.sh, code.blender.org)."
+            ),
+            HelpItem(
+                title = "Сервер",
+                description = "«Стандартный» использует обычный Cloudflare WARP. Серверы llimonix дают альтернативные маршруты, но требуют регистрации в боте @warp_generator_bot (кроме LTE-вариантов)."
+            )
+        )
+    )
+
+    val configExport = HelpTopic(
+        title = "Действия с конфигом",
+        subtitle = "Подключение и экспорт в другие клиенты",
+        items = listOf(
+            HelpItem(
+                title = "Подключить",
+                description = "Запускает встроенный AmneziaWG VPN прямо в GLWARP с этим профилем."
+            ),
+            HelpItem(
+                title = "Поделиться (.conf)",
+                description = "Отправляет файл конфигурации в мессенджер, облако или другое VPN-приложение."
+            ),
+            HelpItem(
+                title = "Сохранить в Загрузки",
+                description = "Сохраняет файл .conf в папку Загрузки на телефоне для резервной копии или ручного импорта."
+            ),
+            HelpItem(
+                title = "Копировать текст",
+                description = "Копирует содержимое конфига в буфер обмена."
+            ),
+            HelpItem(
+                title = "Скопировать wg://",
+                description = "Копирует специальную ссылку wg:// — она нужна для быстрого импорта профиля в сторонние клиенты (например, WgTunnel)."
+            )
+        )
+    )
+
+    val diagnosticsOverview = HelpTopic(
+        title = "Диагностика соединения",
+        subtitle = "Как читать результаты проверки",
+        items = listOf(
+            HelpItem(
+                title = "Сеть, DNS и зеркала WARP",
+                description = "Показывает, есть ли интернет на телефоне, резолвятся ли домены и доступны ли серверы для выдачи новых ключей Cloudflare WARP."
+            ),
+            HelpItem(
+                title = "Туннель, Handshake и UDP-эндпоинт",
+                description = "Если VPN подключён, а Handshake отсутствует дольше 8–10 секунд — провайдер, скорее всего, режет текущий порт или профиль мусора. Нажмите «Сменить порт» или «Сменить мусор»."
+            ),
+            HelpItem(
+                title = "Выходной IP и страна",
+                description = "Запрашивает cloudflare.com/cdn-cgi/trace и показывает ваш реальный внешний IP, страну выхода, узел Cloudflare (colo) и статус WARP."
+            )
+        )
+    )
+
+    val importConfigHelp = HelpTopic(
+        title = "Загрузка своего конфига",
+        subtitle = "Импорт .conf или ссылки wg://",
+        items = listOf(
+            HelpItem(
+                title = "Файл .conf (AmneziaWG / WireGuard)",
+                description = "Можно выбрать готовый файл .conf из памяти телефона или вставить его текст вручную. Поддерживаются как обычные WireGuard-конфиги, так и AmneziaWG с параметрами Jc/Jmin/Jmax/I1."
+            ),
+            HelpItem(
+                title = "Ссылка wg://",
+                description = "Поддерживается вставка ссылок формата wg://... из генераторов или других клиентов — приложение само преобразует её в .conf."
+            ),
+            HelpItem(
+                title = "Раздельное туннелирование",
+                description = "Исключения приложений из раздела «Настройки → Приложения для VPN» автоматически применяются даже к загруженным вручную конфигам."
+            )
+        )
+    )
+
+    val appSplitTunnelHelp = HelpTopic(
+        title = "Приложения для VPN",
+        subtitle = "Полноценное раздельное туннелирование",
+        items = listOf(
+            HelpItem(
+                title = "Режим «Исключить выбранные»",
+                description = "Весь телефон работает через VPN, а отмеченные приложения (например, российские банки, Госуслуги, такси и маркетплейсы) выходят напрямую без VPN."
+            ),
+            HelpItem(
+                title = "Режим «Только выбранные»",
+                description = "Через VPN работают только отмеченные приложения, а всё остальное идёт напрямую через сеть провайдера."
+            ),
+            HelpItem(
+                title = "Кнопка «Исключить РФ-приложения»",
+                description = "Автоматически отмечает найденные на телефоне российские приложения (ru.*, Сбер, Т-Банк, Альфа, ВТБ, Госуслуги, Ozon, WB, Яндекс, VK и др.), не трогая Telegram, WhatsApp, Discord и YouTube."
+            )
+        )
+    )
+}

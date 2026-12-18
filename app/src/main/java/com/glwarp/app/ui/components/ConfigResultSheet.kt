@@ -5,6 +5,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -21,6 +22,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.VpnKey
@@ -37,33 +39,35 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.glwarp.app.model.GeneratedConfig
-import com.glwarp.app.model.VpnConnectionState
-import com.glwarp.app.model.VpnStatus
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ConfigResultSheet(
     config: GeneratedConfig,
-    vpnStatus: VpnStatus,
+    isConnectedToThis: Boolean,
+    isVpnTransitioning: Boolean,
+    isDisconnecting: Boolean,
     onDismiss: () -> Unit,
     onConnectClick: (GeneratedConfig) -> Unit,
     onShare: (GeneratedConfig) -> Unit,
     onSave: (GeneratedConfig) -> Unit,
-    onCopy: (GeneratedConfig) -> Unit
+    onCopy: (GeneratedConfig) -> Unit,
+    onCopyWgUri: (GeneratedConfig) -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-
-    val isConnectedToThis = vpnStatus.activeConfig?.id == config.id &&
-        vpnStatus.state == VpnConnectionState.CONNECTED
-    val isConnecting = vpnStatus.state == VpnConnectionState.CONNECTING ||
-        vpnStatus.state == VpnConnectionState.DISCONNECTING
+    var showExportHelp by remember { mutableStateOf(false) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -122,11 +126,17 @@ fun ConfigResultSheet(
                     )
                 }
 
-                IconButton(onClick = onDismiss) {
-                    Icon(
-                        imageVector = Icons.Rounded.Close,
-                        contentDescription = "Закрыть"
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    HelpIconButton(
+                        onClick = { showExportHelp = true },
+                        contentDescription = "Справка о действиях с конфигом"
                     )
+                    IconButton(onClick = onDismiss) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Закрыть"
+                        )
+                    }
                 }
             }
 
@@ -178,18 +188,18 @@ fun ConfigResultSheet(
 
                 Button(
                     onClick = { onConnectClick(config) },
-                    enabled = !isConnecting,
+                    enabled = !isVpnTransitioning,
                     colors = buttonColors,
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    if (isConnecting) {
+                    if (isVpnTransitioning) {
                         CircularProgressIndicator(
                             modifier = Modifier.size(18.dp),
                             strokeWidth = 2.dp
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = if (vpnStatus.state == VpnConnectionState.DISCONNECTING) {
+                            text = if (isDisconnecting) {
                                 "Отключение…"
                             } else {
                                 "Подключение…"
@@ -210,10 +220,12 @@ fun ConfigResultSheet(
                             modifier = Modifier.size(18.dp)
                         )
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text(text = "Подключить в GLWARP")
+                        Text(text = "Подключить")
                     }
                 }
             }
+
+            val actionPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -221,51 +233,121 @@ fun ConfigResultSheet(
             ) {
                 FilledTonalButton(
                     onClick = { onShare(config) },
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.weight(1f),
+                    contentPadding = actionPadding
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Share,
                         contentDescription = null,
-                        modifier = Modifier.size(18.dp)
+                        modifier = Modifier.size(16.dp)
                     )
-                    Spacer(modifier = Modifier.width(6.dp))
+                    Spacer(modifier = Modifier.width(5.dp))
                     Text(
-                        text = "Поделиться",
-                        maxLines = 1,
+                        text = "Поделиться (.conf)",
+                        style = MaterialTheme.typography.labelMedium,
+                        maxLines = 2,
+                        textAlign = TextAlign.Center,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
 
                 FilledTonalButton(
                     onClick = { onSave(config) },
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.weight(1f),
+                    contentPadding = actionPadding
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Download,
                         contentDescription = null,
-                        modifier = Modifier.size(18.dp)
+                        modifier = Modifier.size(16.dp)
                     )
-                    Spacer(modifier = Modifier.width(6.dp))
+                    Spacer(modifier = Modifier.width(5.dp))
                     Text(
-                        text = "Сохранить",
-                        maxLines = 1,
+                        text = "Сохранить в Загрузки",
+                        style = MaterialTheme.typography.labelMedium,
+                        maxLines = 2,
+                        textAlign = TextAlign.Center,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
             }
 
-            FilledTonalButton(
-                onClick = { onCopy(config) },
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.ContentCopy,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp)
+            if (config.target.supportsBuiltInVpn) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    FilledTonalButton(
+                        onClick = { onCopy(config) },
+                        modifier = Modifier.weight(1f),
+                        contentPadding = actionPadding
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ContentCopy,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text(
+                            text = "Копировать текст",
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 2,
+                            textAlign = TextAlign.Center,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    FilledTonalButton(
+                        onClick = { onCopyWgUri(config) },
+                        modifier = Modifier.weight(1f),
+                        contentPadding = actionPadding
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Link,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text(
+                            text = "Скопировать wg://",
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 2,
+                            textAlign = TextAlign.Center,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
+                Text(
+                    text = "Ссылка wg:// нужна для быстрого импорта в сторонние клиенты (например, WgTunnel).",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(text = "Копировать")
+            } else {
+                FilledTonalButton(
+                    onClick = { onCopy(config) },
+                    modifier = Modifier.fillMaxWidth(),
+                    contentPadding = actionPadding
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.ContentCopy,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Копировать текст",
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                }
             }
         }
+    }
+
+    if (showExportHelp) {
+        HelpDialog(
+            topic = GlwarpHelpTopics.configExport,
+            onDismiss = { showExportHelp = false }
+        )
     }
 }

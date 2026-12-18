@@ -22,10 +22,14 @@ object ConfigExporter {
     private const val DOWNLOADS_SUBDIR = "GLWARP"
     private const val SHARE_CACHE_DIR = "configs"
 
-    fun copyToClipboard(context: Context, config: GeneratedConfig) {
+    fun copyText(context: Context, label: String, text: String) {
         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
-        val clip = ClipData.newPlainText(config.fileName, config.content)
+        val clip = ClipData.newPlainText(label, text)
         clipboard.setPrimaryClip(clip)
+    }
+
+    fun copyToClipboard(context: Context, config: GeneratedConfig) {
+        copyText(context, config.fileName, config.content)
     }
 
     fun saveToDownloads(context: Context, config: GeneratedConfig): Result<String> = runCatching {
@@ -67,7 +71,7 @@ object ConfigExporter {
         "Загрузки/$DOWNLOADS_SUBDIR/${config.fileName}"
     }
 
-    fun shareConfigFile(context: Context, config: GeneratedConfig): Result<Unit> = runCatching {
+    fun prepareShareIntent(context: Context, config: GeneratedConfig): Result<Intent> = runCatching {
         val shareDir = File(context.cacheDir, SHARE_CACHE_DIR).apply { mkdirs() }
         val file = File(shareDir, config.fileName)
         file.writeText(config.content, Charsets.UTF_8)
@@ -84,12 +88,14 @@ object ConfigExporter {
             clipData = ClipData.newRawUri(config.fileName, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-        val chooser = Intent.createChooser(sendIntent, config.fileName).apply {
+        Intent.createChooser(sendIntent, config.fileName).apply {
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             if (context !is Activity) {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
         }
-        context.startActivity(chooser)
     }
+
+    fun shareConfigFile(context: Context, config: GeneratedConfig): Result<Unit> =
+        prepareShareIntent(context, config).mapCatching { context.startActivity(it) }
 }

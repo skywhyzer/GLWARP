@@ -1,6 +1,5 @@
 package com.glwarp.app.core
 
-import com.glwarp.app.model.Awg3Params
 import com.glwarp.app.model.DnsOption
 import com.glwarp.app.model.GeneratedConfig
 import com.glwarp.app.model.GeneratorSettings
@@ -8,12 +7,14 @@ import com.glwarp.app.model.GeneratorTarget
 import com.glwarp.app.model.ServerOption
 import com.glwarp.app.model.SplitTunnelSite
 import com.glwarp.app.model.WarpCredentials
+import java.net.URLEncoder
+import java.util.Locale
 import java.util.UUID
 import kotlin.random.Random
 
 /**
- * Generates AmneziaWG, Clash (AWG & MASQUE), WireSock, and Xray configurations
- * matching the exact templates, constants, and obfuscation rules of the web generator.
+ * Generates AmneziaWG configurations matching the templates, constants, and obfuscation rules of
+ * the web generator.
  */
 class ConfigGenerator(
     private val splitTunnelProvider: SplitTunnelProvider,
@@ -49,7 +50,6 @@ class ConfigGenerator(
         }
         val dns = resolveDns(settings.dns, settings.ipv6Enabled)
         val mtuVal = resolveMtu(settings.mtu)
-        val awg3Config = buildAwg3ConfSection(settings)
         val allowedIps = resolveAllowedIps(settings)
         val persistentKeepalive = resolvePersistentKeepalive(
             settings.keepaliveEnabled,
@@ -74,7 +74,6 @@ class ConfigGenerator(
             appendLine("H3 = 3")
             appendLine("H4 = 4")
             append(i1Value)
-            append(awg3Config)
             appendLine()
             appendLine()
             appendLine("[Peer]")
@@ -96,501 +95,68 @@ class ConfigGenerator(
             content = content,
             target = target,
             createdAtMillis = System.currentTimeMillis(),
-            summary = "AWG ${settings.awgVersionLabel} • ${settings.server.label}"
+            summary = "AWG 2.0 • ${settings.server.label}"
         )
     }
 
     /**
-     * Generates a Clash Meta / Mihomo YAML configuration with 3 standard AWG profiles,
-     * optional combined MASQUE proxies, and optional foreign llimonix servers.
+     * Converts a built-in AmneziaWG [config] to a `wg://` import URI, or returns `null` if
+     * unsupported or missing required fields (`Endpoint`, `PrivateKey`, `PublicKey`).
      */
-    fun generateClashAwg(
-        settings: GeneratorSettings,
-        warpCreds: WarpCredentials,
-        masqueCreds: WarpCredentials? = null
-    ): GeneratedConfig {
-        val randomNumber = random.nextInt(10, 100)
-        val i1Value = QuicMaskGenerator.generateI1Tag(wiresockDomains.random(random))
-        val mtuVal = resolveMtu(settings.clashMtu)
-        val awg3cConfig = buildAwg3ClashSection(settings)
+    fun toWgUri(config: GeneratedConfig): String? {
+        if (!config.target.supportsBuiltInVpn) return null
 
-        val includeMasque = settings.clashCombineMasque && masqueCreds != null
-        val msqAnchor = if (includeMasque && masqueCreds != null) {
-            buildClashMasqueAnchor(masqueCreds)
-        } else {
-            ""
-        }
-        val msqg = if (includeMasque) CLASH_MASQUE_GROUP_ENTRIES else ""
-        val msqp = if (includeMasque) CLASH_MASQUE_PROXIES else ""
+        var section = ""
+        val interfaceParams = mutableMapOf<String, String>()
+        val peerParams = mutableMapOf<String, String>()
 
-        val awgAnchor: String
-        val foreignProxyBlock: String
-        val proxyGroup: String
-
-        if (settings.clashForeignServers) {
-            awgAnchor = buildString {
-                appendLine("awg: &awg")
-                appendLine("  amnezia-wg-option:")
-                appendLine("   version: 3")
-                appendLine("   jc: ${settings.effectiveJc}")
-                appendLine("   jmin: ${settings.effectiveJmin}")
-                appendLine("   jmax: ${settings.effectiveJmax}")
-                append("   i1: $AWGC_I1")
-                append(awg3cConfig)
+        for (rawLine in config.content.lineSequence()) {
+            val line = rawLine.trim()
+            if (line.isEmpty() || line.startsWith("#") || line.startsWith(";")) continue
+            if (line.startsWith("[") && line.endsWith("]")) {
+                section = line.substring(1, line.length - 1).trim().lowercase(Locale.US)
+                continue
             }
-            foreignProxyBlock = buildClashForeignProxies("[ *warp-common, *awg ]")
-            proxyGroup = buildClashProxyGroup(
-                groupName = "WARP + llimonix",
-                baseProxies = listOf("\"Стандартный 1\"", "\"Стандартный 2\"", "\"Стандартный 3\""),
-                msqg = msqg,
-                includeForeign = true
-            )
-        } else {
-            awgAnchor = ""
-            foreignProxyBlock = ""
-            proxyGroup = buildClashProxyGroup(
-                groupName = "WARP",
-                baseProxies = listOf("\"Стандартный 1\"", "\"Стандартный 2\"", "\"Стандартный 3\""),
-                msqg = msqg,
-                includeForeign = false
-            )
-        }
-
-        val content = buildString {
-            appendLine("warp-common: &warp-common")
-            appendLine("  type: wireguard")
-            appendLine("  ip: ${warpCreds.clientIpv4}")
-            appendLine("  ipv6: ${warpCreds.clientIpv6}")
-            appendLine("  private-key: ${warpCreds.privKey}")
-            appendLine("  public-key: ${warpCreds.peerPub}")
-            appendLine("  allowed-ips: ['0.0.0.0/0']")
-            appendLine("  udp: true")
-            appendLine("  mtu: $mtuVal")
-            appendLine("  remote-dns-resolve: true")
-            appendLine("  dns: [1.1.1.1, 1.0.0.1, 2606:4700:4700::1111, 2606:4700:4700::1001]")
-            if (awgAnchor.isNotEmpty()) appendLine(awgAnchor)
-            if (msqAnchor.isNotEmpty()) appendLine(msqAnchor)
-            appendLine("proxies:")
-            appendLine("- name: \"Стандартный 1\"")
-            appendLine("  <<: *warp-common")
-            appendLine("  server: 162.159.192.1")
-            appendLine("  port: 4500")
-            appendLine("  amnezia-wg-option:")
-            appendLine("   version: 3")
-            appendLine("   jc: ${settings.effectiveJc}")
-            appendLine("   jmin: ${settings.effectiveJmin}")
-            appendLine("   jmax: ${settings.effectiveJmax}")
-            append("   i1: $AWG_V1_TAG")
-            appendLine(awg3cConfig)
-            appendLine("- name: \"Стандартный 2\"")
-            appendLine("  <<: *warp-common")
-            appendLine("  server: 162.159.192.1")
-            appendLine("  port: 4500")
-            appendLine("  amnezia-wg-option:")
-            appendLine("   version: 3")
-            appendLine("   jc: ${settings.effectiveJc}")
-            appendLine("   jmin: ${settings.effectiveJmin}")
-            appendLine("   jmax: ${settings.effectiveJmax}")
-            append("   i1: $i1Value")
-            appendLine(awg3cConfig)
-            appendLine("- name: \"Стандартный 3\"")
-            appendLine("  <<: *warp-common")
-            appendLine("  server: 162.159.192.1")
-            appendLine("  port: 4500")
-            appendLine("  amnezia-wg-option:")
-            appendLine("   version: 3")
-            appendLine("   jc: ${settings.effectiveJc}")
-            appendLine("   jmin: ${settings.effectiveJmin}")
-            appendLine("   jmax: ${settings.effectiveJmax}")
-            appendLine("   i1: $AWG_V3_I1_TAG")
-            append("   i2: $AWG_V3_I2_TAG")
-            appendLine(awg3cConfig)
-            if (msqp.isNotEmpty()) appendLine(msqp)
-            if (foreignProxyBlock.isNotEmpty()) appendLine(foreignProxyBlock)
-            append(proxyGroup)
-        }
-
-        val summarySuffix = buildList {
-            add("AWG ${settings.clashAwgVersionLabel}")
-            if (includeMasque) add("MASQUE")
-            if (settings.clashForeignServers) add("Зарубежные")
-        }.joinToString(" + ")
-
-        return GeneratedConfig(
-            id = UUID.randomUUID().toString(),
-            fileName = "ClashWARP_${randomNumber}.yaml",
-            content = content,
-            target = GeneratorTarget.CLASH_AWG,
-            createdAtMillis = System.currentTimeMillis(),
-            summary = "Clash $summarySuffix"
-        )
-    }
-
-    /**
-     * Generates a Clash Meta / Mihomo YAML configuration for MASQUE, optionally adding
-     * foreign WireGuard/AWG llimonix servers when [settings.clashForeignServers] is enabled.
-     */
-    fun generateClashMasque(
-        settings: GeneratorSettings,
-        masqueCreds: WarpCredentials,
-        warpCreds: WarpCredentials? = null
-    ): GeneratedConfig {
-        val randomNumber = random.nextInt(10, 100)
-        val mtuVal = resolveMtu(settings.clashMtu)
-        val awg3cConfig = buildAwg3ClashSection(settings)
-
-        val includeForeign = settings.clashForeignServers && warpCreds != null
-        val proxySection: String
-        val proxyGroup: String
-
-        if (includeForeign && warpCreds != null) {
-            proxySection = buildString {
-                appendLine("warp-common: &warp-common")
-                appendLine("  type: wireguard")
-                appendLine("  ip: ${warpCreds.clientIpv4}")
-                appendLine("  ipv6: ${warpCreds.clientIpv6}")
-                appendLine("  private-key: ${warpCreds.privKey}")
-                appendLine("  public-key: ${warpCreds.peerPub}")
-                appendLine("  allowed-ips: ['0.0.0.0/0']")
-                appendLine("  udp: true")
-                appendLine("  mtu: $mtuVal")
-                appendLine("  remote-dns-resolve: true")
-                appendLine("  dns: [1.1.1.1, 1.0.0.1, 2606:4700:4700::1111, 2606:4700:4700::1001]")
-                appendLine("  amnezia-wg-option:")
-                appendLine("   version: 3")
-                appendLine("   jc: ${settings.effectiveJc}")
-                appendLine("   jmin: ${settings.effectiveJmin}")
-                appendLine("   jmax: ${settings.effectiveJmax}")
-                append("   i1: $AWGC_I1")
-                appendLine(awg3cConfig)
-                appendLine()
-                appendLine("proxies:")
-                append(buildClashForeignProxies("[ *warp-common ]"))
+            val eqIdx = line.indexOf('=')
+            if (eqIdx <= 0) continue
+            val key = line.substring(0, eqIdx).trim().lowercase(Locale.US)
+            val value = line.substring(eqIdx + 1).trim()
+            when (section) {
+                "interface" -> interfaceParams[key] = value
+                "peer" -> peerParams[key] = value
             }
-            proxyGroup = buildClashProxyGroup(
-                groupName = "WARP + llimonix",
-                baseProxies = listOf("\"MASQUE\"", "\"MASQUE h2\""),
-                msqg = "",
-                includeForeign = true
-            )
-        } else {
-            proxySection = "proxies:"
-            proxyGroup = buildClashProxyGroup(
-                groupName = "WARP",
-                baseProxies = listOf("\"MASQUE\"", "\"MASQUE h2\""),
-                msqg = "",
-                includeForeign = false
-            )
         }
 
-        val content = buildString {
-            appendLine(buildClashMasqueAnchor(masqueCreds))
-            appendLine()
-            appendLine(proxySection)
-            appendLine(CLASH_MASQUE_PROXIES)
-            appendLine()
-            append(proxyGroup)
-        }
+        val endpoint = peerParams["endpoint"]?.takeIf { it.isNotBlank() } ?: return null
+        val privateKey = interfaceParams["privatekey"]?.takeIf { it.isNotBlank() } ?: return null
+        val publicKey = peerParams["publickey"]?.takeIf { it.isNotBlank() } ?: return null
 
-        return GeneratedConfig(
-            id = UUID.randomUUID().toString(),
-            fileName = "ClashWARP_${randomNumber}.yaml",
-            content = content,
-            target = GeneratorTarget.CLASH_MASQUE,
-            createdAtMillis = System.currentTimeMillis(),
-            summary = if (includeForeign) "Clash MASQUE + Зарубежные" else "Clash MASQUE"
-        )
-    }
-
-    /**
-     * Generates a WireSock `.conf` configuration with QUIC/curl protocol masking.
-     */
-    fun generateWireSock(
-        settings: GeneratorSettings,
-        creds: WarpCredentials
-    ): GeneratedConfig {
-        val randomNumber = random.nextInt(10, 100)
-        val endpoint = generateEndpoint(settings)
-        val address = if (settings.ipv6Enabled) {
-            "${creds.clientIpv4}, ${creds.clientIpv6}"
-        } else {
-            creds.clientIpv4
-        }
-        val dns = resolveDns(settings.dns, settings.ipv6Enabled)
-        val mtuVal = resolveMtu(settings.mtu)
-        val allowedIps = resolveAllowedIps(settings)
-        val persistentKeepalive = resolvePersistentKeepalive(
-            settings.keepaliveEnabled,
-            settings.keepaliveSeconds
-        )
-        val randomDomain = if (settings.customI1Enabled && settings.customI1Domain.isNotBlank()) {
-            settings.customI1Domain.trim()
-        } else {
-            wiresockDomains.random(random)
-        }
-
-        val content = buildString {
-            appendLine("[Interface]")
-            appendLine("PrivateKey = ${creds.privKey}")
-            appendLine("Address = $address")
-            appendLine("DNS = $dns")
-            appendLine("MTU = $mtuVal")
-            appendLine("Jc = ${settings.effectiveJc}")
-            appendLine("Jmin = ${settings.effectiveJmin}")
-            appendLine("Jmax = ${settings.effectiveJmax}")
-            appendLine()
-            appendLine()
-            appendLine("# Protocol masking")
-            appendLine()
-            appendLine("Id = $randomDomain")
-            appendLine("Ip = quic")
-            appendLine("Ib = curl")
-            appendLine()
-            appendLine("[Peer]")
-            appendLine("PublicKey = ${creds.peerPub}")
-            appendLine("AllowedIPs = $allowedIps")
-            append("Endpoint = $endpoint")
-            append(persistentKeepalive)
-        }
-
-        val fileName = buildConfigFilename("WARPw", randomNumber, settings)
-        return GeneratedConfig(
-            id = UUID.randomUUID().toString(),
-            fileName = fileName,
-            content = content,
-            target = GeneratorTarget.WIRESOCK,
-            createdAtMillis = System.currentTimeMillis(),
-            summary = "WireSock • $randomDomain • ${settings.server.label}"
-        )
-    }
-
-    /**
-     * Generates an Xray-core JSON configuration with WireGuard outbound chained over a
-     * `freedom` noise-out dialerProxy.
-     */
-    fun generateXray(
-        settings: GeneratorSettings,
-        creds: WarpCredentials
-    ): GeneratedConfig {
-        val randomNumber = random.nextInt(10, 100)
-        val prefix = buildConfigPrefix(settings)
-        val endpoint = generateEndpoint(settings)
-
-        val i1Value = if (settings.customI1Enabled && settings.customI1Domain.isNotBlank()) {
-            val i1Line = QuicMaskGenerator.generateI1Line(settings.customI1Domain.trim())
-            HEX_EXTRACT_REGEX.find(i1Line)?.groupValues?.get(1).orEmpty()
-        } else {
-            XRAY_NOISE_OPTIONS.random(random)
-        }
-
-        val dnsList = resolveDns(settings.dns, settings.ipv6Enabled)
-            .split(",")
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-        val dnsServers = dnsList.joinToString(",\n") { "            \"$it\"" }
-
-        val ipv6Addr = if (settings.ipv6Enabled) {
-            ",\n                    \"${creds.clientIpv6}/128\""
-        } else {
-            ""
-        }
-        val ipv6Allowed = if (settings.ipv6Enabled) {
-            ",\n                            \"::/0\""
-        } else {
-            ""
-        }
-
-        val mtuInt = resolveMtu(settings.mtu).toIntOrNull() ?: 1280
-        val persistentKeepalive = if (settings.keepaliveEnabled) {
-            val trimmed = settings.keepaliveSeconds.trim()
-            when {
-                trimmed.isNotEmpty() && trimmed.all { it.isDigit() } ->
-                    "\n                        \"keepAlive\": $trimmed,"
-                trimmed.isEmpty() ->
-                    "\n                        \"keepAlive\": 25,"
-                else -> ""
+        val queryParams = buildList {
+            add("private_key=${encodeUriComponent(privateKey)}")
+            interfaceParams["address"]?.takeIf { it.isNotBlank() }?.let {
+                add("local_address=${encodeUriComponent(it)}")
             }
-        } else {
-            ""
-        }
-
-        val content = """{
-    "dns": {
-        "servers": [
-$dnsServers
-        ]
-    },
-    "inbounds": [
-        {
-            "listen": "127.0.0.1",
-            "port": 10808,
-            "protocol": "socks",
-            "settings": {
-                "auth": "noauth",
-                "udp": true
-            },
-            "sniffing": {
-                "destOverride": [
-                    "http",
-                    "tls"
-                ],
-                "enabled": true
-            },
-            "tag": "socks-in"
-        },
-        {
-            "listen": "127.0.0.1",
-            "port": 10809,
-            "protocol": "http",
-            "settings": {
-            },
-             "sniffing": {
-                "destOverride": [
-                    "http",
-                    "tls"
-                ],
-                "enabled": true
-            },
-            "tag": "http-in"
-        }
-    ],
-    "log": {
-        "loglevel": "warning"
-    },
-    "meta": null,
-    "outbounds": [
-        {
-            "protocol": "wireguard",
-            "settings": {
-                "address": [
-                    "${creds.clientIpv4}/32"$ipv6Addr
-                ],
-                "mtu": $mtuInt,
-                "peers": [
-                    {
-                        "allowedIPs": [
-                            "0.0.0.0/0"$ipv6Allowed
-                        ],
-                        "endpoint": "$endpoint",$persistentKeepalive
-                        "publicKey": "${creds.peerPub}"
-                    }
-                ],
-                "secretKey": "${creds.privKey}"
-            },
-            "streamSettings": {
-                "sockopt": {
-                    "dialerProxy": "noise-out"
+            interfaceParams["mtu"]?.takeIf { it.isNotBlank() }?.let {
+                add("mtu=${encodeUriComponent(it)}")
+            }
+            add("enable_amnezia=true")
+            listOf("jc", "jmin", "jmax", "h1", "h2", "h3", "h4", "i1").forEach { key ->
+                interfaceParams[key]?.takeIf { it.isNotBlank() }?.let {
+                    add("$key=${encodeUriComponent(it)}")
                 }
-            },
-            "tag": "warp"
-        },
-        {
-            "protocol": "freedom",
-            "settings": {
-                "domainStrategy": "AsIs",
-                "noises": [
-                    {
-                        "delay": "1-2",
-                        "packet": "$i1Value",
-                        "type": "hex"
-                    },
-                    {
-                        "delay": "1-3",
-                        "packet": "23-911",
-                        "type": "rand"
-                    },
-                    {
-                        "delay": "1-3",
-                        "packet": "23-911",
-                        "type": "rand"
-                    },
-                    {
-                        "delay": "1-3",
-                        "packet": "23-911",
-                        "type": "rand"
-                    },
-                    {
-                        "delay": "1-3",
-                        "packet": "23-911",
-                        "type": "rand"
-                    },
-                    {
-                        "delay": "1-3",
-                        "packet": "23-911",
-                        "type": "rand"
-                    },
-                    {
-                        "delay": "1-3",
-                        "packet": "23-911",
-                        "type": "rand"
-                    },
-                    {
-                        "delay": "1-3",
-                        "packet": "23-911",
-                        "type": "rand"
-                    },
-                    {
-                        "delay": "1-3",
-                        "packet": "23-911",
-                        "type": "rand"
-                    }
-                ]
-            },
-            "tag": "noise-out"
-        }
-    ],
-    "remarks": "${prefix}WARP",
-    "routing": {
-        "domainStrategy": "IPIfNonMatch",
-        "rules": [
-            {
-                "outboundTag": "noise-out",
-                "port": "53",
-                "type": "field"
-            },
-            {
-                "network": "tcp,udp",
-                "outboundTag": "warp",
-                "type": "field"
             }
-        ]
-    }
-}"""
+            add("public_key=${encodeUriComponent(publicKey)}")
+            peerParams["persistentkeepalive"]?.takeIf { it.isNotBlank() }?.let {
+                add("persistent_keepalive_interval=${encodeUriComponent(it)}")
+            }
+        }.joinToString("&")
 
-        val fileName = buildConfigFilename("XrayWARP", randomNumber, settings, extension = "json")
-        return GeneratedConfig(
-            id = UUID.randomUUID().toString(),
-            fileName = fileName,
-            content = content,
-            target = GeneratorTarget.XRAY,
-            createdAtMillis = System.currentTimeMillis(),
-            summary = "Xray AWG 2.0 • ${settings.server.label}"
-        )
+        val name = encodeUriComponent(config.fileName.substringBeforeLast("."))
+        return "wg://$endpoint?$queryParams#$name"
     }
 
-    /**
-     * Generates randomized AWG 3.0 range parameters matching `randomizeAwg3()` in `script.js`.
-     */
-    fun randomizeAwg3Params(): Awg3Params = Awg3Params(
-        contentPaddingAddition = randomRange(5, 49, 50, 110),
-        maxHandshakeAttempts = randomRange(5, 24, 25, 40),
-        keepaliveTimeout = randomRange(5, 10, 11, 25),
-        rejectAfterTime = randomRange(50, 99, 100, 200),
-        rekeyAfterTime = randomRange(50, 99, 100, 150),
-        rekeyTimeout = randomRange(3, 9, 10, 15)
-    )
-
-    /**
-     * Returns the chat-recommended balanced AWG 3.0 range parameters.
-     */
-    fun chatRecommendedAwg3Params(): Awg3Params = Awg3Params(
-        contentPaddingAddition = "10-100",
-        maxHandshakeAttempts = "15-20",
-        keepaliveTimeout = "7-13",
-        rejectAfterTime = "150-180",
-        rekeyAfterTime = "100-120",
-        rekeyTimeout = "3-8"
-    )
+    private fun encodeUriComponent(value: String): String =
+        URLEncoder.encode(value, "UTF-8").replace("+", "%20")
 
     /**
      * Rerolls the peer endpoint (or port when a custom endpoint is configured) on an existing
@@ -690,7 +256,7 @@ $dnsServers
         val port = ports.random(random)
         if (server == ServerOption.DEFAULT) {
             val prefix = prefixes.random(random)
-            return if (prefix == "engage.cloudflareclient.com") {
+            return if (!prefix.endsWith(".")) {
                 "$prefix:$port"
             } else {
                 val octet = random.nextInt(1, 11)
@@ -699,12 +265,6 @@ $dnsServers
         }
         val host = server.host ?: "pl.llimonix.pw"
         return "$host:$port"
-    }
-
-    private fun randomRange(minLow: Int, minHigh: Int, maxLow: Int, maxHigh: Int): String {
-        val min = random.nextInt(minLow, minHigh + 1)
-        val max = random.nextInt(maxLow, maxHigh + 1)
-        return "$min-$max"
     }
 
     private fun resolveMtu(mtu: String): String = mtu.trim().ifEmpty { "1280" }
@@ -739,134 +299,7 @@ $dnsServers
         }
     }
 
-    private fun resolveAwg3Param(value: String, placeholder: String): String {
-        val resolved = value.trim().ifEmpty { placeholder }
-        if (resolved.isEmpty() || resolved.toDoubleOrNull() == 0.0) return ""
-        return resolved
-    }
-
-    private fun buildAwg3ConfSection(settings: GeneratorSettings): String = buildString {
-        if (settings.awg3Enabled) {
-            val p = settings.awg3Params
-            val cpa = resolveAwg3Param(p.contentPaddingAddition, Awg3Params.PLACEHOLDER_CPA)
-            val rkat = resolveAwg3Param(p.rekeyAfterTime, Awg3Params.PLACEHOLDER_RKAT)
-            val rt = resolveAwg3Param(p.rekeyTimeout, Awg3Params.PLACEHOLDER_RT)
-            val rat = resolveAwg3Param(p.rejectAfterTime, Awg3Params.PLACEHOLDER_RAT)
-            val kt = resolveAwg3Param(p.keepaliveTimeout, Awg3Params.PLACEHOLDER_KT)
-            val mha = resolveAwg3Param(p.maxHandshakeAttempts, Awg3Params.PLACEHOLDER_MHA)
-
-            if (cpa.isNotEmpty()) append("\nContentPaddingAddition = $cpa")
-            if (rkat.isNotEmpty()) append("\nRekeyAfterTime = $rkat")
-            if (rt.isNotEmpty()) append("\nRekeyTimeout = $rt")
-            if (rat.isNotEmpty()) append("\nRejectAfterTime = $rat")
-            if (kt.isNotEmpty()) append("\nKeepaliveTimeout = $kt")
-            if (mha.isNotEmpty()) append("\nMaxHandshakeAttempts = $mha")
-        }
-        if (settings.awg31Enabled) {
-            if (settings.awg31RandomTrailers) append("\nRandomTrailers = on")
-            if (settings.awg31DisableCookies) append("\nDisableCookies = on")
-        }
-    }
-
-    private fun buildAwg3ClashSection(settings: GeneratorSettings): String = buildString {
-        if (settings.clashAwg3Enabled) {
-            val p = settings.clashAwg3Params
-            val cpa = resolveAwg3Param(p.contentPaddingAddition, Awg3Params.PLACEHOLDER_CPA)
-            val rkat = resolveAwg3Param(p.rekeyAfterTime, Awg3Params.PLACEHOLDER_RKAT)
-            val rt = resolveAwg3Param(p.rekeyTimeout, Awg3Params.PLACEHOLDER_RT)
-            val rat = resolveAwg3Param(p.rejectAfterTime, Awg3Params.PLACEHOLDER_RAT)
-            val kt = resolveAwg3Param(p.keepaliveTimeout, Awg3Params.PLACEHOLDER_KT)
-            val mha = resolveAwg3Param(p.maxHandshakeAttempts, Awg3Params.PLACEHOLDER_MHA)
-
-            if (cpa.isNotEmpty()) append("\n   content-padding-addition: $cpa")
-            if (rkat.isNotEmpty()) append("\n   rekey-after-time: $rkat")
-            if (rt.isNotEmpty()) append("\n   rekey-timeout: $rt")
-            if (rat.isNotEmpty()) append("\n   reject-after-time: $rat")
-            if (kt.isNotEmpty()) append("\n   keepalive-timeout: $kt")
-            if (mha.isNotEmpty()) append("\n   max-handshake-attempts: $mha")
-        }
-        if (settings.clashAwg31Enabled) {
-            if (settings.clashAwg31RandomTrailers) append("\n   random-trailers: true")
-            if (settings.clashAwg31DisableCookies) append("\n   disable-cookies: true")
-        }
-    }
-
-    private fun buildClashMasqueAnchor(masqueCreds: WarpCredentials): String = """msq: &msq
-  type: masque
-  private-key: ${masqueCreds.privKey}
-  public-key: ${masqueCreds.peerPub}
-  ip: ${masqueCreds.clientIpv4}
-  ipv6: ${masqueCreds.clientIpv6}
-  mtu: 1280
-  udp: true
-  remote-dns-resolve: true
-  dns: [1.1.1.1, 1.0.0.1, 2606:4700:4700::1111, 2606:4700:4700::1001]"""
-
-    private fun buildClashForeignProxies(anchorList: String): String = """- name: "🇵🇱 PL"
-  <<: $anchorList
-  server: pl.llimonix.pw
-  port: 500
-- name: "🇳🇱 NL"
-  <<: $anchorList
-  server: nl.llimonix.pw
-  port: 500
-- name: "🇫🇮 FI"
-  <<: $anchorList
-  server: fi.llimonix.pw
-  port: 500
-- name: "🇷🇺 RU"
-  <<: $anchorList
-  server: ru0.llimonix.pw
-  port: 500
-- name: "🇱🇻 LV"
-  <<: $anchorList
-  server: lv.llimonix.pw
-  port: 500
-- name: "🇩🇪 DE"
-  <<: $anchorList
-  server: de.llimonix.pw
-  port: 500
-- name: "🇪🇪 EE"
-  <<: $anchorList
-  server: ee.llimonix.pw
-  port: 500
-- name: "[LTE] 🇵🇱 PL"
-  <<: $anchorList
-  server: tel.pl.llimonix.pw
-  port: 500
-- name: "[LTE] 🇩🇪 DE"
-  <<: $anchorList
-  server: tel.de.llimonix.pw
-  port: 500
-- name: "[LTE] 🇫🇮 FI"
-  <<: $anchorList
-  server: tel.fi.llimonix.pw
-  port: 500"""
-
-    private fun buildClashProxyGroup(
-        groupName: String,
-        baseProxies: List<String>,
-        msqg: String,
-        includeForeign: Boolean
-    ): String = buildString {
-        appendLine("proxy-groups:")
-        appendLine("- name: $groupName")
-        appendLine("  type: select")
-        appendLine("  icon: https://www.vectorlogo.zone/logos/cloudflare/cloudflare-icon.svg")
-        appendLine("  proxies:")
-        baseProxies.forEach { appendLine("    - $it") }
-        if (msqg.isNotEmpty()) appendLine("    $msqg")
-        if (includeForeign) {
-            FOREIGN_PROXY_NAMES.forEach { appendLine("    - $it") }
-        }
-        appendLine("  url: 'http://speed.cloudflare.com/'")
-        appendLine("  interval: 300")
-        appendLine("rules:")
-        append("- MATCH,$groupName")
-    }
-
     companion object {
-        private val HEX_EXTRACT_REGEX = Regex("0x([0-9a-fA-F]+)")
         private val ENDPOINT_LINE_REGEX = Regex("(?m)^Endpoint\\s*=\\s*([^\\r\\n]*)")
 
         val wiresockDomains = listOf(
@@ -907,7 +340,10 @@ $dnsServers
             "claude.ai",
             "claude.com",
             "jquery.com",
-            "grok.com"
+            "grok.com",
+            "about.gitlab.com",
+            "osu.ppy.sh",
+            "code.blender.org"
         )
 
         val ports = listOf(
@@ -923,6 +359,8 @@ $dnsServers
             "162.159.192.",
             "162.159.195.",
             "engage.cloudflareclient.com",
+            "8.39.125.125",
+            "8.6.112.112",
             "8.6.112.",
             "8.34.70.",
             "8.34.146.",
@@ -950,43 +388,5 @@ $dnsServers
 
         const val AWG_V3_I1 = "I1 = $AWG_V3_I1_TAG"
         const val AWG_V3_I2 = "I2 = $AWG_V3_I2_TAG"
-
-        const val AWGC_I1 =
-            "<b 0xc800000001018800002b45615e996de27ff5ec5f583061ab38eac69fd8fec356802847cd1c7c15a87402bb0a433d4054defedc066e>"
-
-        val XRAY_NOISE_OPTIONS = listOf(
-            "ca000000010192000040523d20151ea578688a48502d1b7d5ae46906ceb14547fec9aee98a407dab61b229ca5f6707be89c159f3cf9b73a3b8d906f7d3e307f8e39fdb0d35b23c0ffc635d285418cea8bfd98009d234e0e4f95891a7f4",
-            "c400000001015c000040570b2e25e1a2fb2e1d5cf2bfdaeb0ca79c3255f6384628e6e6c22adb43440db63fa1d26ad16120d9cbdbf0dc2f7a8eb3525561b193c6b6a0ef44e8d118c3b04a3ae880c081a9b9e97321315915787938abd8b925506b830d",
-            "cb0000000101d6000040500195593d5d325e28e7a9d879ff474b9a1a344d76a202d92776ceaee0e7f8d933ded8bc2f49a31d19cfa2f42a8b6e056c76c4d64b4f09d870f342e0872e69f5486b4e35e32314107a3937b8d3cf14cfc8",
-            "ce0000000101a400004056160e0ac66b428015297d5e103316b68a89058b61bd795b8cdfd9e6f10e28626e7a4cdf5439f6f67a3b29b4a72361b99cd77343bcb2de18370bdb40b930b3720f46ac48c1833eea55caf480f801f7cbf2694c9860cb6b",
-            AWG_V1_HEX
-        )
-
-        private const val CLASH_MASQUE_GROUP_ENTRIES = "- \"MASQUE\"\n    - \"MASQUE h2\""
-
-        private const val CLASH_MASQUE_PROXIES = """- name: "MASQUE"
-  server: 162.159.198.2
-  port: 443
-  sni: 4pda.to
-  <<: *msq
-- name: "MASQUE h2"
-  server: 162.159.198.2
-  port: 443
-  sni: 4pda.to
-  network: h2
-  <<: *msq"""
-
-        private val FOREIGN_PROXY_NAMES = listOf(
-            "\"🇵🇱 PL\"",
-            "\"🇳🇱 NL\"",
-            "\"🇫🇮 FI\"",
-            "\"🇷🇺 RU\"",
-            "\"🇱🇻 LV\"",
-            "\"🇩🇪 DE\"",
-            "\"🇪🇪 EE\"",
-            "\"[LTE] 🇵🇱 PL\"",
-            "\"[LTE] 🇫🇮 FI\"",
-            "\"[LTE] 🇩🇪 DE\""
-        )
     }
 }

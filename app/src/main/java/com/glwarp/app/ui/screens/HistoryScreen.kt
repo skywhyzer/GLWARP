@@ -17,14 +17,22 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.PowerSettingsNew
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.UploadFile
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ElevatedCard
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -35,12 +43,15 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.glwarp.app.model.GeneratedConfig
-import com.glwarp.app.model.VpnConnectionState
-import com.glwarp.app.model.VpnStatus
+import com.glwarp.app.model.extractEndpoint
+import com.glwarp.app.ui.components.GlwarpHelpTopics
+import com.glwarp.app.ui.components.HelpIconButton
+import com.glwarp.app.ui.components.HelpTopic
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -48,37 +59,107 @@ import java.util.Locale
 @Composable
 fun HistoryScreen(
     history: List<GeneratedConfig>,
-    vpnStatus: VpnStatus,
+    activeConfigId: String?,
+    selectedConfigId: String?,
+    hasCachedKeys: Boolean,
+    isVpnConnected: Boolean,
+    isVpnTransitioning: Boolean,
+    onCreateConfig: () -> Unit,
+    onImportConfigClick: () -> Unit,
+    onRefreshKeys: () -> Unit,
     onOpenItem: (GeneratedConfig) -> Unit,
     onConnectClick: (GeneratedConfig) -> Unit,
     onShareItem: (GeneratedConfig) -> Unit,
     onCopyItem: (GeneratedConfig) -> Unit,
     onDeleteItem: (String) -> Unit,
     onClearAll: () -> Unit,
+    onShowHelp: (HelpTopic) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val dateFormatter = remember {
         SimpleDateFormat("dd.MM.yyyy HH:mm", Locale.getDefault())
     }
-    val isVpnTransitioning = vpnStatus.state == VpnConnectionState.CONNECTING ||
-        vpnStatus.state == VpnConnectionState.DISCONNECTING
 
     Column(modifier = modifier.fillMaxSize()) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp)
+                .padding(top = 12.dp, bottom = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Button(
+                    onClick = onCreateConfig,
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(14.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 13.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Add,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "Создать",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                FilledTonalButton(
+                    onClick = onImportConfigClick,
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(14.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 13.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.UploadFile,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "Загрузить .conf",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            WarpKeysStrip(
+                hasCachedKeys = hasCachedKeys,
+                onRefreshKeys = onRefreshKeys,
+                onShowHelp = { onShowHelp(GlwarpHelpTopics.warpKeys) }
+            )
+        }
+
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 10.dp),
+                .padding(horizontal = 16.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Text(
-                text = "Всего конфигураций: ${history.size}",
+                text = "Сохранённые профили: ${history.size}",
                 style = MaterialTheme.typography.titleSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
 
             if (history.isNotEmpty()) {
-                TextButton(onClick = onClearAll) {
+                TextButton(
+                    onClick = onClearAll,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                ) {
                     Icon(
                         imageVector = Icons.Rounded.DeleteSweep,
                         contentDescription = null,
@@ -94,7 +175,7 @@ fun HistoryScreen(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(32.dp),
+                    .padding(horizontal = 24.dp, vertical = 20.dp),
                 contentAlignment = Alignment.Center
             ) {
                 Column(
@@ -115,15 +196,58 @@ fun HistoryScreen(
                     }
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = "История пуста",
+                        text = "Конфигов пока нет",
                         style = MaterialTheme.typography.titleMedium
                     )
                     Text(
-                        text = "Сгенерированные конфигурации будут автоматически сохраняться здесь для быстрого доступа.",
+                        text = "Создайте первый профиль AmneziaWG или загрузите свой .conf — после этого к нему можно подключаться одним нажатием.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         textAlign = TextAlign.Center
                     )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Button(
+                            onClick = onCreateConfig,
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(14.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 12.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Add,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Создать",
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+
+                        FilledTonalButton(
+                            onClick = onImportConfigClick,
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(14.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 12.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.UploadFile,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Загрузить .conf",
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
                 }
             }
         } else {
@@ -136,12 +260,13 @@ fun HistoryScreen(
                     items = history,
                     key = { it.id }
                 ) { config ->
-                    val isActive = vpnStatus.activeConfig?.id == config.id &&
-                        vpnStatus.state == VpnConnectionState.CONNECTED
+                    val isActive = isVpnConnected && activeConfigId == config.id
+                    val isSelected = !isActive && selectedConfigId == config.id
                     HistoryItemCard(
                         config = config,
                         formattedTime = dateFormatter.format(Date(config.createdAtMillis)),
                         isActive = isActive,
+                        isSelected = isSelected,
                         vpnButtonEnabled = !isVpnTransitioning,
                         onOpen = { onOpenItem(config) },
                         onConnectClick = { onConnectClick(config) },
@@ -156,10 +281,87 @@ fun HistoryScreen(
 }
 
 @Composable
+private fun WarpKeysStrip(
+    hasCachedKeys: Boolean,
+    onRefreshKeys: () -> Unit,
+    onShowHelp: () -> Unit
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+        )
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 14.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Key,
+                contentDescription = null,
+                tint = if (hasCachedKeys) {
+                    MaterialTheme.colorScheme.primary
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                },
+                modifier = Modifier.size(20.dp)
+            )
+
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Text(
+                    text = "Ключи WARP",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = if (hasCachedKeys) {
+                        "Ключи в кэше — создание мгновенное"
+                    } else {
+                        "При создании будут получены новые ключи"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            TextButton(
+                onClick = onRefreshKeys,
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Refresh,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(modifier = Modifier.width(4.dp))
+                Text(
+                    text = "Обновить",
+                    style = MaterialTheme.typography.labelMedium
+                )
+            }
+
+            HelpIconButton(
+                onClick = onShowHelp,
+                contentDescription = "Справка о ключах WARP"
+            )
+        }
+    }
+}
+
+@Composable
 private fun HistoryItemCard(
     config: GeneratedConfig,
     formattedTime: String,
     isActive: Boolean,
+    isSelected: Boolean,
     vpnButtonEnabled: Boolean,
     onOpen: () -> Unit,
     onConnectClick: () -> Unit,
@@ -167,6 +369,8 @@ private fun HistoryItemCard(
     onCopy: () -> Unit,
     onDelete: () -> Unit
 ) {
+    val endpoint = remember(config.id) { config.extractEndpoint() }
+
     ElevatedCard(
         modifier = Modifier
             .fillMaxWidth()
@@ -193,17 +397,6 @@ private fun HistoryItemCard(
                     modifier = Modifier.weight(1f)
                 ) {
                     Surface(
-                        color = MaterialTheme.colorScheme.primaryContainer,
-                        contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                        shape = RoundedCornerShape(8.dp)
-                    ) {
-                        Text(
-                            text = config.target.format.extension.uppercase(),
-                            style = MaterialTheme.typography.labelSmall,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                        )
-                    }
-                    Surface(
                         color = MaterialTheme.colorScheme.secondaryContainer,
                         contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
                         shape = RoundedCornerShape(8.dp)
@@ -225,6 +418,20 @@ private fun HistoryItemCard(
                             Text(
                                 text = "Активен",
                                 style = MaterialTheme.typography.labelSmall,
+                                maxLines = 1,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            )
+                        }
+                    } else if (isSelected) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                            contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                            shape = RoundedCornerShape(8.dp)
+                        ) {
+                            Text(
+                                text = "Выбран",
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 1,
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                             )
                         }
@@ -247,6 +454,17 @@ private fun HistoryItemCard(
                 overflow = TextOverflow.Ellipsis
             )
 
+            if (!endpoint.isNullOrBlank()) {
+                Text(
+                    text = "Сервер: $endpoint",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.Medium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
             if (config.summary.isNotBlank()) {
                 Text(
                     text = config.summary,
@@ -259,43 +477,59 @@ private fun HistoryItemCard(
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.End,
+                horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 if (config.target.supportsBuiltInVpn) {
-                    IconButton(
+                    val buttonColors = if (isActive) {
+                        ButtonDefaults.filledTonalButtonColors(
+                            containerColor = MaterialTheme.colorScheme.errorContainer,
+                            contentColor = MaterialTheme.colorScheme.onErrorContainer
+                        )
+                    } else {
+                        ButtonDefaults.filledTonalButtonColors()
+                    }
+                    FilledTonalButton(
                         onClick = onConnectClick,
-                        enabled = vpnButtonEnabled
+                        enabled = vpnButtonEnabled,
+                        colors = buttonColors,
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.PowerSettingsNew,
-                            contentDescription = if (isActive) "Отключить" else "Подключить",
-                            tint = if (isActive) {
-                                MaterialTheme.colorScheme.error
-                            } else {
-                                MaterialTheme.colorScheme.primary
-                            }
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = if (isActive) "Отключить" else "Подключить",
+                            style = MaterialTheme.typography.labelLarge
                         )
                     }
+                } else {
+                    Spacer(modifier = Modifier.width(1.dp))
                 }
-                IconButton(onClick = onShare) {
-                    Icon(
-                        imageVector = Icons.Rounded.Share,
-                        contentDescription = "Поделиться"
-                    )
-                }
-                IconButton(onClick = onCopy) {
-                    Icon(
-                        imageVector = Icons.Rounded.ContentCopy,
-                        contentDescription = "Копировать"
-                    )
-                }
-                IconButton(onClick = onDelete) {
-                    Icon(
-                        imageVector = Icons.Rounded.DeleteOutline,
-                        contentDescription = "Удалить",
-                        tint = MaterialTheme.colorScheme.error
-                    )
+
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = onShare) {
+                        Icon(
+                            imageVector = Icons.Rounded.Share,
+                            contentDescription = "Поделиться файлом .conf"
+                        )
+                    }
+                    IconButton(onClick = onCopy) {
+                        Icon(
+                            imageVector = Icons.Rounded.ContentCopy,
+                            contentDescription = "Копировать текст конфига"
+                        )
+                    }
+                    IconButton(onClick = onDelete) {
+                        Icon(
+                            imageVector = Icons.Rounded.DeleteOutline,
+                            contentDescription = "Удалить профиль",
+                            tint = MaterialTheme.colorScheme.error
+                        )
+                    }
                 }
             }
         }

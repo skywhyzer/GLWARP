@@ -12,18 +12,14 @@ import java.io.IOException
 import java.util.concurrent.TimeUnit
 
 /**
- * Fetches and caches Cloudflare WARP (WireGuard) and MASQUE credentials from redundant API mirrors.
+ * Fetches and caches Cloudflare WARP (WireGuard) credentials from redundant API mirrors.
  */
 class WarpApiClient(private val client: OkHttpClient = defaultClient()) {
 
     @Volatile
     private var cachedWarp: WarpCredentials? = null
 
-    @Volatile
-    private var cachedMasque: WarpCredentials? = null
-
     private val warpMutex = Mutex()
-    private val masqueMutex = Mutex()
 
     /**
      * Fetches WARP WireGuard credentials, returning the cached session credentials unless
@@ -49,38 +45,13 @@ class WarpApiClient(private val client: OkHttpClient = defaultClient()) {
         }
     }
 
-    /**
-     * Fetches MASQUE credentials, returning the cached session credentials unless
-     * [forceRefresh] is true. Tries each mirror in [MASQUE_ENDPOINTS] sequentially on [Dispatchers.IO].
-     */
-    suspend fun fetchMasqueConfig(forceRefresh: Boolean = false): WarpCredentials {
-        if (!forceRefresh) {
-            cachedMasque?.let { return it }
-        }
-        return masqueMutex.withLock {
-            if (!forceRefresh) {
-                cachedMasque?.let { return@withLock it }
-            }
-            val creds = withContext(Dispatchers.IO) {
-                fetchFromEndpoints(
-                    endpoints = MASQUE_ENDPOINTS,
-                    headers = emptyMap(),
-                    kind = "MASQUE"
-                )
-            }
-            cachedMasque = creds
-            creds
-        }
-    }
-
-    /** Clears both in-memory credential caches. */
+    /** Clears the in-memory credential cache. */
     fun clearCache() {
         cachedWarp = null
-        cachedMasque = null
     }
 
-    /** Returns true if either WARP or MASQUE credentials are currently cached in memory. */
-    fun hasCachedKeys(): Boolean = cachedWarp != null || cachedMasque != null
+    /** Returns true if WARP credentials are currently cached in memory. */
+    fun hasCachedKeys(): Boolean = cachedWarp != null
 
     private fun fetchFromEndpoints(
         endpoints: List<String>,
@@ -134,11 +105,6 @@ class WarpApiClient(private val client: OkHttpClient = defaultClient()) {
             "https://warp-vercel-chi.warp-api.cfd",
             "https://warp-vercel-murex.warp-api.cfd",
             "https://warp-netlify.warp-api.cfd"
-        )
-
-        val MASQUE_ENDPOINTS = listOf(
-            "https://masque-workers.warp-api.cfd",
-            "https://masque-vercel.warp-api.cfd"
         )
 
         fun defaultClient(): OkHttpClient = OkHttpClient.Builder()

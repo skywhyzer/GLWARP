@@ -10,3 +10,4 @@ local.properties
 .kotlin/
 captures/
 .DS_Store
+AGENTS.md

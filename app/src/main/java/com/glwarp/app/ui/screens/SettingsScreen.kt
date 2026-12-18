@@ -23,11 +23,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Casino
-import androidx.compose.material.icons.rounded.Chat
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
-import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.CardDefaults
@@ -60,13 +58,15 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.glwarp.app.model.AppThemeMode
-import com.glwarp.app.model.Awg3Params
 import com.glwarp.app.model.DnsOption
 import com.glwarp.app.model.GeneratorSettings
 import com.glwarp.app.model.JunkPreset
 import com.glwarp.app.model.ServerOption
 import com.glwarp.app.model.SettingsSection
 import com.glwarp.app.model.SplitTunnelSite
+import com.glwarp.app.ui.components.GlwarpHelpTopics
+import com.glwarp.app.ui.components.HelpIconButton
+import com.glwarp.app.ui.components.HelpTopic
 
 private const val BOT_URL = "https://t.me/warp_generator_bot?start=user_cabinet"
 private const val IPLIST_URL = "https://iplist.opencck.org/"
@@ -85,6 +85,8 @@ fun SettingsScreen(
     onCustomJunkChanged: (jc: String, jmin: String, jmax: String) -> Unit,
     onExcludeLanToggled: (Boolean) -> Unit,
     onSiteToggled: (SplitTunnelSite) -> Unit,
+    onOpenAppSplitTunnel: () -> Unit,
+    onExcludeRussianApps: () -> Unit,
     onCustomEndpointChanged: (String) -> Unit,
     onMtuChanged: (String) -> Unit,
     onIpv6Toggled: (Boolean) -> Unit,
@@ -92,32 +94,15 @@ fun SettingsScreen(
     onKeepaliveSecondsChanged: (String) -> Unit,
     onCustomI1Toggled: (Boolean) -> Unit,
     onCustomI1DomainChanged: (String) -> Unit,
-    onAwg3Toggled: (Boolean) -> Unit,
-    onAwg3ParamsChanged: (Awg3Params) -> Unit,
-    onRandomizeAwg3: () -> Unit,
-    onApplyChatAwg3Preset: () -> Unit,
-    onAwg31Toggled: (Boolean) -> Unit,
-    onAwg31RandomTrailersToggled: (Boolean) -> Unit,
-    onAwg31DisableCookiesToggled: (Boolean) -> Unit,
-    onClashForeignServersToggled: (Boolean) -> Unit,
-    onClashCombineMasqueToggled: (Boolean) -> Unit,
-    onClashMtuChanged: (String) -> Unit,
-    onClashAwg3Toggled: (Boolean) -> Unit,
-    onClashAwg3ParamsChanged: (Awg3Params) -> Unit,
-    onRandomizeClashAwg3: () -> Unit,
-    onApplyChatClashAwg3Preset: () -> Unit,
-    onClashAwg31Toggled: (Boolean) -> Unit,
-    onClashAwg31RandomTrailersToggled: (Boolean) -> Unit,
-    onClashAwg31DisableCookiesToggled: (Boolean) -> Unit,
     onThemeModeChanged: (AppThemeMode) -> Unit,
     onDynamicColorToggled: (Boolean) -> Unit,
     onResetSettings: () -> Unit,
+    onShowHelp: (HelpTopic) -> Unit,
     modifier: Modifier = Modifier
 ) {
     Column(modifier = modifier.fillMaxSize()) {
         val sections = listOf(
-            SettingsSection.AWG to "AWG / Общие",
-            SettingsSection.CLASH to "Clash",
+            SettingsSection.AWG to "VPN",
             SettingsSection.APP to "Приложение"
         )
         SingleChoiceSegmentedButtonRow(
@@ -150,6 +135,8 @@ fun SettingsScreen(
                 onCustomJunkChanged = onCustomJunkChanged,
                 onExcludeLanToggled = onExcludeLanToggled,
                 onSiteToggled = onSiteToggled,
+                onOpenAppSplitTunnel = onOpenAppSplitTunnel,
+                onExcludeRussianApps = onExcludeRussianApps,
                 onCustomEndpointChanged = onCustomEndpointChanged,
                 onMtuChanged = onMtuChanged,
                 onIpv6Toggled = onIpv6Toggled,
@@ -157,27 +144,7 @@ fun SettingsScreen(
                 onKeepaliveSecondsChanged = onKeepaliveSecondsChanged,
                 onCustomI1Toggled = onCustomI1Toggled,
                 onCustomI1DomainChanged = onCustomI1DomainChanged,
-                onAwg3Toggled = onAwg3Toggled,
-                onAwg3ParamsChanged = onAwg3ParamsChanged,
-                onRandomizeAwg3 = onRandomizeAwg3,
-                onApplyChatAwg3Preset = onApplyChatAwg3Preset,
-                onAwg31Toggled = onAwg31Toggled,
-                onAwg31RandomTrailersToggled = onAwg31RandomTrailersToggled,
-                onAwg31DisableCookiesToggled = onAwg31DisableCookiesToggled
-            )
-
-            SettingsSection.CLASH -> ClashSettingsContent(
-                settings = settings,
-                onClashForeignServersToggled = onClashForeignServersToggled,
-                onClashCombineMasqueToggled = onClashCombineMasqueToggled,
-                onClashMtuChanged = onClashMtuChanged,
-                onClashAwg3Toggled = onClashAwg3Toggled,
-                onClashAwg3ParamsChanged = onClashAwg3ParamsChanged,
-                onRandomizeClashAwg3 = onRandomizeClashAwg3,
-                onApplyChatClashAwg3Preset = onApplyChatClashAwg3Preset,
-                onClashAwg31Toggled = onClashAwg31Toggled,
-                onClashAwg31RandomTrailersToggled = onClashAwg31RandomTrailersToggled,
-                onClashAwg31DisableCookiesToggled = onClashAwg31DisableCookiesToggled
+                onShowHelp = onShowHelp
             )
 
             SettingsSection.APP -> AppSettingsContent(
@@ -201,6 +168,8 @@ private fun AwgGeneralSettingsContent(
     onCustomJunkChanged: (jc: String, jmin: String, jmax: String) -> Unit,
     onExcludeLanToggled: (Boolean) -> Unit,
     onSiteToggled: (SplitTunnelSite) -> Unit,
+    onOpenAppSplitTunnel: () -> Unit,
+    onExcludeRussianApps: () -> Unit,
     onCustomEndpointChanged: (String) -> Unit,
     onMtuChanged: (String) -> Unit,
     onIpv6Toggled: (Boolean) -> Unit,
@@ -208,13 +177,7 @@ private fun AwgGeneralSettingsContent(
     onKeepaliveSecondsChanged: (String) -> Unit,
     onCustomI1Toggled: (Boolean) -> Unit,
     onCustomI1DomainChanged: (String) -> Unit,
-    onAwg3Toggled: (Boolean) -> Unit,
-    onAwg3ParamsChanged: (Awg3Params) -> Unit,
-    onRandomizeAwg3: () -> Unit,
-    onApplyChatAwg3Preset: () -> Unit,
-    onAwg31Toggled: (Boolean) -> Unit,
-    onAwg31RandomTrailersToggled: (Boolean) -> Unit,
-    onAwg31DisableCookiesToggled: (Boolean) -> Unit
+    onShowHelp: (HelpTopic) -> Unit
 ) {
     val uriHandler = LocalUriHandler.current
     var advancedExpanded by rememberSaveable { mutableStateOf(false) }
@@ -224,58 +187,13 @@ private fun AwgGeneralSettingsContent(
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // DNS Card
-        item {
-            SettingsCard(title = "DNS") {
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    DnsOption.entries.forEach { option ->
-                        FilterChip(
-                            selected = settings.dns == option,
-                            onClick = { onDnsSelected(option) },
-                            label = { Text(option.label) }
-                        )
-                    }
-                }
-                if (settings.dns.isBlocking) {
-                    Text(
-                        text = "Выбранный DNS с разблокировкой отключает выбор нестандартного сервера и раздельное туннелирование сайтов.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                }
-            }
-        }
-
-        // Server Card
-        item {
-            SettingsCard(title = "Сервер") {
-                val serverSelectionEnabled = !settings.dns.isBlocking
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    ServerOption.entries.forEach { option ->
-                        FilterChip(
-                            selected = settings.server == option,
-                            onClick = { onServerSelected(option) },
-                            enabled = serverSelectionEnabled,
-                            label = { Text(option.label) }
-                        )
-                    }
-                }
-                ExternalHintLink(
-                    text = "Регистрация в Telegram-боте @warp_generator_bot для серверов llimonix",
-                    onClick = { uriHandler.openUri(BOT_URL) }
-                )
-            }
-        }
-
         // Junk Preset Card
-        item {
-            SettingsCard(title = "Профиль мусора (Jc / Jmin / Jmax)") {
+        item(key = "awg_junk") {
+            SettingsCard(
+                title = "Профиль мусора (Jc / Jmin / Jmax)",
+                subtitle = "Добавляет случайные пакеты в начале подключения, чтобы сбить DPI-фильтры провайдера",
+                onHelpClick = { onShowHelp(GlwarpHelpTopics.settingsJunk) }
+            ) {
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -288,6 +206,12 @@ private fun AwgGeneralSettingsContent(
                         )
                     }
                 }
+
+                Text(
+                    text = junkPresetDescription(settings.junkPreset),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
 
                 AnimatedVisibility(visible = settings.junkPreset == JunkPreset.CUSTOM) {
                     Row(
@@ -332,17 +256,90 @@ private fun AwgGeneralSettingsContent(
             }
         }
 
+        // DNS Card
+        item(key = "awg_dns") {
+            SettingsCard(
+                title = "DNS",
+                subtitle = "Обычные (1.1.1.1, 8.8.8.8), транзитный (4.2.2.1 — если режется DNS Cloudflare) или DNS с разблокировкой сервисов",
+                onHelpClick = { onShowHelp(GlwarpHelpTopics.settingsDns) }
+            ) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    DnsOption.entries.forEach { option ->
+                        FilterChip(
+                            selected = settings.dns == option,
+                            onClick = { onDnsSelected(option) },
+                            label = { Text(option.label) }
+                        )
+                    }
+                }
+                Text(
+                    text = dnsOptionDescription(settings.dns),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                if (settings.dns.isBlocking) {
+                    Text(
+                        text = "Выбранный DNS с разблокировкой отключает выбор нестандартного сервера и раздельное туннелирование сайтов.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+            }
+        }
+
         // Split Tunneling Card
-        item {
-            SettingsCard(title = "Раздельное туннелирование") {
+        item(key = "awg_split") {
+            SettingsCard(
+                title = "Раздельное туннелирование",
+                subtitle = "Управляет тем, какой трафик пойдёт через VPN, а какой напрямую",
+                onHelpClick = { onShowHelp(GlwarpHelpTopics.settingsSplitTunnel) }
+            ) {
+                Text(
+                    text = "По приложениям (для всех конфигов)",
+                    style = MaterialTheme.typography.titleSmall
+                )
+                val appSplitStatus = buildString {
+                    append(settings.appSplitMode.label)
+                    if (settings.splitAppPackages.isNotEmpty()) {
+                        append(" • выбрано: ${settings.splitAppPackages.size}")
+                    }
+                }
+                Text(
+                    text = appSplitStatus,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    FilledTonalButton(onClick = onOpenAppSplitTunnel) {
+                        Text("Настроить приложения")
+                    }
+                    OutlinedButton(onClick = onExcludeRussianApps) {
+                        Text("Исключить РФ-приложения")
+                    }
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                Text(
+                    text = "По сайтам и локальной сети (для новых конфигов)",
+                    style = MaterialTheme.typography.titleSmall
+                )
+
                 val sitesEnabled = !settings.dns.isBlocking
                 val excludeLanEnabled = sitesEnabled && settings.selectedSites.isEmpty()
                 SwitchSettingRow(
                     title = "Исключить LAN",
                     subtitle = if (settings.selectedSites.isNotEmpty()) {
-                        "Недоступно при выборе отдельных сайтов"
+                        "Отключите выбор сервисов ниже, чтобы использовать исключение LAN"
                     } else {
-                        "Пропускать локальные подсети напрямую"
+                        "Локальная сеть (роутер, принтеры, NAS) пойдёт напрямую без VPN"
                     },
                     checked = settings.excludeLan,
                     enabled = excludeLanEnabled,
@@ -350,6 +347,16 @@ private fun AwgGeneralSettingsContent(
                 )
 
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                Text(
+                    text = if (sitesEnabled) {
+                        "Выбор конкретных сервисов: если ничего не отмечено — через VPN идёт весь трафик, иначе только выбранные сервисы."
+                    } else {
+                        "Выбор сервисов недоступен при включённом блокирующем DNS."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
 
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -373,7 +380,7 @@ private fun AwgGeneralSettingsContent(
         }
 
         // Advanced Settings Expandable Card
-        item {
+        item(key = "awg_advanced") {
             ElevatedCard(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(20.dp),
@@ -399,15 +406,21 @@ private fun AwgGeneralSettingsContent(
                                 style = MaterialTheme.typography.titleMedium
                             )
                             Text(
-                                text = "Endpoint, MTU, IPv6, Keepalive, I1, AWG 3.0 и 3.1",
+                                text = "Endpoint, MTU, IPv6, Keepalive, I1, сервер",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
-                        Icon(
-                            imageVector = if (advancedExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                            contentDescription = if (advancedExpanded) "Свернуть" else "Развернуть"
-                        )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            HelpIconButton(
+                                onClick = { onShowHelp(GlwarpHelpTopics.settingsAdvanced) },
+                                contentDescription = "Справка: Дополнительные настройки"
+                            )
+                            Icon(
+                                imageVector = if (advancedExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                contentDescription = if (advancedExpanded) "Свернуть" else "Развернуть"
+                            )
+                        }
                     }
 
                     AnimatedVisibility(visible = advancedExpanded) {
@@ -423,7 +436,9 @@ private fun AwgGeneralSettingsContent(
                                 onValueChange = onCustomEndpointChanged,
                                 label = { Text("Свой Endpoint") },
                                 placeholder = { Text("Авто (54 порта WARP)") },
-                                supportingText = { Text("Формат IP:port, например 162.159.192.1:2408") },
+                                supportingText = {
+                                    Text("Формат IP:port (например, 162.159.192.1:2408). Оставьте пустым для автоподбора 54 портов.")
+                                },
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth()
                             )
@@ -433,21 +448,40 @@ private fun AwgGeneralSettingsContent(
                                 onValueChange = onMtuChanged,
                                 label = { Text("MTU") },
                                 placeholder = { Text("1280") },
+                                supportingText = {
+                                    Text("Размер пакета: 1280 — стабильнее в мобильных сетях, 1360 — баланс, 1420 — для чистых сетей.")
+                                },
                                 singleLine = true,
                                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                                 modifier = Modifier.fillMaxWidth()
                             )
 
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                listOf(
+                                    "1280" to "1280 · стабильный",
+                                    "1360" to "1360 · баланс",
+                                    "1420" to "1420 · чистые сети"
+                                ).forEach { (presetValue, presetLabel) ->
+                                    AssistChip(
+                                        onClick = { onMtuChanged(presetValue) },
+                                        label = { Text(presetLabel) }
+                                    )
+                                }
+                            }
+
                             SwitchSettingRow(
                                 title = "IPv6",
-                                subtitle = "Включить маршрутизацию IPv6 внутри туннеля",
+                                subtitle = "Отключите, если провайдер плохо работает с IPv6",
                                 checked = settings.ipv6Enabled,
                                 onCheckedChange = onIpv6Toggled
                             )
 
                             SwitchSettingRow(
                                 title = "PersistentKeepalive",
-                                subtitle = "Поддерживать соединение через NAT",
+                                subtitle = "Удерживает туннель через NAT и мобильную сеть (обычно 25 сек.)",
                                 checked = settings.keepaliveEnabled,
                                 onCheckedChange = onKeepaliveToggled
                             )
@@ -458,6 +492,9 @@ private fun AwgGeneralSettingsContent(
                                     onValueChange = onKeepaliveSecondsChanged,
                                     label = { Text("Интервал (секунды)") },
                                     placeholder = { Text("25") },
+                                    supportingText = {
+                                        Text("Рекомендуется 25 секунд для удержания соединения")
+                                    },
                                     singleLine = true,
                                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                                     modifier = Modifier.fillMaxWidth()
@@ -465,8 +502,8 @@ private fun AwgGeneralSettingsContent(
                             }
 
                             SwitchSettingRow(
-                                title = "Собственный I1",
-                                subtitle = "Генерировать CPS-пакет маскировки под домен",
+                                title = "Собственный I1 (SNI)",
+                                subtitle = "Маскировка под реальный домен на Cloudflare: about.gitlab.com, osu.ppy.sh, code.blender.org",
                                 checked = settings.customI1Enabled,
                                 onCheckedChange = onCustomI1Toggled
                             )
@@ -477,7 +514,10 @@ private fun AwgGeneralSettingsContent(
                                         value = settings.customI1Domain,
                                         onValueChange = onCustomI1DomainChanged,
                                         label = { Text("Домен для I1") },
-                                        placeholder = { Text("example.com") },
+                                        placeholder = { Text("about.gitlab.com") },
+                                        supportingText = {
+                                            Text("Выберите готовый домен Cloudflare ниже или введите свой")
+                                        },
                                         singleLine = true,
                                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
                                         modifier = Modifier.fillMaxWidth()
@@ -521,26 +561,34 @@ private fun AwgGeneralSettingsContent(
 
                             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
-                            Awg3Section(
-                                title = "AWG 3.0",
-                                enabled = settings.awg3Enabled,
-                                params = settings.awg3Params,
-                                onToggle = onAwg3Toggled,
-                                onParamsChanged = onAwg3ParamsChanged,
-                                onRandomize = onRandomizeAwg3,
-                                onApplyChatPreset = onApplyChatAwg3Preset
-                            )
-
-                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-
-                            Awg31Section(
-                                title = "AWG 3.1",
-                                enabled = settings.awg31Enabled,
-                                randomTrailers = settings.awg31RandomTrailers,
-                                disableCookies = settings.awg31DisableCookies,
-                                onToggle = onAwg31Toggled,
-                                onRandomTrailersToggled = onAwg31RandomTrailersToggled,
-                                onDisableCookiesToggled = onAwg31DisableCookiesToggled
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = "Сервер",
+                                    style = MaterialTheme.typography.titleSmall
+                                )
+                                Text(
+                                    text = "Стандартный Cloudflare WARP или серверы llimonix с регистрацией в @warp_generator_bot.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            val serverSelectionEnabled = !settings.dns.isBlocking
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                ServerOption.entries.forEach { option ->
+                                    FilterChip(
+                                        selected = settings.server == option,
+                                        onClick = { onServerSelected(option) },
+                                        enabled = serverSelectionEnabled,
+                                        label = { Text(option.label) }
+                                    )
+                                }
+                            }
+                            ExternalHintLink(
+                                text = "Регистрация в Telegram-боте @warp_generator_bot для серверов llimonix",
+                                onClick = { uriHandler.openUri(BOT_URL) }
                             )
                         }
                     }
@@ -548,90 +596,7 @@ private fun AwgGeneralSettingsContent(
             }
         }
 
-        item { Spacer(modifier = Modifier.size(4.dp)) }
-    }
-}
-
-@Composable
-private fun ClashSettingsContent(
-    settings: GeneratorSettings,
-    onClashForeignServersToggled: (Boolean) -> Unit,
-    onClashCombineMasqueToggled: (Boolean) -> Unit,
-    onClashMtuChanged: (String) -> Unit,
-    onClashAwg3Toggled: (Boolean) -> Unit,
-    onClashAwg3ParamsChanged: (Awg3Params) -> Unit,
-    onRandomizeClashAwg3: () -> Unit,
-    onApplyChatClashAwg3Preset: () -> Unit,
-    onClashAwg31Toggled: (Boolean) -> Unit,
-    onClashAwg31RandomTrailersToggled: (Boolean) -> Unit,
-    onClashAwg31DisableCookiesToggled: (Boolean) -> Unit
-) {
-    val uriHandler = LocalUriHandler.current
-
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
-    ) {
-        item {
-            SettingsCard(title = "Основные параметры Clash") {
-                SwitchSettingRow(
-                    title = "Иностранные сервера",
-                    subtitle = "Добавить прокси-узлы llimonix в конфиг",
-                    checked = settings.clashForeignServers,
-                    onCheckedChange = onClashForeignServersToggled
-                )
-                ExternalHintLink(
-                    text = "Требуется регистрация в боте @warp_generator_bot (llimonix)",
-                    onClick = { uriHandler.openUri(BOT_URL) }
-                )
-
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-
-                SwitchSettingRow(
-                    title = "Совместить MASQUE и AWG",
-                    subtitle = "Объединить оба протокола в одном YAML-файле",
-                    checked = settings.clashCombineMasque,
-                    onCheckedChange = onClashCombineMasqueToggled
-                )
-
-                OutlinedTextField(
-                    value = settings.clashMtu,
-                    onValueChange = onClashMtuChanged,
-                    label = { Text("MTU") },
-                    placeholder = { Text("1280") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    modifier = Modifier.fillMaxWidth()
-                )
-            }
-        }
-
-        item {
-            SettingsCard(title = "Параметры AWG для Clash") {
-                Awg3Section(
-                    title = "AWG 3.0 (Clash)",
-                    enabled = settings.clashAwg3Enabled,
-                    params = settings.clashAwg3Params,
-                    onToggle = onClashAwg3Toggled,
-                    onParamsChanged = onClashAwg3ParamsChanged,
-                    onRandomize = onRandomizeClashAwg3,
-                    onApplyChatPreset = onApplyChatClashAwg3Preset
-                )
-
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-
-                Awg31Section(
-                    title = "AWG 3.1 (Clash)",
-                    enabled = settings.clashAwg31Enabled,
-                    randomTrailers = settings.clashAwg31RandomTrailers,
-                    disableCookies = settings.clashAwg31DisableCookies,
-                    onToggle = onClashAwg31Toggled,
-                    onRandomTrailersToggled = onClashAwg31RandomTrailersToggled,
-                    onDisableCookiesToggled = onClashAwg31DisableCookiesToggled
-                )
-            }
-        }
+        item(key = "awg_bottom_spacer") { Spacer(modifier = Modifier.size(4.dp)) }
     }
 }
 
@@ -648,7 +613,7 @@ private fun AppSettingsContent(
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        item {
+        item(key = "app_appearance") {
             SettingsCard(title = "Внешний вид") {
                 Text(
                     text = "Тема приложения",
@@ -690,10 +655,10 @@ private fun AppSettingsContent(
             }
         }
 
-        item {
+        item(key = "app_reset") {
             SettingsCard(title = "Сброс параметров") {
                 Text(
-                    text = "Вернёт DNS, сервер, профиль мусора, раздельное туннелирование, параметры AWG и Clash к значениям по умолчанию.",
+                    text = "Вернёт DNS, сервер, профиль мусора, раздельное туннелирование и параметры VPN к значениям по умолчанию.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -717,6 +682,8 @@ private fun AppSettingsContent(
 @Composable
 private fun SettingsCard(
     title: String,
+    subtitle: String? = null,
+    onHelpClick: (() -> Unit)? = null,
     content: @Composable () -> Unit
 ) {
     ElevatedCard(
@@ -732,13 +699,56 @@ private fun SettingsCard(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.titleMedium
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                    if (!subtitle.isNullOrBlank()) {
+                        Text(
+                            text = subtitle,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                if (onHelpClick != null) {
+                    HelpIconButton(
+                        onClick = onHelpClick,
+                        contentDescription = "Справка: $title"
+                    )
+                }
+            }
             content()
         }
     }
+}
+
+private fun junkPresetDescription(preset: JunkPreset): String = when (preset) {
+    JunkPreset.STANDARD -> "Стандартный баланс — подходит большинству сетей. Если соединение не пробивается, попробуйте «Большой» (120/25/1000) или «МГТС/МТС»."
+    JunkPreset.BALANCED -> "Усиленный пресет (16/40/70) для сложных провайдеров. При жёстком DPI также попробуйте «Большой» (120/25/1000)."
+    JunkPreset.HEAVY -> "Максимальная плотность мусора (120/25/1000) — включайте, если обычные профили не проходят жёсткую блокировку."
+    JunkPreset.LIGHT -> "Профиль «МГТС/МТС» (5/40/70) — специально подобран для стабильной работы на сетях МГТС и МТС."
+    JunkPreset.MINIMAL -> "Минимальный объём мусора — быстрый старт для сетей без жёсткой фильтрации."
+    JunkPreset.CUSTOM -> "Ручной ввод Jc / Jmin / Jmax. При жёстких блокировках ориентируйтесь на «Большой» (120/25/1000), на МТС/МГТС — на 5/40/70."
+}
+
+private fun dnsOptionDescription(option: DnsOption): String = when (option) {
+    DnsOption.CLOUDFLARE -> "1.1.1.1 — быстрый публичный DNS Cloudflare по умолчанию."
+    DnsOption.GOOGLE -> "8.8.8.8 — стабильный публичный DNS от Google."
+    DnsOption.TRANSIT -> "4.2.2.1 — транзитный DNS на случай, если провайдер режет DNS Cloudflare."
+    DnsOption.MALW -> "dns.malw.link — DNS с разблокировкой сервисов (блокирующий режим)."
+    DnsOption.BEZMEZHAU -> "bezmezhau.com — DNS с разблокировкой отдельных сервисов."
+    DnsOption.GEOHIDE -> "geohide.ru — DNS с разблокировкой сервисов (блокирующий режим)."
+    DnsOption.GEODEMA -> "dns.geodema.love — DNS с разблокировкой отдельных сервисов."
 }
 
 @Composable
@@ -793,192 +803,6 @@ private fun SwitchSettingRow(
 }
 
 @Composable
-private fun Awg3Section(
-    title: String,
-    enabled: Boolean,
-    params: Awg3Params,
-    onToggle: (Boolean) -> Unit,
-    onParamsChanged: (Awg3Params) -> Unit,
-    onRandomize: () -> Unit,
-    onApplyChatPreset: () -> Unit
-) {
-    SwitchSettingRow(
-        title = title,
-        subtitle = "Дополнительные параметры обфускации и таймаутов",
-        checked = enabled,
-        onCheckedChange = onToggle
-    )
-
-    AnimatedVisibility(visible = enabled) {
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Awg3ParamField(
-                    label = "ContentPaddingAddition",
-                    placeholder = Awg3Params.PLACEHOLDER_CPA,
-                    value = params.contentPaddingAddition,
-                    onValueChange = { onParamsChanged(params.copy(contentPaddingAddition = it)) },
-                    modifier = Modifier.weight(1f)
-                )
-                Awg3ParamField(
-                    label = "MaxHandshakeAttempts",
-                    placeholder = Awg3Params.PLACEHOLDER_MHA,
-                    value = params.maxHandshakeAttempts,
-                    onValueChange = { onParamsChanged(params.copy(maxHandshakeAttempts = it)) },
-                    modifier = Modifier.weight(1f)
-                )
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Awg3ParamField(
-                    label = "KeepaliveTimeout",
-                    placeholder = Awg3Params.PLACEHOLDER_KT,
-                    value = params.keepaliveTimeout,
-                    onValueChange = { onParamsChanged(params.copy(keepaliveTimeout = it)) },
-                    modifier = Modifier.weight(1f)
-                )
-                Awg3ParamField(
-                    label = "RejectAfterTime",
-                    placeholder = Awg3Params.PLACEHOLDER_RAT,
-                    value = params.rejectAfterTime,
-                    onValueChange = { onParamsChanged(params.copy(rejectAfterTime = it)) },
-                    modifier = Modifier.weight(1f)
-                )
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Awg3ParamField(
-                    label = "RekeyAfterTime",
-                    placeholder = Awg3Params.PLACEHOLDER_RKAT,
-                    value = params.rekeyAfterTime,
-                    onValueChange = { onParamsChanged(params.copy(rekeyAfterTime = it)) },
-                    modifier = Modifier.weight(1f)
-                )
-                Awg3ParamField(
-                    label = "RekeyTimeout",
-                    placeholder = Awg3Params.PLACEHOLDER_RT,
-                    value = params.rekeyTimeout,
-                    onValueChange = { onParamsChanged(params.copy(rekeyTimeout = it)) },
-                    modifier = Modifier.weight(1f)
-                )
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                FilledTonalButton(
-                    onClick = onRandomize,
-                    modifier = Modifier.weight(1f),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Casino,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = "Случайно",
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-
-                OutlinedButton(
-                    onClick = onApplyChatPreset,
-                    modifier = Modifier.weight(1f),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Chat,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = "Пресет чата",
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun Awg3ParamField(
-    label: String,
-    placeholder: String,
-    value: String,
-    onValueChange: (String) -> Unit,
-    modifier: Modifier = Modifier
-) {
-    OutlinedTextField(
-        value = value,
-        onValueChange = onValueChange,
-        label = {
-            Text(
-                text = label,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                fontSize = 11.sp
-            )
-        },
-        placeholder = { Text(placeholder) },
-        singleLine = true,
-        modifier = modifier
-    )
-}
-
-@Composable
-private fun Awg31Section(
-    title: String,
-    enabled: Boolean,
-    randomTrailers: Boolean,
-    disableCookies: Boolean,
-    onToggle: (Boolean) -> Unit,
-    onRandomTrailersToggled: (Boolean) -> Unit,
-    onDisableCookiesToggled: (Boolean) -> Unit
-) {
-    SwitchSettingRow(
-        title = title,
-        subtitle = "Расширенная защита заголовков протокола",
-        checked = enabled,
-        onCheckedChange = onToggle
-    )
-
-    AnimatedVisibility(visible = enabled) {
-        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            SwitchSettingRow(
-                title = "Random trailers",
-                checked = randomTrailers,
-                onCheckedChange = onRandomTrailersToggled
-            )
-            SwitchSettingRow(
-                title = "Disable cookies",
-                checked = disableCookies,
-                onCheckedChange = onDisableCookiesToggled
-            )
-            Text(
-                text = "Не рекомендуется для WARP — Cloudflare может рвать соединение",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        }
-    }
-}
-
-@Composable
 private fun ExternalHintLink(
     text: String,
     onClick: () -> Unit
@@ -998,7 +822,7 @@ private fun ExternalHintLink(
             modifier = Modifier.weight(1f)
         )
         Icon(
-            imageVector = Icons.Rounded.OpenInNew,
+            imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
             contentDescription = "Открыть ссылку",
             tint = MaterialTheme.colorScheme.primary,
             modifier = Modifier.size(14.dp)

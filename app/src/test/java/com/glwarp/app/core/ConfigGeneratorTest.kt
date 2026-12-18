@@ -1,6 +1,5 @@
 package com.glwarp.app.core
 
-import com.glwarp.app.model.Awg3Params
 import com.glwarp.app.model.DnsOption
 import com.glwarp.app.model.GeneratorSettings
 import com.glwarp.app.model.GeneratorTarget
@@ -8,10 +7,10 @@ import com.glwarp.app.model.JunkPreset
 import com.glwarp.app.model.ServerOption
 import com.glwarp.app.model.SplitTunnelSite
 import com.glwarp.app.model.WarpCredentials
-import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.random.Random
@@ -34,13 +33,6 @@ class ConfigGeneratorTest {
         peerPub = "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=",
         clientIpv4 = "172.16.0.2",
         clientIpv6 = "2606:4700:110:8a36:df8f:3b7f:214c:1234"
-    )
-
-    private val masqueCreds = WarpCredentials(
-        privKey = "test_masque_priv_key=",
-        peerPub = "masque_peer_pub_key=",
-        clientIpv4 = "172.16.0.3",
-        clientIpv6 = "2606:4700:110:8a36:df8f:3b7f:214c:5678"
     )
 
     private val generator = ConfigGenerator(
@@ -161,156 +153,6 @@ class ConfigGeneratorTest {
     }
 
     @Test
-    fun `generateAmneziaWg AWG 3_0 uses placeholders, skips zero, and AWG 3_1 emits flags`() {
-        val settings = GeneratorSettings(
-            awg3Enabled = true,
-            awg3Params = Awg3Params(
-                contentPaddingAddition = "0",
-                maxHandshakeAttempts = "12-20",
-                keepaliveTimeout = "",
-                rejectAfterTime = "0",
-                rekeyAfterTime = "100-120",
-                rekeyTimeout = ""
-            ),
-            awg31Enabled = true,
-            awg31RandomTrailers = true,
-            awg31DisableCookies = false
-        )
-        val result = generator.generateAmneziaWg(1, settings, warpCreds)
-
-        assertFalse(result.content.contains("ContentPaddingAddition"))
-        assertFalse(result.content.contains("RejectAfterTime"))
-        assertTrue(result.content.contains("MaxHandshakeAttempts = 12-20"))
-        assertTrue(result.content.contains("KeepaliveTimeout = ${Awg3Params.PLACEHOLDER_KT}"))
-        assertTrue(result.content.contains("RekeyAfterTime = 100-120"))
-        assertTrue(result.content.contains("RekeyTimeout = ${Awg3Params.PLACEHOLDER_RT}"))
-        assertTrue(result.content.contains("RandomTrailers = on"))
-        assertFalse(result.content.contains("DisableCookies"))
-    }
-
-    @Test
-    fun `generateClashAwg supports combined MASQUE, foreign servers, and AWG 3_0 plus 3_1`() {
-        val settings = GeneratorSettings(
-            clashForeignServers = true,
-            clashCombineMasque = true,
-            clashMtu = "1380",
-            clashAwg3Enabled = true,
-            clashAwg3Params = Awg3Params(contentPaddingAddition = "10-50"),
-            clashAwg31Enabled = true,
-            clashAwg31RandomTrailers = true,
-            clashAwg31DisableCookies = true
-        )
-        val result = generator.generateClashAwg(settings, warpCreds, masqueCreds)
-
-        assertEquals(GeneratorTarget.CLASH_AWG, result.target)
-        assertTrue(result.fileName.matches(Regex("^ClashWARP_\\d{2}\\.yaml$")))
-        assertTrue(result.content.contains("mtu: 1380"))
-        assertTrue(result.content.contains("msq: &msq"))
-        assertTrue(result.content.contains("private-key: ${masqueCreds.privKey}"))
-        assertTrue(result.content.contains("awg: &awg"))
-        assertTrue(result.content.contains("i1: ${ConfigGenerator.AWGC_I1}"))
-        assertTrue(result.content.contains("content-padding-addition: 10-50"))
-        assertTrue(result.content.contains("random-trailers: true"))
-        assertTrue(result.content.contains("disable-cookies: true"))
-        assertTrue(result.content.contains("- \"Стандартный 1\""))
-        assertTrue(result.content.contains("- \"Стандартный 2\""))
-        assertTrue(result.content.contains("- \"Стандартный 3\""))
-        assertTrue(result.content.contains("- \"MASQUE\""))
-        assertTrue(result.content.contains("- \"MASQUE h2\""))
-        assertTrue(result.content.contains("- \"🇵🇱 PL\""))
-        assertTrue(result.content.contains("- MATCH,WARP + llimonix"))
-    }
-
-    @Test
-    fun `generateClashMasque handles standalone and foreign servers modes`() {
-        val standalone = generator.generateClashMasque(GeneratorSettings(), masqueCreds)
-        assertEquals(GeneratorTarget.CLASH_MASQUE, standalone.target)
-        assertTrue(standalone.fileName.matches(Regex("^ClashWARP_\\d{2}\\.yaml$")))
-        assertTrue(standalone.content.contains("msq: &msq"))
-        assertTrue(standalone.content.contains("- name: \"MASQUE\""))
-        assertTrue(standalone.content.contains("- name: \"MASQUE h2\""))
-        assertTrue(standalone.content.contains("- MATCH,WARP"))
-        assertFalse(standalone.content.contains("warp-common: &warp-common"))
-
-        val withForeign = generator.generateClashMasque(
-            settings = GeneratorSettings(
-                clashForeignServers = true,
-                clashMtu = "1340",
-                clashAwg31Enabled = true
-            ),
-            masqueCreds = masqueCreds,
-            warpCreds = warpCreds
-        )
-        assertTrue(withForeign.content.contains("warp-common: &warp-common"))
-        assertTrue(withForeign.content.contains("mtu: 1340"))
-        assertTrue(withForeign.content.contains("random-trailers: true"))
-        assertTrue(withForeign.content.contains("- \"🇵🇱 PL\""))
-        assertTrue(withForeign.content.contains("- MATCH,WARP + llimonix"))
-    }
-
-    @Test
-    fun `generateWireSock produces expected WireSock protocol masking directives`() {
-        val settings = GeneratorSettings(
-            customI1Enabled = true,
-            customI1Domain = "wikipedia.org",
-            keepaliveEnabled = true
-        )
-        val result = generator.generateWireSock(settings, warpCreds)
-
-        assertEquals(GeneratorTarget.WIRESOCK, result.target)
-        assertTrue(result.fileName.matches(Regex("^WARPw_\\d{2}\\.conf$")))
-        assertTrue(result.content.contains("Jc = 6"))
-        assertTrue(result.content.contains("Jmin = 10"))
-        assertTrue(result.content.contains("Jmax = 50"))
-        assertTrue(result.content.contains("Id = wikipedia.org"))
-        assertTrue(result.content.contains("Ip = quic"))
-        assertTrue(result.content.contains("Ib = curl"))
-        assertTrue(result.content.endsWith("\nPersistentKeepalive = 25"))
-    }
-
-    @Test
-    fun `generateXray produces valid JSON with IPv6 toggle, keepalive, and custom SNI hex`() {
-        val settings = GeneratorSettings(
-            dns = DnsOption.CLOUDFLARE,
-            server = ServerOption.PL,
-            ipv6Enabled = false,
-            mtu = "1400",
-            keepaliveEnabled = true,
-            keepaliveSeconds = "30",
-            customI1Enabled = true,
-            customI1Domain = "example.com"
-        )
-        val result = generator.generateXray(settings, warpCreds)
-
-        assertEquals(GeneratorTarget.XRAY, result.target)
-        assertTrue(result.fileName.matches(Regex("^plXrayWARP_\\d{2}\\.json$")))
-
-        val json = JSONObject(result.content)
-        assertEquals("plWARP", json.getString("remarks"))
-
-        val dnsServers = json.getJSONObject("dns").getJSONArray("servers")
-        assertEquals(2, dnsServers.length())
-        assertEquals("1.1.1.1", dnsServers.getString(0))
-        assertEquals("1.0.0.1", dnsServers.getString(1))
-
-        val outbounds = json.getJSONArray("outbounds")
-        val wgOutbound = outbounds.getJSONObject(0)
-        assertEquals("wireguard", wgOutbound.getString("protocol"))
-        val wgSettings = wgOutbound.getJSONObject("settings")
-        assertEquals(1400, wgSettings.getInt("mtu"))
-        assertEquals(1, wgSettings.getJSONArray("address").length())
-        val peer = wgSettings.getJSONArray("peers").getJSONObject(0)
-        assertEquals(1, peer.getJSONArray("allowedIPs").length())
-        assertEquals(30, peer.getInt("keepAlive"))
-        assertTrue(peer.getString("endpoint").startsWith("pl.llimonix.pw:"))
-
-        val noiseOutbound = outbounds.getJSONObject(1)
-        val firstNoise = noiseOutbound.getJSONObject("settings").getJSONArray("noises").getJSONObject(0)
-        assertEquals("hex", firstNoise.getString("type"))
-        assertTrue(firstNoise.getString("packet").matches(Regex("^[0-9a-f]+$")))
-    }
-
-    @Test
     fun `buildConfigPrefix and buildConfigFilename combine server and DNS prefixes accurately`() {
         assertEquals("", generator.buildConfigPrefix(GeneratorSettings(DnsOption.CLOUDFLARE, ServerOption.DEFAULT)))
         assertEquals("", generator.buildConfigPrefix(GeneratorSettings(DnsOption.GOOGLE, ServerOption.DEFAULT)))
@@ -329,63 +171,23 @@ class ConfigGeneratorTest {
     }
 
     @Test
-    fun `randomizeAwg3Params stays strictly within script_js bounds`() {
-        val rangeRegex = Regex("^(\\d+)-(\\d+)$")
-        repeat(100) {
-            val params = generator.randomizeAwg3Params()
-
-            fun assertBounds(value: String, minLow: Int, minHigh: Int, maxLow: Int, maxHigh: Int) {
-                val match = rangeRegex.matchEntire(value)
-                assertTrue("Expected min-max format, got $value", match != null)
-                val min = match!!.groupValues[1].toInt()
-                val max = match.groupValues[2].toInt()
-                assertTrue("min $min not in $minLow..$minHigh", min in minLow..minHigh)
-                assertTrue("max $max not in $maxLow..$maxHigh", max in maxLow..maxHigh)
-            }
-
-            assertBounds(params.contentPaddingAddition, 5, 49, 50, 110)
-            assertBounds(params.maxHandshakeAttempts, 5, 24, 25, 40)
-            assertBounds(params.keepaliveTimeout, 5, 10, 11, 25)
-            assertBounds(params.rejectAfterTime, 50, 99, 100, 200)
-            assertBounds(params.rekeyAfterTime, 50, 99, 100, 150)
-            assertBounds(params.rekeyTimeout, 3, 9, 10, 15)
-        }
-    }
-
-    @Test
-    fun `JunkPreset and CUSTOM junk values apply to AWG, WireSock, and Clash configs`() {
+    fun `JunkPreset and CUSTOM junk values apply to AmneziaWG configs`() {
         val balancedSettings = GeneratorSettings(junkPreset = JunkPreset.BALANCED)
         val awgBalanced = generator.generateAmneziaWg(1, balancedSettings, warpCreds)
         assertTrue(awgBalanced.content.contains("Jc = 16"))
         assertTrue(awgBalanced.content.contains("Jmin = 40"))
         assertTrue(awgBalanced.content.contains("Jmax = 70"))
 
-        val wireSockBalanced = generator.generateWireSock(balancedSettings, warpCreds)
-        assertTrue(wireSockBalanced.content.contains("Jc = 16"))
-        assertTrue(wireSockBalanced.content.contains("Jmin = 40"))
-        assertTrue(wireSockBalanced.content.contains("Jmax = 70"))
-
         val customSettings = GeneratorSettings(
             junkPreset = JunkPreset.CUSTOM,
             customJc = "22",
             customJmin = "35",
-            customJmax = "95",
-            clashForeignServers = true
+            customJmax = "95"
         )
         val awgCustom = generator.generateAmneziaWg(1, customSettings, warpCreds)
         assertTrue(awgCustom.content.contains("Jc = 22"))
         assertTrue(awgCustom.content.contains("Jmin = 35"))
         assertTrue(awgCustom.content.contains("Jmax = 95"))
-
-        val clashAwgCustom = generator.generateClashAwg(customSettings, warpCreds)
-        assertTrue(clashAwgCustom.content.contains("jc: 22"))
-        assertTrue(clashAwgCustom.content.contains("jmin: 35"))
-        assertTrue(clashAwgCustom.content.contains("jmax: 95"))
-
-        val clashMasqueCustom = generator.generateClashMasque(customSettings, masqueCreds, warpCreds)
-        assertTrue(clashMasqueCustom.content.contains("jc: 22"))
-        assertTrue(clashMasqueCustom.content.contains("jmin: 35"))
-        assertTrue(clashMasqueCustom.content.contains("jmax: 95"))
     }
 
     @Test
@@ -395,7 +197,7 @@ class ConfigGeneratorTest {
         assertTrue(withPortResult.content.contains("Endpoint = 162.159.193.5:2408"))
 
         val withoutPortSettings = GeneratorSettings(customEndpoint = "162.159.193.5")
-        val withoutPortResult = generator.generateWireSock(withoutPortSettings, warpCreds)
+        val withoutPortResult = generator.generateAmneziaWg(1, withoutPortSettings, warpCreds)
         val endpointLine = withoutPortResult.content.lines().first { it.startsWith("Endpoint = ") }
         assertTrue(endpointLine.matches(Regex("^Endpoint = 162\\.159\\.193\\.5:\\d+$")))
         val port = endpointLine.substringAfter(":").toInt()
@@ -410,18 +212,6 @@ class ConfigGeneratorTest {
         assertTrue(result.fileName.startsWith("trWARPv1_"))
         assertFalse(result.fileName.endsWith("-"))
         assertTrue(result.content.contains("DNS = 4.2.2.1, 4.2.2.2, 64.6.64.6, 64.6.65.6"))
-    }
-
-    @Test
-    fun `chatRecommendedAwg3Params returns expected chat-recommended values`() {
-        val params = generator.chatRecommendedAwg3Params()
-
-        assertEquals("10-100", params.contentPaddingAddition)
-        assertEquals("15-20", params.maxHandshakeAttempts)
-        assertEquals("7-13", params.keepaliveTimeout)
-        assertEquals("150-180", params.rejectAfterTime)
-        assertEquals("100-120", params.rekeyAfterTime)
-        assertEquals("3-8", params.rekeyTimeout)
     }
 
     @Test
@@ -446,5 +236,35 @@ class ConfigGeneratorTest {
         assertTrue(rerolled.content.contains("PrivateKey = ${warpCreds.privKey}"))
         assertTrue(rerolled.content.contains(ConfigGenerator.AWG_V1_I1))
         assertTrue(rerolled.content.endsWith("\nPersistentKeepalive = 25"))
+    }
+
+    @Test
+    fun `toWgUri encodes AmneziaWG config accurately`() {
+        val awgConfig = generator.generateAmneziaWg(
+            variant = 2,
+            settings = GeneratorSettings(keepaliveEnabled = true, keepaliveSeconds = "25"),
+            creds = warpCreds
+        )
+        val uri = generator.toWgUri(awgConfig)
+        assertNotNull(uri)
+        val nonNullUri = uri!!
+        val endpoint = awgConfig.content.lines().first { it.startsWith("Endpoint = ") }.substringAfter("Endpoint = ").trim()
+
+        assertTrue(nonNullUri.startsWith("wg://$endpoint?"))
+        assertTrue(nonNullUri.contains("private_key="))
+        assertTrue(nonNullUri.contains("local_address="))
+        assertTrue(nonNullUri.contains("mtu=1280"))
+        assertTrue(nonNullUri.contains("enable_amnezia=true"))
+        assertTrue(nonNullUri.contains("jc=6"))
+        assertTrue(nonNullUri.contains("jmin=10"))
+        assertTrue(nonNullUri.contains("jmax=50"))
+        assertTrue(nonNullUri.contains("h1=1"))
+        assertTrue(nonNullUri.contains("h2=2"))
+        assertTrue(nonNullUri.contains("h3=3"))
+        assertTrue(nonNullUri.contains("h4=4"))
+        assertTrue(nonNullUri.contains("i1=%3Cb%200x"))
+        assertTrue(nonNullUri.contains("public_key="))
+        assertTrue(nonNullUri.contains("persistent_keepalive_interval=25"))
+        assertTrue(nonNullUri.endsWith("#${awgConfig.fileName.substringBeforeLast(".")}"))
     }
 }

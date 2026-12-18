@@ -1,6 +1,7 @@
 package com.glwarp.app.ui
 
 import android.content.Intent
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -13,10 +14,11 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Bolt
-import androidx.compose.material.icons.rounded.History
-import androidx.compose.material.icons.rounded.OpenInNew
-import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.NetworkCheck
+import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
@@ -37,6 +39,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -47,9 +50,18 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.unit.dp
+import com.glwarp.app.model.AppRoute
 import com.glwarp.app.model.GeneratedConfig
 import com.glwarp.app.model.VpnConnectionState
 import com.glwarp.app.ui.components.ConfigResultSheet
+import com.glwarp.app.ui.components.GlwarpHelpTopics
+import com.glwarp.app.ui.components.HelpBottomSheet
+import com.glwarp.app.ui.components.HelpIconButton
+import com.glwarp.app.ui.components.HelpTopic
+import com.glwarp.app.ui.components.ImportConfigSheet
+import com.glwarp.app.ui.screens.AppSplitTunnelScreen
+import com.glwarp.app.ui.screens.ConnectScreen
+import com.glwarp.app.ui.screens.DiagnosticsScreen
 import com.glwarp.app.ui.screens.GeneratorScreen
 import com.glwarp.app.ui.screens.HistoryScreen
 import com.glwarp.app.ui.screens.SettingsScreen
@@ -65,13 +77,22 @@ fun GlwarpApp(
     uiState: GlwarpUiState,
     viewModel: GlwarpViewModel,
     onCopyConfig: (GeneratedConfig) -> Unit,
+    onCopyText: (label: String, text: String, toastMessage: String) -> Unit,
+    onCopyWgUri: (GeneratedConfig) -> Unit,
     onSaveConfig: (GeneratedConfig) -> Unit,
     onShareConfig: (GeneratedConfig) -> Unit,
     onRequestVpnPermission: (Intent) -> Unit,
-    onEnsureNotificationPermission: () -> Unit
+    onEnsureNotificationPermission: () -> Unit,
+    onPickConfigFile: () -> Unit
 ) {
     val snackbarHostState = remember { SnackbarHostState() }
     var lastSnackbarIsError by remember { mutableStateOf(false) }
+    var activeHelpTopic by remember { mutableStateOf<HelpTopic?>(null) }
+    var showImportSheet by remember { mutableStateOf(false) }
+
+    val diagnosticReport by viewModel.diagnosticReport.collectAsState()
+    val installedApps by viewModel.installedApps.collectAsState()
+    val isLoadingApps by viewModel.isLoadingApps.collectAsState()
 
     LaunchedEffect(viewModel) {
         viewModel.events.collect { event ->
@@ -92,77 +113,148 @@ fun GlwarpApp(
         }
     }
 
-    val handleConnectConfig: (GeneratedConfig) -> Unit = { config ->
-        if (uiState.vpnStatus.activeConfig?.id == config.id &&
-            uiState.vpnStatus.state == VpnConnectionState.CONNECTED
-        ) {
-            viewModel.onDisconnectVpn()
-        } else {
-            onEnsureNotificationPermission()
-            viewModel.onConnectConfig(config)
+    BackHandler(enabled = uiState.canNavigateBack) {
+        viewModel.onNavigateBack()
+    }
+
+    val handleConnectConfig = remember(viewModel) {
+        { config: GeneratedConfig ->
+            val currentStatus = viewModel.uiState.value.vpnStatus
+            if (currentStatus.activeConfig?.id == config.id &&
+                currentStatus.state == VpnConnectionState.CONNECTED
+            ) {
+                viewModel.onDisconnectVpn()
+            } else {
+                onEnsureNotificationPermission()
+                viewModel.onConnectConfig(config)
+            }
         }
     }
 
-    val handleToggleQuickConnect: () -> Unit = {
-        if (uiState.vpnStatus.state != VpnConnectionState.CONNECTED) {
-            onEnsureNotificationPermission()
+    val handleToggleQuickConnect = remember(viewModel) {
+        {
+            if (viewModel.uiState.value.vpnStatus.state != VpnConnectionState.CONNECTED) {
+                onEnsureNotificationPermission()
+            }
+            viewModel.onToggleQuickConnect()
         }
-        viewModel.onToggleQuickConnect()
     }
 
-    val handleRerollEndpoint: () -> Unit = {
-        onEnsureNotificationPermission()
-        viewModel.onRerollEndpointAndReconnect()
+    val handleRerollEndpoint = remember(viewModel) {
+        {
+            onEnsureNotificationPermission()
+            viewModel.onRerollEndpointAndReconnect()
+        }
     }
 
-    val handleCycleJunk: () -> Unit = {
-        onEnsureNotificationPermission()
-        viewModel.onCycleJunkAndReconnect()
+    val handleCycleJunk = remember(viewModel) {
+        {
+            onEnsureNotificationPermission()
+            viewModel.onCycleJunkAndReconnect()
+        }
     }
+
+    val selectedAwgConfig = uiState.selectedAwgConfig
+    val isVpnConnected = uiState.vpnStatus.state == VpnConnectionState.CONNECTED
+    val isVpnTransitioning = uiState.vpnStatus.state == VpnConnectionState.CONNECTING ||
+        uiState.vpnStatus.state == VpnConnectionState.DISCONNECTING
 
     Scaffold(
         topBar = {
             CenterAlignedTopAppBar(
-                title = {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text(
-                            text = "GLWARP",
-                            style = MaterialTheme.typography.titleLarge
-                        )
-                        if (uiState.vpnStatus.state == VpnConnectionState.CONNECTED) {
-                            val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
-                            val connectedColor = if (isDark) Color(0xFF5CE08E) else Color(0xFF1E7E45)
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp)
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(7.dp)
-                                        .background(connectedColor, CircleShape)
-                                )
-                                Text(
-                                    text = "Подключено",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = connectedColor
-                                )
-                            }
-                        } else {
-                            Text(
-                                text = "AWG + WARP",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                navigationIcon = {
+                    if (uiState.canNavigateBack) {
+                        IconButton(onClick = viewModel::onNavigateBack) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                                contentDescription = "Назад"
                             )
                         }
                     }
                 },
-                actions = {
-                    IconButton(onClick = viewModel::onRefreshKeys) {
-                        Icon(
-                            imageVector = Icons.Rounded.Refresh,
-                            contentDescription = "Обновить ключи"
+                title = {
+                    when (uiState.currentRoute) {
+                        AppRoute.CONNECT -> {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Text(
+                                    text = "GLWARP",
+                                    style = MaterialTheme.typography.titleLarge
+                                )
+                                if (isVpnConnected) {
+                                    val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
+                                    val connectedColor = if (isDark) Color(0xFF5CE08E) else Color(0xFF1E7E45)
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(7.dp)
+                                                .background(connectedColor, CircleShape)
+                                        )
+                                        Text(
+                                            text = "Подключено",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = connectedColor
+                                        )
+                                    }
+                                } else {
+                                    Text(
+                                        text = "AWG + WARP",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+
+                        AppRoute.CONFIGS -> Text(
+                            text = "Конфиги",
+                            style = MaterialTheme.typography.titleLarge
+                        )
+
+                        AppRoute.GENERATOR -> Text(
+                            text = "Создать конфиг",
+                            style = MaterialTheme.typography.titleLarge
+                        )
+
+                        AppRoute.SETTINGS -> Text(
+                            text = "Настройки",
+                            style = MaterialTheme.typography.titleLarge
+                        )
+
+                        AppRoute.DIAGNOSTICS -> Text(
+                            text = "Диагностика",
+                            style = MaterialTheme.typography.titleLarge
+                        )
+
+                        AppRoute.APP_SPLIT_TUNNEL -> Text(
+                            text = "Приложения для VPN",
+                            style = MaterialTheme.typography.titleLarge
                         )
                     }
+                },
+                actions = {
+                    if (uiState.currentRoute == AppRoute.CONNECT) {
+                        IconButton(onClick = { viewModel.navigateTo(AppRoute.DIAGNOSTICS) }) {
+                            Icon(
+                                imageVector = Icons.Rounded.NetworkCheck,
+                                contentDescription = "Диагностика"
+                            )
+                        }
+                    }
+                    val overviewTopic = when (uiState.currentRoute) {
+                        AppRoute.CONNECT -> GlwarpHelpTopics.connectOverview
+                        AppRoute.CONFIGS -> GlwarpHelpTopics.configsOverview
+                        AppRoute.GENERATOR -> GlwarpHelpTopics.generatorOverview
+                        AppRoute.SETTINGS -> GlwarpHelpTopics.settingsOverview
+                        AppRoute.DIAGNOSTICS -> GlwarpHelpTopics.diagnosticsOverview
+                        AppRoute.APP_SPLIT_TUNNEL -> GlwarpHelpTopics.appSplitTunnelHelp
+                    }
+                    HelpIconButton(
+                        onClick = { activeHelpTopic = overviewTopic },
+                        contentDescription = "Справка по экрану"
+                    )
                 },
                 colors = TopAppBarDefaults.centerAlignedTopAppBarColors(
                     containerColor = MaterialTheme.colorScheme.surface
@@ -172,19 +264,30 @@ fun GlwarpApp(
         bottomBar = {
             NavigationBar {
                 NavigationBarItem(
-                    selected = uiState.selectedTab == 0,
-                    onClick = { viewModel.onSelectTab(0) },
+                    selected = uiState.activeBottomTab == AppRoute.CONNECT,
+                    onClick = { viewModel.onSelectBottomTab(AppRoute.CONNECT) },
                     icon = {
                         Icon(
-                            imageVector = Icons.Rounded.Bolt,
+                            imageVector = Icons.Rounded.PowerSettingsNew,
                             contentDescription = null
                         )
                     },
-                    label = { Text("Генератор") }
+                    label = { Text("Подключение") }
                 )
                 NavigationBarItem(
-                    selected = uiState.selectedTab == 1,
-                    onClick = { viewModel.onSelectTab(1) },
+                    selected = uiState.activeBottomTab == AppRoute.CONFIGS,
+                    onClick = { viewModel.onSelectBottomTab(AppRoute.CONFIGS) },
+                    icon = {
+                        Icon(
+                            imageVector = Icons.Rounded.FolderOpen,
+                            contentDescription = null
+                        )
+                    },
+                    label = { Text("Конфиги") }
+                )
+                NavigationBarItem(
+                    selected = uiState.activeBottomTab == AppRoute.SETTINGS,
+                    onClick = { viewModel.onSelectBottomTab(AppRoute.SETTINGS) },
                     icon = {
                         Icon(
                             imageVector = Icons.Rounded.Tune,
@@ -192,17 +295,6 @@ fun GlwarpApp(
                         )
                     },
                     label = { Text("Настройки") }
-                )
-                NavigationBarItem(
-                    selected = uiState.selectedTab == 2,
-                    onClick = { viewModel.onSelectTab(2) },
-                    icon = {
-                        Icon(
-                            imageVector = Icons.Rounded.History,
-                            contentDescription = null
-                        )
-                    },
-                    label = { Text("История") }
                 )
             }
         },
@@ -228,22 +320,59 @@ fun GlwarpApp(
             .fillMaxSize()
             .padding(innerPadding)
 
-        when (uiState.selectedTab) {
-            0 -> GeneratorScreen(
-                settings = uiState.settings,
-                loadingTarget = uiState.loadingTarget,
-                hasCachedKeys = uiState.hasCachedKeys,
+        when (uiState.currentRoute) {
+            AppRoute.CONNECT -> ConnectScreen(
                 vpnStatus = uiState.vpnStatus,
-                onQuickConnectVariantSelected = viewModel::onQuickConnectVariantSelected,
-                onToggleQuickConnect = handleToggleQuickConnect,
-                onRerollEndpointAndReconnect = handleRerollEndpoint,
-                onCycleJunkAndReconnect = handleCycleJunk,
-                onGenerateClick = viewModel::onGenerateClick,
-                onOpenSettingsFor = viewModel::onOpenSettingsFor,
+                trafficStatsFlow = viewModel.vpnTrafficStats,
+                selectedConfig = selectedAwgConfig,
+                history = uiState.history,
+                settings = uiState.settings,
+                onToggleConnect = handleToggleQuickConnect,
+                onSelectConfig = viewModel::onSelectConfig,
+                onConnectConfig = handleConnectConfig,
+                onRerollEndpoint = handleRerollEndpoint,
+                onCycleJunk = handleCycleJunk,
+                onOpenMyConfigs = { viewModel.navigateTo(AppRoute.CONFIGS) },
+                onOpenGenerator = { viewModel.navigateTo(AppRoute.GENERATOR) },
+                onOpenSettings = { viewModel.navigateTo(AppRoute.SETTINGS) },
+                onOpenAppSplitTunnel = { viewModel.navigateTo(AppRoute.APP_SPLIT_TUNNEL) },
+                onOpenDiagnostics = { viewModel.navigateTo(AppRoute.DIAGNOSTICS) },
+                onShowHelp = { activeHelpTopic = it },
                 modifier = contentModifier
             )
 
-            1 -> SettingsScreen(
+            AppRoute.CONFIGS -> HistoryScreen(
+                history = uiState.history,
+                activeConfigId = uiState.vpnStatus.activeConfig?.id,
+                selectedConfigId = uiState.settings.selectedConfigId,
+                hasCachedKeys = uiState.hasCachedKeys,
+                isVpnConnected = isVpnConnected,
+                isVpnTransitioning = isVpnTransitioning,
+                onCreateConfig = { viewModel.navigateTo(AppRoute.GENERATOR) },
+                onImportConfigClick = { showImportSheet = true },
+                onRefreshKeys = viewModel::onRefreshKeys,
+                onOpenItem = viewModel::onOpenHistoryItem,
+                onConnectClick = handleConnectConfig,
+                onShareItem = onShareConfig,
+                onCopyItem = onCopyConfig,
+                onDeleteItem = viewModel::onDeleteHistoryItem,
+                onClearAll = viewModel::onClearHistory,
+                onShowHelp = { activeHelpTopic = it },
+                modifier = contentModifier
+            )
+
+            AppRoute.GENERATOR -> GeneratorScreen(
+                settings = uiState.settings,
+                loadingTarget = uiState.loadingTarget,
+                hasCachedKeys = uiState.hasCachedKeys,
+                onGenerateClick = viewModel::onGenerateClick,
+                onRefreshKeys = viewModel::onRefreshKeys,
+                onOpenSettingsFor = viewModel::onOpenSettingsFor,
+                onShowHelp = { activeHelpTopic = it },
+                modifier = contentModifier
+            )
+
+            AppRoute.SETTINGS -> SettingsScreen(
                 settings = uiState.settings,
                 selectedSection = uiState.selectedSettingsSection,
                 customI1Preview = uiState.customI1Preview,
@@ -254,6 +383,8 @@ fun GlwarpApp(
                 onCustomJunkChanged = viewModel::onCustomJunkChanged,
                 onExcludeLanToggled = viewModel::onExcludeLanToggled,
                 onSiteToggled = viewModel::onSiteToggled,
+                onOpenAppSplitTunnel = { viewModel.navigateTo(AppRoute.APP_SPLIT_TUNNEL) },
+                onExcludeRussianApps = viewModel::onExcludeRussianApps,
                 onCustomEndpointChanged = viewModel::onCustomEndpointChanged,
                 onMtuChanged = viewModel::onMtuChanged,
                 onIpv6Toggled = viewModel::onIpv6Toggled,
@@ -261,38 +392,43 @@ fun GlwarpApp(
                 onKeepaliveSecondsChanged = viewModel::onKeepaliveSecondsChanged,
                 onCustomI1Toggled = viewModel::onCustomI1Toggled,
                 onCustomI1DomainChanged = viewModel::onCustomI1DomainChanged,
-                onAwg3Toggled = viewModel::onAwg3Toggled,
-                onAwg3ParamsChanged = viewModel::onAwg3ParamsChanged,
-                onRandomizeAwg3 = viewModel::onRandomizeAwg3,
-                onApplyChatAwg3Preset = viewModel::onApplyChatAwg3Preset,
-                onAwg31Toggled = viewModel::onAwg31Toggled,
-                onAwg31RandomTrailersToggled = viewModel::onAwg31RandomTrailersToggled,
-                onAwg31DisableCookiesToggled = viewModel::onAwg31DisableCookiesToggled,
-                onClashForeignServersToggled = viewModel::onClashForeignServersToggled,
-                onClashCombineMasqueToggled = viewModel::onClashCombineMasqueToggled,
-                onClashMtuChanged = viewModel::onClashMtuChanged,
-                onClashAwg3Toggled = viewModel::onClashAwg3Toggled,
-                onClashAwg3ParamsChanged = viewModel::onClashAwg3ParamsChanged,
-                onRandomizeClashAwg3 = viewModel::onRandomizeClashAwg3,
-                onApplyChatClashAwg3Preset = viewModel::onApplyChatClashAwg3Preset,
-                onClashAwg31Toggled = viewModel::onClashAwg31Toggled,
-                onClashAwg31RandomTrailersToggled = viewModel::onClashAwg31RandomTrailersToggled,
-                onClashAwg31DisableCookiesToggled = viewModel::onClashAwg31DisableCookiesToggled,
                 onThemeModeChanged = viewModel::onThemeModeChanged,
                 onDynamicColorToggled = viewModel::onDynamicColorToggled,
                 onResetSettings = viewModel::onResetSettings,
+                onShowHelp = { activeHelpTopic = it },
                 modifier = contentModifier
             )
 
-            else -> HistoryScreen(
-                history = uiState.history,
+            AppRoute.DIAGNOSTICS -> DiagnosticsScreen(
+                report = diagnosticReport,
                 vpnStatus = uiState.vpnStatus,
-                onOpenItem = viewModel::onOpenHistoryItem,
-                onConnectClick = handleConnectConfig,
-                onShareItem = onShareConfig,
-                onCopyItem = onCopyConfig,
-                onDeleteItem = viewModel::onDeleteHistoryItem,
-                onClearAll = viewModel::onClearHistory,
+                onRunDiagnostics = viewModel::onRunDiagnostics,
+                onCopyReport = {
+                    val txt = viewModel.buildDiagnosticReportText()
+                    onCopyText("GLWARP Диагностика", txt, "Отчёт диагностики скопирован")
+                },
+                onRerollEndpoint = handleRerollEndpoint,
+                onCycleJunk = handleCycleJunk,
+                onShowHelp = { activeHelpTopic = it },
+                modifier = contentModifier
+            )
+
+            AppRoute.APP_SPLIT_TUNNEL -> AppSplitTunnelScreen(
+                appSplitMode = uiState.settings.appSplitMode,
+                selectedPackages = uiState.settings.splitAppPackages,
+                installedApps = installedApps,
+                isLoadingApps = isLoadingApps,
+                isVpnConnected = isVpnConnected,
+                onModeChanged = viewModel::onAppSplitModeChanged,
+                onToggleApp = viewModel::onToggleSplitApp,
+                onExcludeRussianApps = viewModel::onExcludeRussianApps,
+                onClearAll = viewModel::onClearSplitApps,
+                onReconnectVpn = {
+                    onEnsureNotificationPermission()
+                    viewModel.onReconnectActiveVpn()
+                },
+                onLoadApps = { viewModel.loadInstalledApps() },
+                onShowHelp = { activeHelpTopic = it },
                 modifier = contentModifier
             )
         }
@@ -308,12 +444,33 @@ fun GlwarpApp(
     uiState.activeResult?.let { config ->
         ConfigResultSheet(
             config = config,
-            vpnStatus = uiState.vpnStatus,
+            isConnectedToThis = isVpnConnected && uiState.vpnStatus.activeConfig?.id == config.id,
+            isVpnTransitioning = isVpnTransitioning,
+            isDisconnecting = uiState.vpnStatus.state == VpnConnectionState.DISCONNECTING,
             onDismiss = viewModel::onDismissResult,
             onConnectClick = handleConnectConfig,
             onShare = onShareConfig,
             onSave = onSaveConfig,
-            onCopy = onCopyConfig
+            onCopy = onCopyConfig,
+            onCopyWgUri = onCopyWgUri
+        )
+    }
+
+    activeHelpTopic?.let { topic ->
+        HelpBottomSheet(
+            topic = topic,
+            onDismiss = { activeHelpTopic = null }
+        )
+    }
+
+    if (showImportSheet) {
+        ImportConfigSheet(
+            onDismiss = { showImportSheet = false },
+            onPickFile = {
+                showImportSheet = false
+                onPickConfigFile()
+            },
+            onImportText = { raw, name -> viewModel.onImportConfig(raw, name) }
         )
     }
 }
@@ -348,7 +505,7 @@ private fun ServerWarningDialog(
                     onClick = { uriHandler.openUri(WARP_BOT_URL) }
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.OpenInNew,
+                        imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
                         contentDescription = null,
                         modifier = Modifier.size(16.dp)
                     )

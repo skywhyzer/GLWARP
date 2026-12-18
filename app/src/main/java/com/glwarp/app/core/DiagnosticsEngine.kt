@@ -1,0 +1,426 @@
+package com.glwarp.app.core
+
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import com.glwarp.app.model.DiagnosticCheckItem
+import com.glwarp.app.model.DiagnosticCheckStatus
+import com.glwarp.app.model.DiagnosticReport
+import com.glwarp.app.model.GeneratedConfig
+import com.glwarp.app.model.VpnConnectionState
+import com.glwarp.app.model.VpnStatus
+import com.glwarp.app.model.VpnTrafficStats
+import com.glwarp.app.model.extractEndpoint
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.withContext
+import okhttp3.Dns
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.net.DatagramSocket
+import java.net.Inet6Address
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.util.Locale
+import java.util.concurrent.TimeUnit
+
+/**
+ * Runs network, DNS, WARP API mirror, tunnel handshake, UDP endpoint, and Cloudflare exit checks
+ * strictly off the main thread.
+ */
+class DiagnosticsEngine(
+    private val appContext: Context,
+    private val clientFactory: () -> OkHttpClient = { buildFreshClient() }
+) {
+
+    suspend fun runFullDiagnostics(
+        vpnStatus: VpnStatus,
+        trafficStats: VpnTrafficStats,
+        activeConfig: GeneratedConfig?,
+        onProgress: (DiagnosticReport) -> Unit
+    ): DiagnosticReport = withContext(Dispatchers.IO) {
+        val runClient = clientFactory()
+        try {
+            val initialChecks = listOf(
+                DiagnosticCheckItem("network", "Сеть устройства", DiagnosticCheckStatus.RUNNING, "Проверка подключения…"),
+                DiagnosticCheckItem("dns", "DNS-резолвер", DiagnosticCheckStatus.PENDING, "Ожидание…"),
+                DiagnosticCheckItem("mirrors", "Серверы ключей WARP", DiagnosticCheckStatus.PENDING, "Ожидание…"),
+                DiagnosticCheckItem("tunnel", "Туннель и Handshake", DiagnosticCheckStatus.PENDING, "Ожидание…"),
+                DiagnosticCheckItem("endpoint", "UDP-эндпоинт профиля", DiagnosticCheckStatus.PENDING, "Ожидание…"),
+                DiagnosticCheckItem("exit", "Выходной IP и страна", DiagnosticCheckStatus.PENDING, "Ожидание…")
+            )
+
+            var report = DiagnosticReport(
+                isRunning = true,
+                checks = initialChecks
+            )
+            onProgress(report)
+
+            fun updateCheck(id: String, status: DiagnosticCheckStatus, detail: String) {
+                report = report.copy(
+                    checks = report.checks.map { if (it.id == id) it.copy(status = status, detail = detail) else it }
+                )
+                onProgress(report)
+            }
+
+            // 1. Network
+            val networkCheck = checkNetwork()
+            updateCheck("network", networkCheck.first, networkCheck.second)
+
+            // 2. DNS
+            updateCheck("dns", DiagnosticCheckStatus.RUNNING, "Резолв cloudflare.com…")
+            val dnsCheck = checkDns()
+            updateCheck("dns", dnsCheck.first, dnsCheck.second)
+
+            // 3. WARP key mirrors
+            updateCheck("mirrors", DiagnosticCheckStatus.RUNNING, "Проверка ${WarpApiClient.WARP_ENDPOINTS.size} зеркал…")
+            val mirrorsCheck = checkWarpMirrors(runClient)
+            updateCheck("mirrors", mirrorsCheck.first, mirrorsCheck.second)
+
+            // 4. Tunnel & Handshake
+            val tunnelCheck = checkTunnelAndHandshake(vpnStatus, trafficStats)
+            updateCheck("tunnel", tunnelCheck.first, tunnelCheck.second)
+
+            // 5. Endpoint UDP reachability check
+            updateCheck("endpoint", DiagnosticCheckStatus.RUNNING, "Проверка адреса и порта…")
+            val endpointToCheck = vpnStatus.endpoint.ifBlank { activeConfig?.extractEndpoint().orEmpty() }
+            val endpointCheck = checkUdpEndpoint(endpointToCheck)
+            updateCheck("endpoint", endpointCheck.first, endpointCheck.second)
+
+            // 6. Cloudflare trace (exit IP + country + WARP status)
+            updateCheck("exit", DiagnosticCheckStatus.RUNNING, "Запрос Cloudflare trace…")
+            val exitTrace = checkCloudflareTrace(runClient)
+            report = report.copy(
+                exitIp = exitTrace.ip,
+                exitCountryCode = exitTrace.loc,
+                exitColo = exitTrace.colo,
+                warpState = exitTrace.warp
+            )
+            updateCheck("exit", exitTrace.status, exitTrace.detail)
+
+            val (summaryTitle, summaryAdvice) = buildSummary(report, vpnStatus)
+            val completed = report.copy(
+                isRunning = false,
+                completedAtMillis = System.currentTimeMillis(),
+                summaryTitle = summaryTitle,
+                summaryAdvice = summaryAdvice
+            )
+            onProgress(completed)
+            completed
+        } finally {
+            runCatching { runClient.connectionPool.evictAll() }
+        }
+    }
+
+    private fun checkNetwork(): Pair<DiagnosticCheckStatus, String> {
+        val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return DiagnosticCheckStatus.ERROR to "Не удалось получить состояние сети"
+        val active = cm.activeNetwork
+            ?: return DiagnosticCheckStatus.ERROR to "Нет активного сетевого подключения"
+        val caps = cm.getNetworkCapabilities(active)
+            ?: return DiagnosticCheckStatus.WARNING to "Параметры сети недоступны"
+
+        val hasInternet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        val validated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        val transports = buildList {
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) add("Wi-Fi")
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) add("Мобильная сеть")
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) add("Ethernet")
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) add("VPN")
+        }.joinToString(" + ").ifBlank { "Сеть" }
+
+        return when {
+            !hasInternet -> DiagnosticCheckStatus.ERROR to "$transports (нет выхода в интернет)"
+            validated -> DiagnosticCheckStatus.OK to "$transports — интернет подтверждён"
+            else -> DiagnosticCheckStatus.WARNING to "$transports — соединение есть, но доступ не подтверждён"
+        }
+    }
+
+    private fun checkDns(): Pair<DiagnosticCheckStatus, String> {
+        return try {
+            val start = System.currentTimeMillis()
+            val cfAddrs = InetAddress.getAllByName("cloudflare.com")
+            val engageAddrs = InetAddress.getAllByName("engage.cloudflareclient.com")
+            val elapsed = (System.currentTimeMillis() - start).coerceAtLeast(1L)
+            if (cfAddrs.isNotEmpty() && engageAddrs.isNotEmpty()) {
+                DiagnosticCheckStatus.OK to "Домены резолвятся за ${elapsed} мс"
+            } else {
+                DiagnosticCheckStatus.WARNING to "Пустой DNS-ответ"
+            }
+        } catch (e: Exception) {
+            DiagnosticCheckStatus.ERROR to "Ошибка DNS: ${e.localizedMessage ?: e.javaClass.simpleName}"
+        }
+    }
+
+    private suspend fun checkWarpMirrors(runClient: OkHttpClient): Pair<DiagnosticCheckStatus, String> = withContext(Dispatchers.IO) {
+        val results = WarpApiClient.WARP_ENDPOINTS.map { url ->
+            async {
+                val start = System.currentTimeMillis()
+                runCatching {
+                    val req = Request.Builder()
+                        .url(url)
+                        .header("Connection", "close")
+                        .head()
+                        .build()
+                    runClient.newCall(req).execute().use { resp ->
+                        val ms = (System.currentTimeMillis() - start).coerceAtLeast(1L)
+                        // Any HTTP reply means the mirror itself is reachable over TLS.
+                        (resp.code < 500) to ms
+                    }
+                }.getOrElse { false to 0L }
+            }
+        }.awaitAll()
+
+        val reachableTimes = results.filter { it.first }.map { it.second }
+        val total = WarpApiClient.WARP_ENDPOINTS.size
+        when {
+            reachableTimes.isEmpty() ->
+                DiagnosticCheckStatus.ERROR to "0 из $total зеркал доступны (возможна блокировка или нет сети)"
+            reachableTimes.size < total ->
+                DiagnosticCheckStatus.WARNING to "${reachableTimes.size} из $total зеркал доступны (мин. ${reachableTimes.min()} мс)"
+            else ->
+                DiagnosticCheckStatus.OK to "Все $total из $total зеркал доступны (мин. ${reachableTimes.min()} мс)"
+        }
+    }
+
+    private fun checkTunnelAndHandshake(
+        vpnStatus: VpnStatus,
+        trafficStats: VpnTrafficStats
+    ): Pair<DiagnosticCheckStatus, String> {
+        return when (vpnStatus.state) {
+            VpnConnectionState.CONNECTED -> {
+                val now = System.currentTimeMillis()
+                val ageSec = if (trafficStats.lastHandshakeMillis > 0L) {
+                    ((now - trafficStats.lastHandshakeMillis).coerceAtLeast(0L)) / 1000L
+                } else {
+                    null
+                }
+                val connectedSec = if (vpnStatus.connectedSinceMillis > 0L) {
+                    ((now - vpnStatus.connectedSinceMillis).coerceAtLeast(0L)) / 1000L
+                } else {
+                    0L
+                }
+                when {
+                    ageSec != null && ageSec <= 180L ->
+                        DiagnosticCheckStatus.OK to "Подключён • Handshake ${ageSec}с назад (↓ ${formatBytes(trafficStats.rxBytes)}, ↑ ${formatBytes(trafficStats.txBytes)})"
+                    ageSec != null ->
+                        DiagnosticCheckStatus.WARNING to "Handshake устарел (${ageSec}с назад) — стоит сменить порт"
+                    connectedSec >= 8L ->
+                        DiagnosticCheckStatus.WARNING to "Нет Handshake уже ${connectedSec}с — провайдер режет порт или мусор"
+                    else ->
+                        DiagnosticCheckStatus.OK to "Туннель запускается, ожидание первого Handshake"
+                }
+            }
+            VpnConnectionState.ERROR ->
+                DiagnosticCheckStatus.ERROR to (vpnStatus.errorMessage ?: "Ошибка запуска туннеля")
+            VpnConnectionState.CONNECTING ->
+                DiagnosticCheckStatus.WARNING to "Идёт подключение…"
+            VpnConnectionState.DISCONNECTING ->
+                DiagnosticCheckStatus.WARNING to "Идёт отключение…"
+            VpnConnectionState.DISCONNECTED ->
+                DiagnosticCheckStatus.OK to "VPN сейчас отключён (проверка шла по прямой сети)"
+        }
+    }
+
+    private fun checkUdpEndpoint(endpoint: String): Pair<DiagnosticCheckStatus, String> {
+        if (endpoint.isBlank()) {
+            return DiagnosticCheckStatus.WARNING to "Профиль ещё не выбран (создастся автоматически при старте)"
+        }
+        val (host, port) = splitHostPort(endpoint)
+        if (host.isBlank() || port == null || port !in 1..65535) {
+            return DiagnosticCheckStatus.ERROR to "Некорректный формат Endpoint: $endpoint"
+        }
+        return try {
+            val start = System.currentTimeMillis()
+            val address = InetAddress.getByName(host)
+            DatagramSocket().use { socket ->
+                socket.soTimeout = 1500
+                socket.connect(InetSocketAddress(address, port))
+            }
+            val elapsed = (System.currentTimeMillis() - start).coerceAtLeast(1L)
+            DiagnosticCheckStatus.OK to "$endpoint (${address.hostAddress}) • UDP-сокет готов (${elapsed} мс)"
+        } catch (e: Exception) {
+            DiagnosticCheckStatus.ERROR to "Ошибка проверки $endpoint: ${e.localizedMessage ?: e.javaClass.simpleName}"
+        }
+    }
+
+    private data class TraceCheckResult(
+        val status: DiagnosticCheckStatus,
+        val detail: String,
+        val ip: String?,
+        val loc: String?,
+        val colo: String?,
+        val warp: String?
+    )
+
+    private fun checkCloudflareTrace(runClient: OkHttpClient): TraceCheckResult {
+        val traceUrls = listOf(
+            "https://1.1.1.1/cdn-cgi/trace",
+            "https://cloudflare.com/cdn-cgi/trace"
+        )
+        var lastError: String? = null
+
+        for (url in traceUrls) {
+            try {
+                val req = Request.Builder()
+                    .url(url)
+                    .header("Cache-Control", "no-cache")
+                    .header("Connection", "close")
+                    .get()
+                    .build()
+                runClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        lastError = "Cloudflare trace вернул HTTP ${resp.code}"
+                        return@use
+                    }
+                    val body = resp.body?.string().orEmpty()
+                    val map = body.lineSequence()
+                        .mapNotNull { line ->
+                            val idx = line.indexOf('=')
+                            if (idx > 0) line.substring(0, idx).trim() to line.substring(idx + 1).trim() else null
+                        }
+                        .toMap()
+                    val ip = map["ip"]
+                    val loc = map["loc"]
+                    val colo = map["colo"]
+                    val warp = map["warp"]
+                    val countryText = formatCountry(loc)
+                    val warpLabel = when (warp?.lowercase(Locale.US)) {
+                        "on", "plus" -> "WARP активен ($warp)"
+                        else -> "WARP не активен (${warp ?: "off"})"
+                    }
+                    val detailParts = listOfNotNull(
+                        ip?.let { "IP: $it" },
+                        countryText,
+                        colo?.let { "узел $it" },
+                        warpLabel
+                    )
+                    return TraceCheckResult(
+                        status = DiagnosticCheckStatus.OK,
+                        detail = detailParts.joinToString(" • "),
+                        ip = ip,
+                        loc = loc,
+                        colo = colo,
+                        warp = warp
+                    )
+                }
+            } catch (e: Exception) {
+                lastError = "Нет доступа к Cloudflare: ${e.localizedMessage ?: e.javaClass.simpleName}"
+            }
+        }
+
+        return TraceCheckResult(
+            status = DiagnosticCheckStatus.ERROR,
+            detail = lastError ?: "Не удалось получить ответ от Cloudflare trace",
+            ip = null,
+            loc = null,
+            colo = null,
+            warp = null
+        )
+    }
+
+    private fun buildSummary(report: DiagnosticReport, vpnStatus: VpnStatus): Pair<String, String> {
+        val errors = report.checks.count { it.status == DiagnosticCheckStatus.ERROR }
+        val warnings = report.checks.count { it.status == DiagnosticCheckStatus.WARNING }
+        val tunnelWarn = report.checks.firstOrNull { it.id == "tunnel" }?.status == DiagnosticCheckStatus.WARNING
+
+        return when {
+            errors == 0 && warnings == 0 -> {
+                if (vpnStatus.state == VpnConnectionState.CONNECTED) {
+                    "Всё работает отлично" to "Туннель активен, Handshake подтверждён, соединение стабильно."
+                } else {
+                    "Сеть готова к подключению" to "Ошибок не найдено. Можно нажимать кнопку подключения на главном экране."
+                }
+            }
+            tunnelWarn && vpnStatus.state == VpnConnectionState.CONNECTED ->
+                "Туннель не получает ответ" to "Нажмите «Сменить порт» или «Сменить мусор» — провайдер, вероятно, режет текущий UDP-порт или профиль обфускации."
+            errors > 0 ->
+                "Обнаружены проблемы ($errors)" to "Проверьте пункты с красным значком ниже и при активном VPN попробуйте сменить порт или мусор."
+            else ->
+                "Есть замечания ($warnings)" to "Обратите внимание на пункты с жёлтым значком."
+        }
+    }
+
+    private fun splitHostPort(endpoint: String): Pair<String, Int?> {
+        val trimmed = endpoint.trim()
+        return when {
+            trimmed.startsWith("[") && trimmed.contains("]:") -> {
+                val host = trimmed.substring(1, trimmed.indexOf("]:"))
+                val port = trimmed.substringAfter("]:").toIntOrNull()
+                host to port
+            }
+            trimmed.contains(":") -> {
+                val host = trimmed.substringBeforeLast(":")
+                val port = trimmed.substringAfterLast(":").toIntOrNull()
+                host to port
+            }
+            else -> trimmed to null
+        }
+    }
+
+    private fun formatBytes(bytes: Long): String {
+        if (bytes < 1024L) return "$bytes B"
+        val kb = bytes / 1024.0
+        if (kb < 1024.0) return String.format(Locale.US, "%.1f KB", kb)
+        val mb = kb / 1024.0
+        if (mb < 1024.0) return String.format(Locale.US, "%.1f MB", mb)
+        val gb = mb / 1024.0
+        return String.format(Locale.US, "%.2f GB", gb)
+    }
+
+    fun formatReportText(report: DiagnosticReport): String = buildString {
+        appendLine("GLWARP Диагностика")
+        if (report.summaryTitle.isNotBlank()) {
+            appendLine("Итог: ${report.summaryTitle}")
+        }
+        if (!report.exitIp.isNullOrBlank()) {
+            appendLine("Выход: ${report.exitIp} (${formatCountry(report.exitCountryCode)}, colo=${report.exitColo ?: "-"}, warp=${report.warpState ?: "-"})")
+        }
+        appendLine()
+        report.checks.forEach { item ->
+            appendLine("[${item.status.name}] ${item.title}: ${item.detail}")
+        }
+    }.trim()
+
+    companion object {
+        fun formatCountry(code: String?): String {
+            val upper = code?.trim()?.uppercase(Locale.US).orEmpty()
+            if (upper.isBlank()) return "Страна неизвестна"
+            return COUNTRY_NAMES[upper] ?: upper
+        }
+
+        private val COUNTRY_NAMES = mapOf(
+            "FI" to "\uD83C\uDDEB\uD83C\uDDEE Финляндия (FI)",
+            "DE" to "\uD83C\uDDE9\uD83C\uDDEA Германия (DE)",
+            "NL" to "\uD83C\uDDF3\uD83C\uDDF1 Нидерланды (NL)",
+            "PL" to "\uD83C\uDDF5\uD83C\uDDF1 Польша (PL)",
+            "SE" to "\uD83C\uDDF8\uD83C\uDDEA Швеция (SE)",
+            "GB" to "\uD83C\uDDEC\uD83C\uDDE7 Великобритания (GB)",
+            "US" to "\uD83C\uDDFA\uD83C\uDDF8 США (US)",
+            "FR" to "\uD83C\uDDEB\uD83C\uDDF7 Франция (FR)",
+            "EE" to "\uD83C\uDDEA\uD83C\uDDEA Эстония (EE)",
+            "LV" to "\uD83C\uDDF1\uD83C\uDDFB Латвия (LV)",
+            "LT" to "\uD83C\uDDF1\uD83C\uDDF9 Литва (LT)",
+            "NO" to "\uD83C\uDDF3\uD83C\uDDF4 Норвегия (NO)",
+            "CH" to "\uD83C\uDDE8\uD83C\uDDED Швейцария (CH)",
+            "AT" to "\uD83C\uDDE6\uD83C\uDDF9 Австрия (AT)",
+            "TR" to "\uD83C\uDDF9\uD83C\uDDF7 Турция (TR)",
+            "KZ" to "\uD83C\uDDF0\uD83C\uDDFF Казахстан (KZ)",
+            "RU" to "\uD83C\uDDF7\uD83C\uDDFA Россия (RU)"
+        )
+
+        private val ipv4FirstDns = Dns { hostname ->
+            InetAddress.getAllByName(hostname)
+                .sortedBy { it is Inet6Address }
+        }
+
+        fun buildFreshClient(): OkHttpClient = OkHttpClient.Builder()
+            .dns(ipv4FirstDns)
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(6, TimeUnit.SECONDS)
+            .callTimeout(8, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .build()
+    }
+}
