@@ -176,6 +176,38 @@ enum class AppSplitMode(val id: String, val label: String) {
     }
 }
 
+enum class GeoIpBypassMode(val id: String, val shortLabel: String, val description: String) {
+    OFF("off", "Выкл", "Весь трафик по IP идёт через VPN"),
+    RU_BY_DIRECT("direct", "RU + BY", "Подсети РФ и РБ (roscomvpn-geoip) идут напрямую"),
+    RU_WHITELIST("whitelist", "Белые списки", "Только IP из белых списков РФ идут напрямую");
+
+    companion object {
+        fun fromId(id: String?): GeoIpBypassMode = entries.firstOrNull { it.id == id } ?: OFF
+    }
+}
+
+data class GeoIpCacheMeta(
+    val updatedAtMillis: Long = 0L,
+    val totalRawCount: Int = 0,
+    val activeRouteCount: Int = 0,
+    val coveragePercent: Int = 0
+) {
+    val isReady: Boolean get() = updatedAtMillis > 0L && activeRouteCount > 0
+}
+
+data class GeoIpUiState(
+    val isUpdating: Boolean = false,
+    val directMeta: GeoIpCacheMeta = GeoIpCacheMeta(),
+    val whitelistMeta: GeoIpCacheMeta = GeoIpCacheMeta(),
+    val errorMessage: String? = null
+) {
+    fun metaFor(mode: GeoIpBypassMode): GeoIpCacheMeta = when (mode) {
+        GeoIpBypassMode.RU_BY_DIRECT -> directMeta
+        GeoIpBypassMode.RU_WHITELIST -> whitelistMeta
+        GeoIpBypassMode.OFF -> GeoIpCacheMeta()
+    }
+}
+
 enum class SettingsSection {
     AWG,
     NETWORK,
@@ -240,6 +272,7 @@ data class GeneratorSettings(
     val selectedConfigId: String? = null,
     val appSplitMode: AppSplitMode = AppSplitMode.ALL,
     val splitAppPackages: Set<String> = emptySet(),
+    val geoIpBypassMode: GeoIpBypassMode = GeoIpBypassMode.OFF,
     val provider: VpnProvider = VpnProvider.CLOUDFLARE_WARP,
     val protonPort: Int = ProtonDefaults.DEFAULT_PORT,
     val protonVariant: Int = 2,

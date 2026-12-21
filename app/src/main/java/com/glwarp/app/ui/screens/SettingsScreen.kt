@@ -87,6 +87,8 @@ import com.glwarp.app.model.AppThemeMode
 import com.glwarp.app.model.Awg3Mode
 import com.glwarp.app.model.DnsOption
 import com.glwarp.app.model.GeneratorSettings
+import com.glwarp.app.model.GeoIpBypassMode
+import com.glwarp.app.model.GeoIpUiState
 import com.glwarp.app.model.GitHubRelease
 import com.glwarp.app.model.JunkPreset
 import com.glwarp.app.model.UpdateCheckState
@@ -110,6 +112,9 @@ fun SettingsScreen(
     onCancelUpdateDownload: () -> Unit = {},
     onInstallDownloadedUpdate: () -> Unit = {},
     onAppSplitModeChanged: (AppSplitMode) -> Unit,
+    geoIpState: GeoIpUiState = GeoIpUiState(),
+    onGeoIpBypassModeChanged: (GeoIpBypassMode) -> Unit = {},
+    onRefreshGeoIpDatabase: () -> Unit = {},
     onApplyPopularAppsPreset: () -> Unit,
     onExcludeRussianApps: () -> Unit,
     onOpenAppSplitTunnel: () -> Unit,
@@ -210,6 +215,112 @@ fun SettingsScreen(
                     subtitle = countSummary,
                     onClick = onOpenAppSplitTunnel
                 )
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Обход подсетей (roscomvpn-geoip)",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Medium
+                    )
+                    val geoModes = listOf(
+                        GeoIpBypassMode.OFF,
+                        GeoIpBypassMode.RU_BY_DIRECT,
+                        GeoIpBypassMode.RU_WHITELIST
+                    )
+                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                        geoModes.forEachIndexed { index, mode ->
+                            SegmentedButton(
+                                selected = settings.geoIpBypassMode == mode,
+                                onClick = { onGeoIpBypassModeChanged(mode) },
+                                shape = SegmentedButtonDefaults.itemShape(index = index, count = geoModes.size)
+                            ) {
+                                Text(
+                                    text = mode.shortLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+
+                    Text(
+                        text = settings.geoIpBypassMode.description,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    if (settings.geoIpBypassMode != GeoIpBypassMode.OFF) {
+                        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+                            Text(
+                                text = "Нативное исключение подсетей требует Android 13 или новее.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        } else {
+                            val meta = geoIpState.metaFor(settings.geoIpBypassMode)
+                            val metaLine = if (meta.isReady) {
+                                val formattedDate = remember(meta.updatedAtMillis) {
+                                    java.text.SimpleDateFormat("dd.MM HH:mm", java.util.Locale.getDefault())
+                                        .format(java.util.Date(meta.updatedAtMillis))
+                                }
+                                "Активно: ${meta.activeRouteCount} подсетей (~${meta.coveragePercent}% IP) · обновлено $formattedDate"
+                            } else if (geoIpState.isUpdating) {
+                                "Загрузка базы roscomvpn-geoip..."
+                            } else {
+                                "База ещё не загружена — нажмите «Обновить базу»"
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = metaLine,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                OutlinedButton(
+                                    onClick = onRefreshGeoIpDatabase,
+                                    enabled = !geoIpState.isUpdating,
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                                ) {
+                                    if (geoIpState.isUpdating) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(14.dp),
+                                            strokeWidth = 2.dp
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                    } else {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Refresh,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                    }
+                                    Text(
+                                        text = "Обновить",
+                                        style = MaterialTheme.typography.labelMedium
+                                    )
+                                }
+                            }
+
+                            geoIpState.errorMessage?.let { err ->
+                                Text(
+                                    text = err,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
 

@@ -29,6 +29,7 @@ import com.glwarp.app.core.WireGuardHandshakeBuilder
 import com.glwarp.app.data.EndpointStatsRepository
 import com.glwarp.app.data.HistoryRepository
 import com.glwarp.app.data.ProtonSessionRepository
+import com.glwarp.app.data.RoscomGeoIpRepository
 import com.glwarp.app.data.SettingsRepository
 import com.glwarp.app.model.AppBackStack
 import com.glwarp.app.model.AppRoute
@@ -44,6 +45,8 @@ import com.glwarp.app.model.DnsOption
 import com.glwarp.app.model.EndpointMemorySnapshot
 import com.glwarp.app.model.GeneratedConfig
 import com.glwarp.app.model.GeneratorSettings
+import com.glwarp.app.model.GeoIpBypassMode
+import com.glwarp.app.model.GeoIpUiState
 import com.glwarp.app.model.GitHubRelease
 import com.glwarp.app.model.GeneratorTarget
 import com.glwarp.app.model.InstalledAppInfo
@@ -222,6 +225,8 @@ class GlwarpViewModel(
     private val warpEndpointScanner = WarpEndpointScanner()
     private val vpsDeployEngine = VpsDeployEngine(appContext)
     val vpsDeployState: StateFlow<VpsDeployUiState> = vpsDeployEngine.state
+    private val geoIpRepo = RoscomGeoIpRepository.getInstance(appContext)
+    val geoIpState: StateFlow<GeoIpUiState> = geoIpRepo.state
     private val _diagnosticReport = MutableStateFlow(DiagnosticReport())
     val diagnosticReport: StateFlow<DiagnosticReport> = _diagnosticReport.asStateFlow()
 
@@ -317,6 +322,19 @@ class GlwarpViewModel(
                     )
                     if (tunnelHealth != null && tunnelHealth != existing) {
                         updateConfigHealth(tunnelHealth)
+                    }
+                    if (status.state == VpnConnectionState.CONNECTED &&
+                        active.provider == VpnProvider.SELF_HOSTED
+                    ) {
+                        val detectedCountry = com.glwarp.app.model.CountryCatalog.normalizeCode(status.exitCountryCode)
+                        if (detectedCountry != null && active.countryCode != detectedCountry) {
+                            val stored = historyRepo.history.value.firstOrNull { it.id == active.id }
+                            if (stored != null && stored.countryCode != detectedCountry) {
+                                val updated = stored.copy(countryCode = detectedCountry)
+                                historyRepo.update(updated)
+                                vpnManager.updateActiveConfigMetadata(updated)
+                            }
+                        }
                     }
                 }
                 if (status.state == VpnConnectionState.CONNECTED &&
@@ -3771,6 +3789,59 @@ class GlwarpViewModel(
 
     fun onAppSplitModeChanged(mode: AppSplitMode) {
         settingsRepo.update { it.copy(appSplitMode = mode) }
+    }
+
+    fun onGeoIpBypassModeChanged(mode: GeoIpBypassMode) {
+        settingsRepo.update { it.copy(geoIpBypassMode = mode) }
+        if (mode == GeoIpBypassMode.OFF) {
+            if (_uiState.value.vpnStatus.state == VpnConnectionState.CONNECTED) {
+                _events.tryEmit(UiEvent.ShowSnackbar("GeoIP-обход выключен. Переподключите VPN для применения."))
+            }
+            return
+        }
+        viewModelScope.launch {
+            val result = geoIpRepo.ensureLoaded(mode)
+            result.onSuccess { meta ->
+                val suffix = if (_uiState.value.vpnStatus.state == VpnConnectionState.CONNECTED) {
+                    " • переподключите VPN для применения"
+                } else {
+                    ""
+                }
+                _events.tryEmit(
+                    UiEvent.ShowSnackbar("roscomvpn-geoip (${mode.shortLabel}): ${meta.activeRouteCount} подсетей$suffix")
+                )
+            }.onFailure { err ->
+                _events.tryEmit(
+                    UiEvent.ShowSnackbar(
+                        message = err.message ?: "Не удалось загрузить базу roscomvpn-geoip",
+                        isError = true
+                    )
+                )
+            }
+        }
+    }
+
+    fun onRefreshGeoIpDatabase() {
+        val targetMode = _uiState.value.settings.geoIpBypassMode
+            .takeIf { it != GeoIpBypassMode.OFF }
+            ?: GeoIpBypassMode.RU_BY_DIRECT
+        viewModelScope.launch {
+            val result = geoIpRepo.refresh(targetMode)
+            result.onSuccess { meta ->
+                _events.tryEmit(
+                    UiEvent.ShowSnackbar(
+                        "База roscomvpn-geoip обновлена: ${meta.activeRouteCount} подсетей (~${meta.coveragePercent}% IP)"
+                    )
+                )
+            }.onFailure { err ->
+                _events.tryEmit(
+                    UiEvent.ShowSnackbar(
+                        message = err.message ?: "Не удалось обновить базу roscomvpn-geoip",
+                        isError = true
+                    )
+                )
+            }
+        }
     }
 
     fun onToggleSplitApp(packageName: String) {

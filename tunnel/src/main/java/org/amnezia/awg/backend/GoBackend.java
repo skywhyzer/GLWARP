@@ -27,9 +27,11 @@ import org.amnezia.awg.util.NonNullForAll;
 import java.net.Inet4Address;
 import java.net.Inet6Address;
 import java.net.InetAddress;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
@@ -58,6 +60,19 @@ public final class GoBackend implements Backend {
     private int currentTunnelHandle = -1;
     @Nullable private Thread statusThread;
     @Nullable private StatusCallback statusCallback;
+    private volatile List<InetNetwork> extraExcludedRoutes = Collections.emptyList();
+
+    /**
+     * Configures additional CIDR routes to exclude via Android 13+ native
+     * {@link VpnService.Builder#excludeRoute} (e.g., RoscomVPN GeoIP direct/whitelist subnets).
+     */
+    public void setExtraExcludedRoutes(@Nullable final List<InetNetwork> routes) {
+        if (routes == null || routes.isEmpty()) {
+            this.extraExcludedRoutes = Collections.emptyList();
+        } else {
+            this.extraExcludedRoutes = Collections.unmodifiableList(new ArrayList<>(routes));
+        }
+    }
 
     /**
      * Public constructor for GoBackend.
@@ -397,36 +412,64 @@ public final class GoBackend implements Backend {
                 builder.addSearchDomain(dnsSearchDomain);
 
             boolean sawDefaultRoute = false;
+            boolean hasIpv6DefaultRoute = false;
+            final Set<InetAddress> dnsServers = config.getInterface().getDnsServers();
+            final Set<InetAddress> protectedAddresses = new HashSet<>(dnsServers);
+            for (final InetNetwork ifaceAddr : config.getInterface().getAddresses()) {
+                protectedAddresses.add(ifaceAddr.getAddress());
+            }
+
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
                     && config.getPeers().size() == 1
                     && usesExcludeLanSplitRoutes(config.getPeers().get(0).getAllowedIps())) {
                 Log.i(TAG, "Using native Android 13+ excludeRoute for LAN exclusion");
                 sawDefaultRoute = true;
                 builder.addRoute("0.0.0.0", 0);
-                final Set<InetAddress> dnsServers = config.getInterface().getDnsServers();
-                excludeRouteSafely(builder, dnsServers, "10.0.0.0", 8);
-                excludeRouteSafely(builder, dnsServers, "100.64.0.0", 10);
-                excludeRouteSafely(builder, dnsServers, "127.0.0.0", 8);
-                excludeRouteSafely(builder, dnsServers, "169.254.0.0", 16);
-                excludeRouteSafely(builder, dnsServers, "172.16.0.0", 12);
-                excludeRouteSafely(builder, dnsServers, "192.168.0.0", 16);
-                excludeRouteSafely(builder, dnsServers, "224.0.0.0", 4);
-                excludeRouteSafely(builder, dnsServers, "240.0.0.0", 4);
+                excludeRouteSafely(builder, protectedAddresses, "10.0.0.0", 8);
+                excludeRouteSafely(builder, protectedAddresses, "100.64.0.0", 10);
+                excludeRouteSafely(builder, protectedAddresses, "127.0.0.0", 8);
+                excludeRouteSafely(builder, protectedAddresses, "169.254.0.0", 16);
+                excludeRouteSafely(builder, protectedAddresses, "172.16.0.0", 12);
+                excludeRouteSafely(builder, protectedAddresses, "192.168.0.0", 16);
+                excludeRouteSafely(builder, protectedAddresses, "224.0.0.0", 4);
+                excludeRouteSafely(builder, protectedAddresses, "240.0.0.0", 4);
 
                 if (hasIpv6Routes(config.getPeers().get(0).getAllowedIps())) {
+                    hasIpv6DefaultRoute = true;
                     builder.addRoute("::", 0);
-                    excludeRouteSafely(builder, dnsServers, "fc00::", 7);
-                    excludeRouteSafely(builder, dnsServers, "fe80::", 10);
-                    excludeRouteSafely(builder, dnsServers, "ff00::", 8);
+                    excludeRouteSafely(builder, protectedAddresses, "fc00::", 7);
+                    excludeRouteSafely(builder, protectedAddresses, "fe80::", 10);
+                    excludeRouteSafely(builder, protectedAddresses, "ff00::", 8);
                 }
             } else {
                 for (final Peer peer : config.getPeers()) {
                     for (final InetNetwork addr : peer.getAllowedIps()) {
-                        if (addr.getMask() == 0)
+                        if (addr.getMask() == 0) {
                             sawDefaultRoute = true;
+                            if (addr.getAddress() instanceof Inet6Address) {
+                                hasIpv6DefaultRoute = true;
+                            }
+                        }
                         builder.addRoute(addr.getAddress(), addr.getMask());
                     }
                 }
+            }
+
+            final List<InetNetwork> geoExcluded = this.extraExcludedRoutes;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                    && sawDefaultRoute
+                    && !geoExcluded.isEmpty()) {
+                int applied = 0;
+                for (final InetNetwork excluded : geoExcluded) {
+                    final InetAddress addr = excluded.getAddress();
+                    if (addr instanceof Inet6Address && !hasIpv6DefaultRoute) {
+                        continue;
+                    }
+                    if (excludeRouteSafely(builder, protectedAddresses, addr, excluded.getMask())) {
+                        applied++;
+                    }
+                }
+                Log.i(TAG, "Applied " + applied + " native excludeRoute entries (GeoIP bypass)");
             }
 
             // "Kill-switch" semantics
@@ -523,32 +566,47 @@ public final class GoBackend implements Backend {
         return false;
     }
 
-    private static void excludeRouteSafely(
+    private static boolean excludeRouteSafely(
             final VpnService.Builder builder,
-            final Set<InetAddress> dnsServers,
+            final Set<InetAddress> protectedAddresses,
             final String ip,
             final int prefixLength
     ) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-            return;
+            return false;
         }
         try {
-            final InetAddress networkAddress = InetAddress.getByName(ip);
+            return excludeRouteSafely(builder, protectedAddresses, InetAddress.getByName(ip), prefixLength);
+        } catch (final Exception ignored) {
+            return false;
+        }
+    }
+
+    private static boolean excludeRouteSafely(
+            final VpnService.Builder builder,
+            final Set<InetAddress> protectedAddresses,
+            final InetAddress networkAddress,
+            final int prefixLength
+    ) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            return false;
+        }
+        try {
             final byte[] networkBytes = networkAddress.getAddress();
             if (networkBytes != null) {
-                for (final InetAddress dns : dnsServers) {
-                    final byte[] dnsBytes = dns.getAddress();
-                    if (dnsBytes != null
-                            && dnsBytes.length == networkBytes.length
-                            && isAddressInPrefix(dnsBytes, networkBytes, prefixLength)) {
-                        Log.i(TAG, "Skipping excludeRoute " + ip + "/" + prefixLength
-                                + " because tunnel DNS " + dns.getHostAddress() + " is inside it");
-                        return;
+                for (final InetAddress protectedAddr : protectedAddresses) {
+                    final byte[] protectedBytes = protectedAddr.getAddress();
+                    if (protectedBytes != null
+                            && protectedBytes.length == networkBytes.length
+                            && isAddressInPrefix(protectedBytes, networkBytes, prefixLength)) {
+                        return false;
                     }
                 }
             }
             builder.excludeRoute(new IpPrefix(networkAddress, prefixLength));
+            return true;
         } catch (final Exception ignored) {
+            return false;
         }
     }
 

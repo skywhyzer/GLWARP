@@ -93,6 +93,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.glwarp.app.core.ConfigGenerator
 import com.glwarp.app.model.AutoPortPickerState
 import com.glwarp.app.model.CountryCatalog
@@ -107,9 +108,11 @@ import com.glwarp.app.model.VpnProvider
 import com.glwarp.app.model.VpnStatus
 import com.glwarp.app.model.VpnTrafficStats
 import com.glwarp.app.model.availableEndpointPorts
+import com.glwarp.app.model.awgPresetShortLabel
 import com.glwarp.app.model.extractEndpoint
 import com.glwarp.app.model.protocolSummaryLabel
 import com.glwarp.app.model.resolveSniDomain
+import com.glwarp.app.model.resolvedCountryCode
 import com.glwarp.app.model.v2LocationCardTitle
 import com.glwarp.app.ui.theme.GlwarpTokens
 import com.glwarp.app.vpn.AwgConfigSanitizer
@@ -160,13 +163,49 @@ fun ConnectScreen(
     var showSniSheet by remember { mutableStateOf(false) }
 
     val activeProvider = selectedConfig?.provider ?: settings.provider
-    val providerCardTitle = remember(selectedConfig, settings.provider) {
-        selectedConfig?.v2LocationCardTitle()
-            ?: when (settings.provider) {
-                VpnProvider.PROTON_VPN -> "Proton VPN · Выбрать сервер"
-                VpnProvider.SELF_HOSTED -> "Свой сервер · Настроить VPS"
-                VpnProvider.CLOUDFLARE_WARP -> "Cloudflare WARP · Авто"
+    val isSelfHosted = activeProvider == VpnProvider.SELF_HOSTED
+    val activeCountryCode = remember(
+        selectedConfig?.id,
+        selectedConfig?.countryCode,
+        selectedConfig?.summary,
+        vpnStatus.exitCountryCode,
+        diagnosticReport.exitCountryCode
+    ) {
+        selectedConfig?.resolvedCountryCode()
+            ?: CountryCatalog.normalizeCode(vpnStatus.exitCountryCode)
+            ?: CountryCatalog.normalizeCode(diagnosticReport.exitCountryCode)
+    }
+    val providerCardSubtitle = remember(activeProvider, selectedConfig?.content) {
+        if (activeProvider == VpnProvider.SELF_HOSTED) {
+            "Свой сервер · ${selectedConfig?.awgPresetShortLabel() ?: "AWG 3.1"}"
+        } else {
+            "Провайдер и локация"
+        }
+    }
+    val providerCardTitle = remember(selectedConfig, settings.provider, activeCountryCode) {
+        if (activeProvider == VpnProvider.SELF_HOSTED) {
+            val custom = selectedConfig?.customTitle?.trim()?.takeIf { it.isNotBlank() }
+            if (custom != null) {
+                custom
+            } else {
+                val countryRu = CountryCatalog.countryNameRu(activeCountryCode)
+                val host = selectedConfig?.serverName?.trim()?.takeIf { it.isNotBlank() }
+                    ?: selectedConfig?.extractEndpoint()?.substringBeforeLast(':')?.takeIf { it.isNotBlank() }
+                when {
+                    !countryRu.isNullOrBlank() && host != null -> "$countryRu · $host"
+                    !countryRu.isNullOrBlank() -> countryRu
+                    host != null -> host
+                    else -> "Настроить VPS"
+                }
             }
+        } else {
+            selectedConfig?.v2LocationCardTitle()
+                ?: when (settings.provider) {
+                    VpnProvider.PROTON_VPN -> "Proton VPN · Выбрать сервер"
+                    VpnProvider.SELF_HOSTED -> "Свой сервер · Настроить VPS"
+                    VpnProvider.CLOUDFLARE_WARP -> "Cloudflare WARP · Авто"
+                }
+        }
     }
 
     val currentJunkSummary = remember(selectedConfig?.content, settings.junkPreset, settings.customJc, settings.customJmin, settings.customJmax) {
@@ -220,7 +259,9 @@ fun ConnectScreen(
         ) {
             ProviderLocationCard(
                 provider = activeProvider,
+                subtitle = providerCardSubtitle,
                 title = providerCardTitle,
+                countryCode = if (isSelfHosted) activeCountryCode else null,
                 onClick = { showProviderSheet = true }
             )
 
@@ -228,6 +269,7 @@ fun ConnectScreen(
                 junkValue = currentJunkSummary,
                 portValue = currentPortSummary,
                 sniValue = currentSniSummary,
+                showJunkAndPort = !isSelfHosted,
                 enabled = !isTransitioning,
                 onJunkClick = { showJunkSheet = true },
                 onQuickCycleJunk = onCycleJunk,
@@ -555,9 +597,12 @@ private fun ConnectPowerHero(
 @Composable
 private fun ProviderLocationCard(
     provider: VpnProvider,
+    subtitle: String = "Провайдер и локация",
     title: String,
+    countryCode: String? = null,
     onClick: () -> Unit
 ) {
+    val flagEmoji = remember(countryCode) { CountryCatalog.flagEmoji(countryCode) }
     Card(
         onClick = onClick,
         modifier = Modifier.fillMaxWidth(),
@@ -574,17 +619,32 @@ private fun ProviderLocationCard(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            ProviderBrandIcon(
-                provider = provider,
-                size = 40.dp
-            )
+            if (flagEmoji.isNotEmpty()) {
+                Surface(
+                    modifier = Modifier.size(40.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.75f)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Text(
+                            text = flagEmoji,
+                            fontSize = 22.sp
+                        )
+                    }
+                }
+            } else {
+                ProviderBrandIcon(
+                    provider = provider,
+                    size = 40.dp
+                )
+            }
 
             Column(
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(2.dp)
             ) {
                 Text(
-                    text = "Провайдер и локация",
+                    text = subtitle,
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -1202,11 +1262,11 @@ fun DiagnosticsBottomSheet(
                     )
                     DiagnosticMetricRow(
                         label = "Протокол",
-                        value = selectedConfig?.protocolSummaryLabel() ?: "WARP · AWG 3.1"
+                        value = selectedConfig?.protocolSummaryLabel() ?: "AWG 3.1"
                     )
                     DiagnosticMetricRow(
                         label = "Активный профиль",
-                        value = selectedConfig?.v2LocationCardTitle() ?: "Cloudflare WARP · Авто"
+                        value = selectedConfig?.v2LocationCardTitle() ?: "Не выбран"
                     )
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
                     DiagnosticMetricRow(
@@ -1300,14 +1360,16 @@ fun DiagnosticsBottomSheet(
                 horizontalArrangement = Arrangement.SpaceEvenly,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                TextButton(onClick = onOpenWarpScanner) {
-                    Icon(
-                        imageVector = Icons.Rounded.Radar,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Сканер WARP")
+                if (selectedConfig?.provider == null || selectedConfig.provider == VpnProvider.CLOUDFLARE_WARP) {
+                    TextButton(onClick = onOpenWarpScanner) {
+                        Icon(
+                            imageVector = Icons.Rounded.Radar,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Сканер WARP")
+                    }
                 }
                 TextButton(onClick = onOpenFullDiagnostics) {
                     Text("Подробная диагностика")
@@ -1359,6 +1421,7 @@ private fun QuickBypassParamsCard(
     junkValue: String,
     portValue: String,
     sniValue: String,
+    showJunkAndPort: Boolean = true,
     enabled: Boolean,
     onJunkClick: () -> Unit,
     onQuickCycleJunk: () -> Unit,
@@ -1377,41 +1440,43 @@ private fun QuickBypassParamsCard(
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
             Text(
-                text = "Параметры обхода",
+                text = if (showJunkAndPort) "Параметры обхода" else "Маскировка трафика",
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 4.dp)
             )
 
-            QuickBypassRow(
-                icon = Icons.Rounded.Tune,
-                label = "Мусор (Jc/Jmin/Jmax)",
-                value = junkValue,
-                enabled = enabled,
-                rerollContentDescription = "Сменить мусор",
-                onClick = onJunkClick,
-                onQuickReroll = onQuickCycleJunk
-            )
+            if (showJunkAndPort) {
+                QuickBypassRow(
+                    icon = Icons.Rounded.Tune,
+                    label = "Мусор (Jc/Jmin/Jmax)",
+                    value = junkValue,
+                    enabled = enabled,
+                    rerollContentDescription = "Сменить мусор",
+                    onClick = onJunkClick,
+                    onQuickReroll = onQuickCycleJunk
+                )
 
-            HorizontalDivider(
-                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
-                modifier = Modifier.padding(horizontal = 16.dp)
-            )
+                HorizontalDivider(
+                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
+                    modifier = Modifier.padding(horizontal = 16.dp)
+                )
 
-            QuickBypassRow(
-                icon = Icons.Rounded.Router,
-                label = "Порт / эндпоинт",
-                value = portValue,
-                enabled = enabled,
-                rerollContentDescription = "Случайный порт",
-                onClick = onPortClick,
-                onQuickReroll = onQuickRerollPort
-            )
+                QuickBypassRow(
+                    icon = Icons.Rounded.Router,
+                    label = "Порт / эндпоинт",
+                    value = portValue,
+                    enabled = enabled,
+                    rerollContentDescription = "Случайный порт",
+                    onClick = onPortClick,
+                    onQuickReroll = onQuickRerollPort
+                )
 
-            HorizontalDivider(
-                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
-                modifier = Modifier.padding(horizontal = 16.dp)
-            )
+                HorizontalDivider(
+                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
+                    modifier = Modifier.padding(horizontal = 16.dp)
+                )
+            }
 
             QuickBypassRow(
                 icon = Icons.Rounded.Language,

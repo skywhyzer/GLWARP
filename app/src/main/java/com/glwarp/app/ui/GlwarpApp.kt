@@ -106,6 +106,7 @@ fun GlwarpApp(
     val configHealth by viewModel.configHealth.collectAsState()
     val updateCheckState by viewModel.updateCheckState.collectAsState()
     val updateInstallState by viewModel.updateInstallState.collectAsState()
+    val geoIpState by viewModel.geoIpState.collectAsState()
 
     LaunchedEffect(uiState.activeResult == null) {
         if (uiState.activeResult == null) {
@@ -468,6 +469,9 @@ fun GlwarpApp(
                 onCancelUpdateDownload = viewModel::onCancelUpdateDownload,
                 onInstallDownloadedUpdate = viewModel::onInstallDownloadedUpdate,
                 onAppSplitModeChanged = viewModel::onAppSplitModeChanged,
+                geoIpState = geoIpState,
+                onGeoIpBypassModeChanged = viewModel::onGeoIpBypassModeChanged,
+                onRefreshGeoIpDatabase = viewModel::onRefreshGeoIpDatabase,
                 onApplyPopularAppsPreset = viewModel::onApplyPopularAppsPreset,
                 onExcludeRussianApps = viewModel::onExcludeRussianApps,
                 onOpenAppSplitTunnel = { viewModel.navigateTo(AppRoute.APP_SPLIT_TUNNEL) },

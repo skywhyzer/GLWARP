@@ -6,6 +6,7 @@ import com.glwarp.app.model.AppThemeMode
 import com.glwarp.app.model.Awg3Mode
 import com.glwarp.app.model.DnsOption
 import com.glwarp.app.model.GeneratorSettings
+import com.glwarp.app.model.GeoIpBypassMode
 import com.glwarp.app.model.JunkPreset
 import com.glwarp.app.model.ProtonDefaults
 import com.glwarp.app.model.ServerOption
@@ -107,6 +108,7 @@ class SettingsRepository(context: Context) {
             put("splitAppPackages", JSONArray().apply {
                 s.splitAppPackages.sorted().forEach { put(it) }
             })
+            put("geoIpBypassMode", s.geoIpBypassMode.id)
             put("provider", s.provider.id)
             put(
                 "protonPort",
@@ -168,6 +170,7 @@ class SettingsRepository(context: Context) {
                 },
                 appSplitMode = AppSplitMode.fromId(obj.optStringOrDefault("appSplitMode", defaults.appSplitMode.id)),
                 splitAppPackages = splitApps,
+                geoIpBypassMode = GeoIpBypassMode.fromId(obj.optStringOrDefault("geoIpBypassMode", defaults.geoIpBypassMode.id)),
                 provider = VpnProvider.fromId(obj.optStringOrDefault("provider", defaults.provider.id)),
                 protonPort = obj.optInt("protonPort", defaults.protonPort)
                     .takeIf { it in ProtonDefaults.PORTS }
@@ -194,5 +197,16 @@ class SettingsRepository(context: Context) {
             context.applicationContext
                 .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .getBoolean(KEY_WAS_VPN_CONNECTED, false)
+
+        fun readGeoIpBypassMode(context: Context): GeoIpBypassMode {
+            val raw = context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getString(KEY_SETTINGS, null) ?: return GeoIpBypassMode.OFF
+            return try {
+                fromJson(JSONObject(raw)).geoIpBypassMode
+            } catch (_: Exception) {
+                GeoIpBypassMode.OFF
+            }
+        }
     }
 }

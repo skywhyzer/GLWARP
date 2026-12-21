@@ -20,9 +20,11 @@ import com.glwarp.app.core.NetworkBucketResolver
 import com.glwarp.app.core.ProtocolMaskGenerator
 import com.glwarp.app.core.QuicMaskGenerator
 import com.glwarp.app.data.EndpointStatsRepository
+import com.glwarp.app.data.RoscomGeoIpRepository
 import com.glwarp.app.data.SettingsRepository
 import com.glwarp.app.model.AppSplitMode
 import com.glwarp.app.model.GeneratedConfig
+import com.glwarp.app.model.GeoIpBypassMode
 import com.glwarp.app.model.NetworkBucket
 import com.glwarp.app.model.TunnelVerificationState
 import com.glwarp.app.model.VpnConnectionState
@@ -70,6 +72,28 @@ class GlwarpVpnManager private constructor(private val appContext: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mutex = Mutex()
     private val endpointStatsRepo = EndpointStatsRepository.getInstance(appContext)
+    private val geoIpRepo = RoscomGeoIpRepository.getInstance(appContext)
+
+    private fun applyGeoIpExcludedRoutes() {
+        val mode = SettingsRepository.readGeoIpBypassMode(appContext)
+        if (mode == GeoIpBypassMode.OFF || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            goBackend.setExtraExcludedRoutes(emptyList())
+            return
+        }
+        val routes = geoIpRepo.loadCachedExcludedRoutes(mode)
+        goBackend.setExtraExcludedRoutes(routes)
+        if (routes.isNotEmpty()) {
+            logStore.info(
+                "GeoIP-обход (${mode.shortLabel})",
+                "Исключено ${routes.size} подсетей roscomvpn-geoip"
+            )
+        } else {
+            logStore.warning(
+                "GeoIP-обход (${mode.shortLabel})",
+                "Кэш подсетей пуст — обновите базу в Настройках"
+            )
+        }
+    }
 
     private val _vpnStatus = MutableStateFlow(VpnStatus())
     val vpnStatus: StateFlow<VpnStatus> = _vpnStatus.asStateFlow()
@@ -492,6 +516,7 @@ class GlwarpVpnManager private constructor(private val appContext: Context) {
                     subtitle = "Подключение к $displayLabel..."
                 )
 
+                applyGeoIpExcludedRoutes()
                 goBackend.setState(tunnel, Tunnel.State.UP, parsedConfig)
 
                 val actualState = runCatching { goBackend.getState(tunnel) }.getOrNull()
@@ -914,6 +939,7 @@ class GlwarpVpnManager private constructor(private val appContext: Context) {
             activeSession = effectiveSession
 
             try {
+                applyGeoIpExcludedRoutes()
                 goBackend.setState(tunnel, Tunnel.State.UP, effectiveSession.parsedConfig)
                 val actualState = runCatching { goBackend.getState(tunnel) }.getOrNull()
                 if (actualState != Tunnel.State.UP) {
