@@ -80,6 +80,7 @@ import com.glwarp.app.model.GeneratedConfig
 import com.glwarp.app.model.GeneratorSettings
 import com.glwarp.app.model.GeneratorTarget
 import com.glwarp.app.model.ProtonServer
+import com.glwarp.app.model.SelfHostedServerUiState
 import com.glwarp.app.model.VpnConnectionState
 import com.glwarp.app.model.VpnProvider
 import com.glwarp.app.model.VpnStatus
@@ -88,6 +89,7 @@ import com.glwarp.app.model.effectiveConfigHealthStatus
 import com.glwarp.app.model.extractEndpoint
 import com.glwarp.app.model.formatAddedDateTime
 import com.glwarp.app.model.v2LocationCardTitle
+import com.glwarp.app.ui.components.CompactSelfHostedSummaryRow
 import com.glwarp.app.ui.components.ConfigHealthBadge
 import com.glwarp.app.ui.theme.GlwarpTokens
 import kotlinx.coroutines.delay
@@ -123,6 +125,8 @@ fun LocationsScreen(
     onProtonServerSelected: (String) -> Unit,
     onGenerateAndConnectProton: () -> Unit,
     onOpenVpsDeploy: () -> Unit = {},
+    selfHostedServerState: SelfHostedServerUiState = SelfHostedServerUiState(),
+    onOpenSelfHostedSheet: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var showNewWarpSheet by remember { mutableStateOf(false) }
@@ -219,7 +223,9 @@ fun LocationsScreen(
                 onRenameConfig = { renameTargetConfig = it },
                 onDeleteConfig = onDeleteConfig,
                 onOpenVpsDeploy = onOpenVpsDeploy,
-                onImportConfigClick = onImportConfigClick
+                onImportConfigClick = onImportConfigClick,
+                selfHostedServerState = selfHostedServerState,
+                onOpenSelfHostedSheet = onOpenSelfHostedSheet
             )
         }
     }
@@ -1331,7 +1337,9 @@ private fun SelfHostedLocationsTab(
     onRenameConfig: (GeneratedConfig) -> Unit,
     onDeleteConfig: (String) -> Unit,
     onOpenVpsDeploy: () -> Unit,
-    onImportConfigClick: () -> Unit
+    onImportConfigClick: () -> Unit,
+    selfHostedServerState: SelfHostedServerUiState = SelfHostedServerUiState(),
+    onOpenSelfHostedSheet: () -> Unit = {}
 ) {
     val selfHostedConfigs = remember(history) {
         history.filter { it.provider == VpnProvider.SELF_HOSTED }
@@ -1386,6 +1394,13 @@ private fun SelfHostedLocationsTab(
                     )
                 }
             }
+        }
+
+        item(key = "self_hosted_server_mgmt") {
+            CompactSelfHostedSummaryRow(
+                state = selfHostedServerState,
+                onClick = onOpenSelfHostedSheet
+            )
         }
 
         item(key = "self_hosted_list_header") {

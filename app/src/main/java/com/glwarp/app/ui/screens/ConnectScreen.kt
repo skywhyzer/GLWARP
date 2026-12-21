@@ -102,6 +102,7 @@ import com.glwarp.app.model.GeneratedConfig
 import com.glwarp.app.model.GeneratorSettings
 import com.glwarp.app.model.JunkPreset
 import com.glwarp.app.model.ProtonDefaults
+import com.glwarp.app.model.SelfHostedServerUiState
 import com.glwarp.app.model.TunnelVerificationState
 import com.glwarp.app.model.VpnConnectionState
 import com.glwarp.app.model.VpnProvider
@@ -114,6 +115,7 @@ import com.glwarp.app.model.protocolSummaryLabel
 import com.glwarp.app.model.resolveSniDomain
 import com.glwarp.app.model.resolvedCountryCode
 import com.glwarp.app.model.v2LocationCardTitle
+import com.glwarp.app.ui.components.CompactSelfHostedSummaryRow
 import com.glwarp.app.ui.theme.GlwarpTokens
 import com.glwarp.app.vpn.AwgConfigSanitizer
 import kotlinx.coroutines.delay
@@ -137,6 +139,8 @@ fun ConnectScreen(
     onSelectProtonProvider: () -> Unit,
     onSelectSelfHostedProvider: () -> Unit = {},
     onOpenVpsDeploy: () -> Unit = {},
+    selfHostedServerState: SelfHostedServerUiState = SelfHostedServerUiState(),
+    onOpenSelfHostedSheet: () -> Unit = {},
     onImportProfile: () -> Unit,
     onRunDiagnostics: () -> Unit,
     onStartAutoRecovery: () -> Unit,
@@ -264,6 +268,13 @@ fun ConnectScreen(
                 countryCode = if (isSelfHosted) activeCountryCode else null,
                 onClick = { showProviderSheet = true }
             )
+
+            if (isSelfHosted) {
+                CompactSelfHostedSummaryRow(
+                    state = selfHostedServerState,
+                    onClick = onOpenSelfHostedSheet
+                )
+            }
 
             QuickBypassParamsCard(
                 junkValue = currentJunkSummary,

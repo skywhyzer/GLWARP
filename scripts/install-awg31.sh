@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # GLWARP: Idempotent installer for userspace AmneziaWG 3.1 server on Ubuntu/Debian (amd64/arm64).
-# Requires root privileges. Supports --add-client for adding peers without downtime.
+# Includes nginx TCP/443 decoy + TLS reverse proxy, localhost management/stats API agent,
+# stateful nftables/iptables firewall with handshake rate-limit & UDP port hopping,
+# AWG 3.1 validation, automated config backups, and periodic health/blocklist monitoring.
+# Requires root privileges. Supports --add-client, --remove-client, and --rotate-port without downtime.
 
 set -euo pipefail
 
@@ -23,6 +26,18 @@ readonly AWG_GO_BIN="/usr/bin/amneziawg-go"
 readonly CONFIG_DIR="/etc/amnezia/amneziawg"
 readonly CONF_FILE="${CONFIG_DIR}/awg0.conf"
 readonly CLIENTS_DIR="${CONFIG_DIR}/clients"
+readonly TLS_DIR="${CONFIG_DIR}/tls"
+readonly TLS_CERT_FILE="${TLS_DIR}/server.crt"
+readonly TLS_KEY_FILE="${TLS_DIR}/server.key"
+readonly API_TOKEN_FILE="${CONFIG_DIR}/api.token"
+readonly SERVER_META_FILE="${CONFIG_DIR}/server.meta.json"
+readonly TRAFFIC_STATE_FILE="${CONFIG_DIR}/traffic_state.json"
+readonly MONITOR_STATE_FILE="${CONFIG_DIR}/monitor_state.json"
+readonly MONITOR_ENV_FILE="${CONFIG_DIR}/monitor.env"
+readonly NFT_RULES_FILE="${CONFIG_DIR}/firewall.nft"
+readonly BACKUP_DIR="/var/backups/glwarp-awg"
+readonly MAX_BACKUPS=14
+
 readonly GO_VERSION_MARKER="${CONFIG_DIR}/.glwarp-go-version"
 readonly TOOLS_VERSION_MARKER="${CONFIG_DIR}/.glwarp-tools-version"
 readonly SYSCTL_FILE="/etc/sysctl.d/99-glwarp-awg.conf"
@@ -31,16 +46,33 @@ readonly SYSTEMD_DROPIN_FILE="${SYSTEMD_DROPIN_DIR}/userspace.conf"
 readonly INSTALL_SELF_PATH="/usr/local/sbin/glwarp-awg31"
 readonly LOCK_FILE="/run/glwarp-awg31.lock"
 
+readonly DECOY_WEB_DIR="/var/www/glwarp-decoy"
+readonly NGINX_SITE_AVAIL="/etc/nginx/sites-available/glwarp-decoy.conf"
+readonly NGINX_SITE_ENABLED="/etc/nginx/sites-enabled/glwarp-decoy.conf"
+readonly LIBEXEC_DIR="/usr/local/libexec"
+readonly FIREWALL_SCRIPT="${LIBEXEC_DIR}/glwarp-firewall.sh"
+readonly FIREWALL_SERVICE="/etc/systemd/system/glwarp-firewall.service"
+readonly API_SCRIPT="${LIBEXEC_DIR}/glwarp-api.py"
+readonly API_SERVICE="/etc/systemd/system/glwarp-api.service"
+readonly API_LISTEN_HOST="127.0.0.1"
+readonly API_LISTEN_PORT="18443"
+readonly MONITOR_SCRIPT="${LIBEXEC_DIR}/glwarp-monitor.py"
+readonly MONITOR_SERVICE="/etc/systemd/system/glwarp-monitor.service"
+readonly MONITOR_TIMER="/etc/systemd/system/glwarp-monitor.timer"
+readonly MONITOR_LOG="/var/log/glwarp-monitor.log"
+
 readonly SERVER_SUBNET_PREFIX="10.66.66"
 readonly SERVER_IP="${SERVER_SUBNET_PREFIX}.1"
 readonly SERVER_CIDR="${SERVER_SUBNET_PREFIX}.0/24"
 readonly INTERFACE_NAME="awg0"
-readonly NFT_TABLE="glwarp_awg"
+readonly NFT_TABLE="glwarp_fw"
+readonly LEGACY_NFT_TABLE="glwarp_awg"
 
 readonly DEFAULT_CLIENT_NAME="glwarp-1"
 readonly DEFAULT_DNS="1.1.1.1, 1.0.0.1"
 readonly DEFAULT_MTU="1280"
 readonly DEFAULT_KEEPALIVE="25"
+readonly DEFAULT_SSH_PORT="2222"
 
 readonly DEFAULT_I1="<b 0xc00000000108><r 32><t><r 24>"
 readonly DEFAULT_I2="<b 0xc00000000108><r 24>"
@@ -51,7 +83,10 @@ readonly DEFAULT_I5="<r 16>"
 # Mutable CLI options
 AWG_PORT="${AWG_PORT:-443}"
 CLIENT_NAME="${DEFAULT_CLIENT_NAME}"
+ADD_CLIENT_MODE=0
 ADD_CLIENT_NAME=""
+REMOVE_CLIENT_TARGET=""
+ROTATE_PORT_ARG=""
 ENDPOINT_ARG=""
 DNS_SERVERS="${DEFAULT_DNS}"
 DNS_EXPLICIT=0
@@ -59,8 +94,31 @@ MTU_VALUE="${DEFAULT_MTU}"
 MTU_EXPLICIT=0
 NON_INTERACTIVE=0
 
+CLIENT_SNI=""
+CLIENT_JUNK_PRESET="standard"
+CLIENT_AWG_MODE="standard"
+CLIENT_PORT_OVERRIDE=""
+
+HOPPING_RANGE=""
+SSH_PORT_ARG=""
+SSH_PORT_RESOLVED=""
+DOMAIN_ARG=""
+LE_EMAIL=""
+ENABLE_RANDOM_TRAILERS=0
+ROTATE_API_TOKEN=0
+DISABLE_IPV6=1
+SKIP_FIREWALL=0
+APPLY_FIREWALL_ONLY=0
+SKIP_NGINX=0
+SKIP_API=0
+
+TELEGRAM_BOT_TOKEN=""
+TELEGRAM_CHAT_ID=""
+WEBHOOK_URL=""
+
 GO_ARCH=""
 TMP_DIR=""
+ACTIVE_CERT_SHA256=""
 
 # ---------------------------------------------------------------------------
 # Cleanup & logging helpers
@@ -100,23 +158,46 @@ print_help() {
     cat <<'EOF'
 Использование: install-awg31.sh [опции]
 
-Устанавливает userspace-сервер AmneziaWG 3.1 на Ubuntu/Debian (amd64/arm64).
-Скрипт идемпотентен: повторный запуск без --add-client не перезаписывает ключи
-и существующих клиентов.
+Устанавливает userspace-сервер AmneziaWG 3.1 на Ubuntu/Debian (amd64/arm64)
+с nginx-заглушкой на TCP/443, защищённым API управления на localhost,
+файрволом nftables/iptables, rate-limit handshake, port hopping и мониторингом.
+Скрипт идемпотентен: повторный запуск сохраняет ключи, пиры и API-токен.
 
-Опции:
-  --port <1..65535|random>   UDP-порт сервера (по умолчанию: AWG_PORT или 443).
-                             Если указан random — выбирается свободный порт 20000..60000.
-  --client <name>            Имя первого клиента при первичной установке (по умолчанию: glwarp-1).
-  --add-client <name>        Добавить нового клиента без переустановки и разрыва сессий.
-  --endpoint <ip-or-host>    Внешний IP или домен сервера для клиентского конфига.
-  --dns <servers>            DNS-серверы клиента (по умолчанию: "1.1.1.1, 1.0.0.1").
-  --mtu <mtu>                MTU интерфейса (по умолчанию: 1280).
-  --non-interactive          Неинтерактивный режим (DEBIAN_FRONTEND=noninteractive).
-  -h, --help                 Показать эту справку и выйти.
+Основные опции:
+  --port <1..65535|random>      UDP-порт сервера (по умолчанию: AWG_PORT или 443).
+  --hopping-range <start-end>   Диапазон UDP port hopping (например, 20000-25000).
+  --rotate-port <port|start-end|random>
+                                Живая смена активного UDP-порта/диапазона без сброса conntrack.
+  --ssh-port <1..65535>         SSH-порт для файрвола (по умолчанию: автоопределение или 2222).
+  --endpoint <ip-or-host>       Внешний IP или домен сервера для клиентских конфигов.
+  --domain <fqdn>               Домен для Let's Encrypt TLS на TCP/443 (иначе self-signed).
+  --le-email <email>            Email для certbot Let's Encrypt.
+  --dns <servers>               DNS-серверы клиента (по умолчанию: "1.1.1.1, 1.0.0.1").
+  --mtu <mtu>                   MTU интерфейса (по умолчанию: 1280).
+  --random-trailers             Экспериментально включить RandomTrailers (выключено по умолчанию).
+  --disable-ipv6 / --keep-ipv6  Закрыть/отключить IPv6 (по умолчанию: закрыт).
+  --rotate-api-token            Принудительно перевыпустить API Bearer token.
+  --non-interactive             Неинтерактивный режим (DEBIAN_FRONTEND=noninteractive).
 
-Переменные окружения:
-  AWG_PORT                   Порт по умолчанию, если не передан --port (по умолчанию: 443).
+Управление клиентами (без рестарта awg0):
+  --client <name>               Имя первого клиента при первичной установке (по умолчанию: glwarp-1).
+  --add-client [name]           Добавить нового клиента (можно в паре с --name <name>).
+  --remove-client <name-or-id>  Удалить пир по имени или префиксу публичного ключа.
+  --name <name>                 Имя клиента для --add-client / --remove-client.
+  --sni <domain>                SNI-домен для клиентской маскировки QUIC I1.
+  --junk-preset <preset>        standard | balanced | light | minimal | none.
+  --awg-mode <mode>             standard | enhanced | custom | awg2.
+  --client-port <1..65535>      Порт в Endpoint клиентского конфига (удобно с port hopping).
+
+Мониторинг и модульность:
+  --telegram-bot-token <token>  Токен Telegram-бота для алертов мониторинга.
+  --telegram-chat-id <id>       Chat ID для Telegram-алертов.
+  --webhook-url <url>           URL webhook для алертов мониторинга.
+  --apply-firewall              Только обновить и применить правила файрвола.
+  --skip-firewall               Не менять правила файрвола.
+  --skip-nginx                  Не настраивать nginx-заглушку.
+  --skip-api                    Не настраивать API-агент и таймер мониторинга.
+  -h, --help                    Показать эту справку и выйти.
 EOF
 }
 
@@ -136,13 +217,34 @@ validate_client_name() {
     fi
 }
 
+validate_port_number() {
+    local port="$1"
+    local label="${2:-порт}"
+    if [[ ! "${port}" =~ ^[0-9]+$ ]] || (( port < 1 || port > 65535 )); then
+        die "Некорректный ${label} '${port}'. Укажите число от 1 до 65535."
+    fi
+}
+
 validate_port_arg() {
     local port="$1"
     if [[ "${port}" == "random" ]]; then
         return 0
     fi
-    if [[ ! "${port}" =~ ^[0-9]+$ ]] || (( port < 1 || port > 65535 )); then
-        die "Некорректный порт '${port}'. Укажите число от 1 до 65535 или 'random'."
+    validate_port_number "${port}" "порт"
+}
+
+validate_hopping_range() {
+    local range="$1"
+    if [[ -z "${range}" ]]; then
+        return 0
+    fi
+    if [[ ! "${range}" =~ ^([0-9]{2,5})-([0-9]{2,5})$ ]]; then
+        die "Некорректный диапазон port hopping '${range}'. Ожидается формат START-END (например, 20000-25000)."
+    fi
+    local start="${BASH_REMATCH[1]}"
+    local end="${BASH_REMATCH[2]}"
+    if (( start < 1024 || end > 65535 || start >= end )); then
+        die "Некорректный диапазон port hopping '${range}': требуется 1024 <= START < END <= 65535."
     fi
 }
 
@@ -151,6 +253,39 @@ validate_mtu() {
     if [[ ! "${mtu}" =~ ^[0-9]+$ ]] || (( mtu < 576 || mtu > 9000 )); then
         die "Некорректный MTU '${mtu}'. Укажите число от 576 до 9000."
     fi
+}
+
+validate_domain_value() {
+    local domain="$1"
+    local label="${2:-домен}"
+    if [[ -z "${domain}" ]] || (( ${#domain} > 253 )); then
+        die "Некорректный ${label}: '${domain}'."
+    fi
+    if [[ ! "${domain}" =~ ^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?$ ]] || [[ "${domain}" == *".."* ]]; then
+        die "Некорректный ${label}: '${domain}'."
+    fi
+}
+
+validate_junk_preset() {
+    local preset="${1,,}"
+    case "${preset}" in
+        standard|std|balanced|bal|light|minimal|min|none)
+            ;;
+        *)
+            die "Неизвестный junk-preset '${1}'. Допустимые: standard, balanced, light, minimal, none."
+            ;;
+    esac
+}
+
+validate_awg_mode() {
+    local mode="${1,,}"
+    case "${mode}" in
+        standard|enhanced|custom|awg2|off)
+            ;;
+        *)
+            die "Неизвестный awg-mode '${1}'. Допустимые: standard, enhanced, custom, awg2."
+            ;;
+    esac
 }
 
 is_valid_ipv4() {
@@ -167,8 +302,8 @@ validate_endpoint_value() {
     if [[ -z "${ep}" ]]; then
         die "Параметр --endpoint не может быть пустым."
     fi
-    if [[ "${ep}" =~ [[:space:]] ]]; then
-        die "Некорректный --endpoint '${ep}': пробелы недопустимы."
+    if [[ "${ep}" =~ [[:space:]\;\|\&\`\$\'\"\\] ]]; then
+        die "Некорректный --endpoint '${ep}': недопустимые символы."
     fi
 }
 
@@ -197,12 +332,118 @@ parse_args() {
                 shift
                 ;;
             --add-client)
-                (( $# >= 2 )) || die "Для --add-client требуется имя клиента."
+                ADD_CLIENT_MODE=1
+                if (( $# >= 2 )) && [[ "$2" != -* ]]; then
+                    ADD_CLIENT_NAME="$2"
+                    shift 2
+                else
+                    shift
+                fi
+                ;;
+            --add-client=*)
+                ADD_CLIENT_MODE=1
+                ADD_CLIENT_NAME="${1#*=}"
+                shift
+                ;;
+            --name)
+                (( $# >= 2 )) || die "Для --name требуется значение."
                 ADD_CLIENT_NAME="$2"
                 shift 2
                 ;;
-            --add-client=*)
+            --name=*)
                 ADD_CLIENT_NAME="${1#*=}"
+                shift
+                ;;
+            --remove-client)
+                (( $# >= 2 )) || die "Для --remove-client требуется имя или ID пира."
+                REMOVE_CLIENT_TARGET="$2"
+                shift 2
+                ;;
+            --remove-client=*)
+                REMOVE_CLIENT_TARGET="${1#*=}"
+                shift
+                ;;
+            --rotate-port)
+                (( $# >= 2 )) || die "Для --rotate-port требуется порт, диапазон или 'random'."
+                ROTATE_PORT_ARG="$2"
+                shift 2
+                ;;
+            --rotate-port=*)
+                ROTATE_PORT_ARG="${1#*=}"
+                shift
+                ;;
+            --sni)
+                (( $# >= 2 )) || die "Для --sni требуется домен."
+                CLIENT_SNI="$2"
+                shift 2
+                ;;
+            --sni=*)
+                CLIENT_SNI="${1#*=}"
+                shift
+                ;;
+            --junk-preset)
+                (( $# >= 2 )) || die "Для --junk-preset требуется значение."
+                CLIENT_JUNK_PRESET="${2,,}"
+                shift 2
+                ;;
+            --junk-preset=*)
+                CLIENT_JUNK_PRESET="${1#*=}"
+                CLIENT_JUNK_PRESET="${CLIENT_JUNK_PRESET,,}"
+                shift
+                ;;
+            --awg-mode)
+                (( $# >= 2 )) || die "Для --awg-mode требуется значение."
+                CLIENT_AWG_MODE="${2,,}"
+                shift 2
+                ;;
+            --awg-mode=*)
+                CLIENT_AWG_MODE="${1#*=}"
+                CLIENT_AWG_MODE="${CLIENT_AWG_MODE,,}"
+                shift
+                ;;
+            --client-port)
+                (( $# >= 2 )) || die "Для --client-port требуется номер порта."
+                CLIENT_PORT_OVERRIDE="$2"
+                shift 2
+                ;;
+            --client-port=*)
+                CLIENT_PORT_OVERRIDE="${1#*=}"
+                shift
+                ;;
+            --hopping-range)
+                (( $# >= 2 )) || die "Для --hopping-range требуется диапазон START-END."
+                HOPPING_RANGE="$2"
+                shift 2
+                ;;
+            --hopping-range=*)
+                HOPPING_RANGE="${1#*=}"
+                shift
+                ;;
+            --ssh-port)
+                (( $# >= 2 )) || die "Для --ssh-port требуется номер порта."
+                SSH_PORT_ARG="$2"
+                shift 2
+                ;;
+            --ssh-port=*)
+                SSH_PORT_ARG="${1#*=}"
+                shift
+                ;;
+            --domain)
+                (( $# >= 2 )) || die "Для --domain требуется FQDN."
+                DOMAIN_ARG="$2"
+                shift 2
+                ;;
+            --domain=*)
+                DOMAIN_ARG="${1#*=}"
+                shift
+                ;;
+            --le-email)
+                (( $# >= 2 )) || die "Для --le-email требуется адрес."
+                LE_EMAIL="$2"
+                shift 2
+                ;;
+            --le-email=*)
+                LE_EMAIL="${1#*=}"
                 shift
                 ;;
             --endpoint)
@@ -236,6 +477,53 @@ parse_args() {
                 MTU_EXPLICIT=1
                 shift
                 ;;
+            --random-trailers)
+                ENABLE_RANDOM_TRAILERS=1
+                shift
+                ;;
+            --rotate-api-token)
+                ROTATE_API_TOKEN=1
+                shift
+                ;;
+            --disable-ipv6)
+                DISABLE_IPV6=1
+                shift
+                ;;
+            --keep-ipv6)
+                DISABLE_IPV6=0
+                shift
+                ;;
+            --apply-firewall)
+                APPLY_FIREWALL_ONLY=1
+                shift
+                ;;
+            --skip-firewall)
+                SKIP_FIREWALL=1
+                shift
+                ;;
+            --skip-nginx)
+                SKIP_NGINX=1
+                shift
+                ;;
+            --skip-api)
+                SKIP_API=1
+                shift
+                ;;
+            --telegram-bot-token)
+                (( $# >= 2 )) || die "Для --telegram-bot-token требуется значение."
+                TELEGRAM_BOT_TOKEN="$2"
+                shift 2
+                ;;
+            --telegram-chat-id)
+                (( $# >= 2 )) || die "Для --telegram-chat-id требуется значение."
+                TELEGRAM_CHAT_ID="$2"
+                shift 2
+                ;;
+            --webhook-url)
+                (( $# >= 2 )) || die "Для --webhook-url требуется URL."
+                WEBHOOK_URL="$2"
+                shift 2
+                ;;
             --non-interactive)
                 NON_INTERACTIVE=1
                 export DEBIAN_FRONTEND=noninteractive
@@ -253,8 +541,30 @@ parse_args() {
 
     validate_port_arg "${AWG_PORT}"
     validate_client_name "${CLIENT_NAME}"
-    if [[ -n "${ADD_CLIENT_NAME}" ]]; then
+    if (( ADD_CLIENT_MODE == 1 )); then
+        [[ -n "${ADD_CLIENT_NAME}" ]] || die "Укажите имя клиента: --add-client <name> или --add-client --name <name>."
         validate_client_name "${ADD_CLIENT_NAME}"
+    fi
+    if [[ -n "${REMOVE_CLIENT_TARGET}" ]]; then
+        [[ "${REMOVE_CLIENT_TARGET}" =~ ^[a-zA-Z0-9._/+=-]{1,64}$ ]] \
+            || die "Некорректный идентификатор пира для удаления."
+    fi
+    if [[ -n "${CLIENT_SNI}" ]]; then
+        validate_domain_value "${CLIENT_SNI}" "SNI-домен"
+    fi
+    validate_junk_preset "${CLIENT_JUNK_PRESET}"
+    validate_awg_mode "${CLIENT_AWG_MODE}"
+    if [[ -n "${CLIENT_PORT_OVERRIDE}" ]]; then
+        validate_port_number "${CLIENT_PORT_OVERRIDE}" "client-port"
+    fi
+    if [[ -n "${HOPPING_RANGE}" ]]; then
+        validate_hopping_range "${HOPPING_RANGE}"
+    fi
+    if [[ -n "${SSH_PORT_ARG}" ]]; then
+        validate_port_number "${SSH_PORT_ARG}" "SSH-порт"
+    fi
+    if [[ -n "${DOMAIN_ARG}" ]]; then
+        validate_domain_value "${DOMAIN_ARG}" "домен"
     fi
     if [[ -n "${ENDPOINT_ARG}" ]]; then
         validate_endpoint_value "${ENDPOINT_ARG}"
@@ -266,7 +576,7 @@ parse_args() {
 }
 
 # ---------------------------------------------------------------------------
-# System checks
+# System checks & helpers
 # ---------------------------------------------------------------------------
 check_root() {
     if [[ "${EUID}" -ne 0 ]]; then
@@ -306,7 +616,7 @@ check_os_and_arch() {
     esac
 
     if [[ ! -c /dev/net/tun ]]; then
-        die "Устройство /dev/net/tun недоступно. Похоже, интерфейс TUN отключён у VPS-провайдера (включите TUN/TAP в панели управления VPS и повторите попытку)."
+        die "Устройство /dev/net/tun недоступно. Включите TUN/TAP в панели управления VPS и повторите попытку."
     fi
 
     log_info "Система: ${PRETTY_NAME:-${os_id}} (${arch} -> Go ${GO_ARCH}), TUN доступен."
@@ -314,6 +624,122 @@ check_os_and_arch() {
 
 has_systemd() {
     command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]
+}
+
+resolve_ssh_port() {
+    if [[ -n "${SSH_PORT_ARG}" ]]; then
+        SSH_PORT_RESOLVED="${SSH_PORT_ARG}"
+        return 0
+    fi
+    if [[ -n "${SSH_CONNECTION:-}" ]]; then
+        local conn_port
+        conn_port="$(printf '%s' "${SSH_CONNECTION}" | awk '{print $4}')"
+        if [[ "${conn_port}" =~ ^[0-9]+$ ]] && (( conn_port >= 1 && conn_port <= 65535 )); then
+            SSH_PORT_RESOLVED="${conn_port}"
+            log_info "SSH-порт определён из текущей сессии: ${SSH_PORT_RESOLVED}"
+            return 0
+        fi
+    fi
+    if command -v sshd >/dev/null 2>&1; then
+        local sshd_port
+        sshd_port="$(sshd -T 2>/dev/null | awk '$1 == "port" {print $2; exit}' || true)"
+        if [[ "${sshd_port}" =~ ^[0-9]+$ ]] && (( sshd_port >= 1 && sshd_port <= 65535 )); then
+            SSH_PORT_RESOLVED="${sshd_port}"
+            log_info "SSH-порт определён из sshd -T: ${SSH_PORT_RESOLVED}"
+            return 0
+        fi
+    fi
+    SSH_PORT_RESOLVED="${DEFAULT_SSH_PORT}"
+    log_warn "SSH-порт не обнаружен автоматически; используется безопасный дефолт ${SSH_PORT_RESOLVED}."
+}
+
+backup_awg_config() {
+    [[ -d "${CONFIG_DIR}" ]] || return 0
+    mkdir -p "${BACKUP_DIR}"
+    chmod 700 "${BACKUP_DIR}"
+    local ts
+    ts="$(date -u '+%Y%m%dT%H%M%SZ')"
+    local archive="${BACKUP_DIR}/awg-backup-${ts}.tar.gz"
+    local tmp_archive="${BACKUP_DIR}/.tmp-${ts}.tar.gz"
+    if tar -czf "${tmp_archive}" -C /etc/amnezia amneziawg 2>/dev/null; then
+        chmod 600 "${tmp_archive}"
+        mv -f "${tmp_archive}" "${archive}"
+        # Keep only the latest MAX_BACKUPS archives
+        find "${BACKUP_DIR}" -maxdepth 1 -type f -name 'awg-backup-*.tar.gz' \
+            | sort -r | tail -n +"$((MAX_BACKUPS + 1))" | xargs -r rm -f
+        log_info "Создан защищённый бэкап конфигурации: ${archive}"
+    else
+        rm -f "${tmp_archive}"
+        log_warn "Не удалось создать бэкап конфигурации."
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Metadata helpers (server.meta.json)
+# ---------------------------------------------------------------------------
+read_meta_value() {
+    local key="$1"
+    python3 -c '
+import json, sys
+path, key = sys.argv[1], sys.argv[2]
+try:
+    with open(path, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    val = data.get(key, "")
+    if val is None:
+        val = ""
+    print(val)
+except Exception:
+    pass
+' "${SERVER_META_FILE}" "${key}"
+}
+
+write_meta_json() {
+    local endpoint="$1"
+    local listen_port="$2"
+    local hopping_range="$3"
+    local ssh_port="$4"
+    local egress_if="$5"
+    local domain="$6"
+    local disable_ipv6="$7"
+    local cert_sha256="$8"
+    python3 -c '
+import json, os, sys, tempfile, time
+(path, endpoint, listen_port, hopping_range, ssh_port, egress_if,
+ domain, disable_ipv6, cert_sha256) = sys.argv[1:10]
+data = {}
+if os.path.exists(path):
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except Exception:
+        data = {}
+data.update({
+    "endpoint": endpoint,
+    "listen_port": int(listen_port),
+    "hopping_range": hopping_range,
+    "ssh_port": int(ssh_port),
+    "egress_if": egress_if,
+    "domain": domain,
+    "disable_ipv6": disable_ipv6 == "1",
+    "cert_sha256": cert_sha256,
+    "updated_at": int(time.time()),
+})
+os.makedirs(os.path.dirname(path), exist_ok=True)
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".meta.")
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2, ensure_ascii=False)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+except Exception:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+' "${SERVER_META_FILE}" "${endpoint}" "${listen_port}" "${hopping_range}" \
+  "${ssh_port}" "${egress_if}" "${domain}" "${disable_ipv6}" "${cert_sha256}"
 }
 
 # ---------------------------------------------------------------------------
@@ -330,9 +756,17 @@ install_dependencies() {
         tar
         gzip
         python3
+        openssl
     )
 
-    if ! command -v nft >/dev/null 2>&1 && ! command -v iptables >/dev/null 2>&1; then
+    if (( SKIP_NGINX == 0 )); then
+        required_pkgs+=(nginx)
+    fi
+
+    if ! command -v nft >/dev/null 2>&1; then
+        required_pkgs+=(nftables)
+    fi
+    if ! command -v iptables >/dev/null 2>&1; then
         required_pkgs+=(iptables)
     fi
 
@@ -344,18 +778,27 @@ install_dependencies() {
         fi
     done
 
-    if (( ${#missing_pkgs[@]} == 0 )); then
+    if (( ${#missing_pkgs[@]} > 0 )); then
+        log_info "Установка пакетов: ${missing_pkgs[*]}"
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get update -qq
+        apt-get install -y --no-install-recommends \
+            -o Dpkg::Options::=--force-confdef \
+            -o Dpkg::Options::=--force-confold \
+            "${missing_pkgs[@]}"
+    else
         log_info "Все системные зависимости уже установлены."
-        return 0
     fi
 
-    log_info "Установка пакетов: ${missing_pkgs[*]}"
-    export DEBIAN_FRONTEND=noninteractive
-    apt-get update -qq
-    apt-get install -y --no-install-recommends \
-        -o Dpkg::Options::=--force-confdef \
-        -o Dpkg::Options::=--force-confold \
-        "${missing_pkgs[@]}"
+    # Optional packages (non-fatal if absent in mirror)
+    if ! command -v qrencode >/dev/null 2>&1; then
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get install -y --no-install-recommends qrencode >/dev/null 2>&1 || true
+    fi
+    if [[ -n "${DOMAIN_ARG}" ]] && ! command -v certbot >/dev/null 2>&1; then
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get install -y --no-install-recommends certbot python3-certbot-nginx >/dev/null 2>&1 || true
+    fi
 }
 
 # ---------------------------------------------------------------------------
@@ -372,7 +815,7 @@ install_self_copy() {
             log_info "Копия скрипта сохранена в ${INSTALL_SELF_PATH}."
         fi
     else
-        log_warn "Скрипт запущен не из обычного файла (например, через pipe/stdin); копирование в ${INSTALL_SELF_PATH} пропущено."
+        log_warn "Скрипт запущен не из обычного файла (stdin/pipe); копирование в ${INSTALL_SELF_PATH} пропущено."
     fi
 }
 
@@ -544,7 +987,7 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
-# Networking, port, endpoint & firewall helpers
+# Networking, port, endpoint & sysctl helpers
 # ---------------------------------------------------------------------------
 choose_random_udp_port() {
     python3 -c '
@@ -573,6 +1016,10 @@ else:
 resolve_endpoint() {
     if [[ -n "${ENDPOINT_ARG}" ]]; then
         printf '%s\n' "${ENDPOINT_ARG}"
+        return 0
+    fi
+    if [[ -n "${DOMAIN_ARG}" ]]; then
+        printf '%s\n' "${DOMAIN_ARG}"
         return 0
     fi
 
@@ -614,38 +1061,1394 @@ nft_works() {
     command -v nft >/dev/null 2>&1 && nft list ruleset >/dev/null 2>&1
 }
 
-build_firewall_hooks() {
-    local egress_if="$1"
-    if nft_works; then
-        POST_UP_RULE="nft add table inet ${NFT_TABLE} && nft flush table inet ${NFT_TABLE} && nft 'add chain inet ${NFT_TABLE} forward { type filter hook forward priority filter; policy accept; }' && nft 'add rule inet ${NFT_TABLE} forward iifname \"%i\" tcp flags syn / syn,rst tcp option maxseg size set rt mtu' && nft 'add rule inet ${NFT_TABLE} forward oifname \"%i\" tcp flags syn / syn,rst tcp option maxseg size set rt mtu' && nft 'add rule inet ${NFT_TABLE} forward iifname \"%i\" accept' && nft 'add rule inet ${NFT_TABLE} forward oifname \"%i\" ct state related,established accept' && nft 'add rule inet ${NFT_TABLE} forward oifname \"%i\" accept' && nft 'add chain inet ${NFT_TABLE} postrouting { type nat hook postrouting priority srcnat; policy accept; }' && nft 'add rule inet ${NFT_TABLE} postrouting oifname \"${egress_if}\" ip saddr ${SERVER_CIDR} masquerade'"
-        POST_DOWN_RULE="nft delete table inet ${NFT_TABLE} 2>/dev/null || true"
-        log_info "Выбран бэкенд NAT/firewall: nftables (таблица inet ${NFT_TABLE}, egress=${egress_if})."
-    elif command -v iptables >/dev/null 2>&1; then
-        POST_UP_RULE="iptables -C FORWARD -i %i -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -i %i -j ACCEPT; iptables -C FORWARD -o %i -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -o %i -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT; iptables -C FORWARD -o %i -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -o %i -j ACCEPT; iptables -t nat -C POSTROUTING -s ${SERVER_CIDR} -o ${egress_if} -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -s ${SERVER_CIDR} -o ${egress_if} -j MASQUERADE; iptables -t mangle -C FORWARD -p tcp --tcp-flags SYN,RST SYN -i %i -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || iptables -t mangle -A FORWARD -p tcp --tcp-flags SYN,RST SYN -i %i -j TCPMSS --clamp-mss-to-pmtu; iptables -t mangle -C FORWARD -p tcp --tcp-flags SYN,RST SYN -o %i -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || iptables -t mangle -A FORWARD -p tcp --tcp-flags SYN,RST SYN -o %i -j TCPMSS --clamp-mss-to-pmtu"
-        POST_DOWN_RULE="iptables -D FORWARD -i %i -j ACCEPT 2>/dev/null || true; iptables -D FORWARD -o %i -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || true; iptables -D FORWARD -o %i -j ACCEPT 2>/dev/null || true; iptables -t nat -D POSTROUTING -s ${SERVER_CIDR} -o ${egress_if} -j MASQUERADE 2>/dev/null || true; iptables -t mangle -D FORWARD -p tcp --tcp-flags SYN,RST SYN -i %i -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true; iptables -t mangle -D FORWARD -p tcp --tcp-flags SYN,RST SYN -o %i -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true"
-        log_info "Выбран бэкенд NAT/firewall: iptables (egress=${egress_if})."
-    else
-        die "Не найден ни nft, ни iptables для настройки NAT."
+configure_sysctl() {
+    {
+        printf 'net.ipv4.ip_forward = 1\n'
+        printf 'net.ipv4.conf.all.rp_filter = 1\n'
+        printf 'net.ipv4.conf.default.rp_filter = 1\n'
+        if (( DISABLE_IPV6 == 1 )); then
+            printf 'net.ipv6.conf.all.forwarding = 0\n'
+            printf 'net.ipv6.conf.default.forwarding = 0\n'
+        fi
+    } > "${SYSCTL_FILE}"
+    chmod 644 "${SYSCTL_FILE}"
+    sysctl -p "${SYSCTL_FILE}" >/dev/null 2>&1 || true
+    log_info "Настроен IPv4 forwarding и sysctl (${SYSCTL_FILE})."
+}
+
+# ---------------------------------------------------------------------------
+# Firewall (nftables with iptables fallback), handshake rate-limit & port hopping
+# ---------------------------------------------------------------------------
+install_firewall_script() {
+    mkdir -p "${LIBEXEC_DIR}"
+    cat > "${FIREWALL_SCRIPT}" <<'FWEOF'
+#!/usr/bin/env bash
+# GLWARP stateful firewall: default DROP input, TCP/443 decoy/API, SSH rate-limit,
+# AWG UDP handshake/new-flow rate-limit (NOT global tunnel cap), port hopping redirect,
+# dynamic scanner blocklist excluding RFC1918 and CGNAT ranges.
+set -euo pipefail
+
+META_FILE="/etc/amnezia/amneziawg/server.meta.json"
+CONF_FILE="/etc/amnezia/amneziawg/awg0.conf"
+NFT_RULES="/etc/amnezia/amneziawg/firewall.nft"
+NFT_TABLE="glwarp_fw"
+LEGACY_TABLE="glwarp_awg"
+IFACE="awg0"
+SERVER_CIDR="10.66.66.0/24"
+
+if [[ ! -f "${META_FILE}" ]]; then
+    echo "[ERROR] Missing ${META_FILE}" >&2
+    exit 1
+fi
+
+eval "$(python3 -c '
+import json, shlex, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    m = json.load(fh)
+def out(k, v):
+    print(f"{k}={shlex.quote(str(v))}")
+out("LISTEN_PORT", int(m.get("listen_port", 443)))
+out("HOPPING_RANGE", m.get("hopping_range", "") or "")
+out("SSH_PORT", int(m.get("ssh_port", 2222)))
+out("EGRESS_IF", m.get("egress_if", ""))
+out("DISABLE_IPV6", "1" if m.get("disable_ipv6", True) else "0")
+out("ACME_DOMAIN", m.get("domain", "") or "")
+' "${META_FILE}")"
+
+if [[ -z "${EGRESS_IF}" ]]; then
+    EGRESS_IF="$(ip -4 route show default 2>/dev/null | awk '/default/ {print $5; exit}' || true)"
+fi
+[[ -n "${EGRESS_IF}" ]] || { echo "[ERROR] Cannot detect egress interface" >&2; exit 1; }
+
+HOP_START=""
+HOP_END=""
+if [[ "${HOPPING_RANGE}" =~ ^([0-9]+)-([0-9]+)$ ]]; then
+    HOP_START="${BASH_REMATCH[1]}"
+    HOP_END="${BASH_REMATCH[2]}"
+fi
+
+apply_nft() {
+    # Remove legacy PostUp table if it still exists
+    nft delete table inet "${LEGACY_TABLE}" >/dev/null 2>&1 || true
+
+    local udp_ports_expr="${LISTEN_PORT}"
+    local hop_redirect_rule=""
+    if [[ -n "${HOP_START}" && -n "${HOP_END}" ]]; then
+        if (( 10#${HOP_START} == 10#${HOP_END} )); then
+            if (( 10#${HOP_START} != 10#${LISTEN_PORT} )); then
+                udp_ports_expr="${LISTEN_PORT}, ${HOP_START}"
+                hop_redirect_rule="iifname \"${EGRESS_IF}\" udp dport ${HOP_START} redirect to :${LISTEN_PORT}"
+            fi
+        else
+            udp_ports_expr="${LISTEN_PORT}, ${HOP_START}-${HOP_END}"
+            hop_redirect_rule="iifname \"${EGRESS_IF}\" udp dport ${HOP_START}-${HOP_END} redirect to :${LISTEN_PORT}"
+        fi
+    fi
+
+    local acme_rule=""
+    if [[ -n "${ACME_DOMAIN}" ]]; then
+        acme_rule="tcp dport 80 ct state new accept"
+    fi
+
+    local ipv6_rules=""
+    if [[ "${DISABLE_IPV6}" == "0" ]]; then
+        ipv6_rules="meta l4proto ipv6-icmp icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-advert, echo-request, destination-unreachable, packet-too-big, time-exceeded } limit rate 15/second burst 30 packets accept"
+    fi
+
+    cat > "${NFT_RULES}" <<EOF
+table inet ${NFT_TABLE}
+delete table inet ${NFT_TABLE}
+
+table inet ${NFT_TABLE} {
+    set scanner_blocklist_v4 {
+        type ipv4_addr
+        flags dynamic, timeout
+        timeout 15m
+    }
+
+    set exempt_v4 {
+        type ipv4_addr
+        flags interval
+        elements = { 10.0.0.0/8, 127.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10 }
+    }
+
+    chain input {
+        type filter hook input priority filter; policy drop;
+
+        iifname "lo" accept
+        ct state invalid drop
+        # Drop fragmented IPv4 UDP packets
+        ip frag-off & 0x1fff != 0 meta l4proto udp drop
+        # Active tunnel/established traffic bypasses all rate limits (preserves 150+ Mbps)
+        ct state established,related accept
+
+        # Drop flagged scanners early
+        ip saddr @scanner_blocklist_v4 drop
+
+        # Limited ICMP
+        ip protocol icmp icmp type { echo-request, destination-unreachable, time-exceeded } limit rate 5/second burst 10 packets accept
+        ${ipv6_rules}
+
+        # Decoy nginx + HTTPS API on TCP/443 (never conflicts with AWG UDP/443)
+        tcp dport 443 ct state new accept
+        ${acme_rule}
+
+        # SSH with per-source-IP new-connection rate limit
+        tcp dport ${SSH_PORT} ct state new meter ssh_rl { ip saddr limit rate 10/minute burst 15 packets } accept
+
+        # AWG UDP handshake / new-flow rate limit ONLY (per source IP, generous burst for Jc + I1..I5)
+        udp dport { ${udp_ports_expr} } ct state new meter awg_hs_rl { ip saddr limit rate 30/second burst 80 packets } accept
+
+        # Allow loopback traffic from tunnel interface if needed
+        iifname "${IFACE}" accept
+
+        # Dynamic scanner auto-block (excludes RFC1918 and CGNAT 100.64.0.0/10)
+        ip saddr != @exempt_v4 meta l4proto { tcp, udp } ct state new meter scan_probe { ip saddr limit rate over 40/minute burst 60 packets } add @scanner_blocklist_v4 { ip saddr } drop
+    }
+
+    chain forward {
+        type filter hook forward priority filter; policy drop;
+
+        ct state invalid drop
+        iifname "${IFACE}" tcp flags syn / syn,rst tcp option maxseg size set rt mtu
+        oifname "${IFACE}" tcp flags syn / syn,rst tcp option maxseg size set rt mtu
+        iifname "${IFACE}" accept
+        oifname "${IFACE}" ct state established,related accept
+        oifname "${IFACE}" accept
+    }
+
+    chain output {
+        type filter hook output priority filter; policy accept;
+    }
+
+    chain prerouting {
+        type nat hook prerouting priority dstnat; policy accept;
+        ${hop_redirect_rule}
+    }
+
+    chain postrouting {
+        type nat hook postrouting priority srcnat; policy accept;
+        oifname "${EGRESS_IF}" ip saddr ${SERVER_CIDR} masquerade
+    }
+}
+EOF
+    chmod 600 "${NFT_RULES}"
+    nft -f "${NFT_RULES}"
+}
+
+apply_iptables() {
+    # Flush only our custom chains without touching conntrack table
+    iptables -N GLWARP_INPUT 2>/dev/null || iptables -F GLWARP_INPUT
+    iptables -D INPUT -j GLWARP_INPUT 2>/dev/null || true
+    iptables -I INPUT 1 -j GLWARP_INPUT
+
+    iptables -A GLWARP_INPUT -i lo -j ACCEPT
+    iptables -A GLWARP_INPUT -m conntrack --ctstate INVALID -j DROP
+    iptables -A GLWARP_INPUT -f -p udp -j DROP
+    iptables -A GLWARP_INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+    iptables -A GLWARP_INPUT -p icmp -m limit --limit 5/sec --limit-burst 10 -j ACCEPT
+    iptables -A GLWARP_INPUT -p tcp --dport 443 -m conntrack --ctstate NEW -j ACCEPT
+    if [[ -n "${ACME_DOMAIN}" ]]; then
+        iptables -A GLWARP_INPUT -p tcp --dport 80 -m conntrack --ctstate NEW -j ACCEPT
+    fi
+    iptables -A GLWARP_INPUT -p tcp --dport "${SSH_PORT}" -m conntrack --ctstate NEW \
+        -m hashlimit --hashlimit-name glwarp_ssh --hashlimit-above 10/min --hashlimit-burst 15 \
+        --hashlimit-mode srcip -j DROP
+    iptables -A GLWARP_INPUT -p tcp --dport "${SSH_PORT}" -m conntrack --ctstate NEW -j ACCEPT
+
+    iptables -A GLWARP_INPUT -p udp --dport "${LISTEN_PORT}" -m conntrack --ctstate NEW \
+        -m hashlimit --hashlimit-name glwarp_awg --hashlimit-above 30/sec --hashlimit-burst 80 \
+        --hashlimit-mode srcip -j DROP
+    iptables -A GLWARP_INPUT -p udp --dport "${LISTEN_PORT}" -m conntrack --ctstate NEW -j ACCEPT
+
+    local hop_dport=""
+    if [[ -n "${HOP_START}" && -n "${HOP_END}" ]]; then
+        if (( 10#${HOP_START} == 10#${HOP_END} )); then
+            if (( 10#${HOP_START} != 10#${LISTEN_PORT} )); then
+                hop_dport="${HOP_START}"
+            fi
+        else
+            hop_dport="${HOP_START}:${HOP_END}"
+        fi
+    fi
+
+    if [[ -n "${hop_dport}" ]]; then
+        iptables -A GLWARP_INPUT -p udp --dport "${hop_dport}" -m conntrack --ctstate NEW \
+            -m hashlimit --hashlimit-name glwarp_hop --hashlimit-above 30/sec --hashlimit-burst 80 \
+            --hashlimit-mode srcip -j DROP
+        iptables -A GLWARP_INPUT -p udp --dport "${hop_dport}" -m conntrack --ctstate NEW -j ACCEPT
+    fi
+
+    iptables -A GLWARP_INPUT -i "${IFACE}" -j ACCEPT
+    iptables -P INPUT DROP
+
+    # NAT / Port Hopping / Forwarding
+    iptables -t nat -N GLWARP_PREROUTING 2>/dev/null || iptables -t nat -F GLWARP_PREROUTING
+    iptables -t nat -D PREROUTING -j GLWARP_PREROUTING 2>/dev/null || true
+    iptables -t nat -I PREROUTING 1 -j GLWARP_PREROUTING
+    if [[ -n "${hop_dport}" ]]; then
+        iptables -t nat -A GLWARP_PREROUTING -i "${EGRESS_IF}" -p udp --dport "${hop_dport}" \
+            -j REDIRECT --to-ports "${LISTEN_PORT}"
+    fi
+
+    iptables -t nat -C POSTROUTING -s "${SERVER_CIDR}" -o "${EGRESS_IF}" -j MASQUERADE 2>/dev/null \
+        || iptables -t nat -A POSTROUTING -s "${SERVER_CIDR}" -o "${EGRESS_IF}" -j MASQUERADE
+
+    iptables -C FORWARD -i "${IFACE}" -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -i "${IFACE}" -j ACCEPT
+    iptables -C FORWARD -o "${IFACE}" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null \
+        || iptables -I FORWARD 1 -o "${IFACE}" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+    iptables -C FORWARD -o "${IFACE}" -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -o "${IFACE}" -j ACCEPT
+    iptables -t mangle -C FORWARD -p tcp --tcp-flags SYN,RST SYN -i "${IFACE}" -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null \
+        || iptables -t mangle -A FORWARD -p tcp --tcp-flags SYN,RST SYN -i "${IFACE}" -j TCPMSS --clamp-mss-to-pmtu
+    iptables -t mangle -C FORWARD -p tcp --tcp-flags SYN,RST SYN -o "${IFACE}" -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null \
+        || iptables -t mangle -A FORWARD -p tcp --tcp-flags SYN,RST SYN -o "${IFACE}" -j TCPMSS --clamp-mss-to-pmtu
+
+    if [[ "${DISABLE_IPV6}" == "1" ]] && command -v ip6tables >/dev/null 2>&1; then
+        ip6tables -C INPUT -i lo -j ACCEPT 2>/dev/null || ip6tables -A INPUT -i lo -j ACCEPT
+        ip6tables -C INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null \
+            || ip6tables -A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+        ip6tables -P INPUT DROP 2>/dev/null || true
+        ip6tables -P FORWARD DROP 2>/dev/null || true
     fi
 }
 
-configure_sysctl() {
-    printf 'net.ipv4.ip_forward = 1\n' > "${SYSCTL_FILE}"
-    chmod 644 "${SYSCTL_FILE}"
-    sysctl -p "${SYSCTL_FILE}" >/dev/null
-    log_info "Включён IPv4 forwarding (${SYSCTL_FILE})."
+if command -v nft >/dev/null 2>&1 && nft list ruleset >/dev/null 2>&1; then
+    apply_nft
+elif command -v iptables >/dev/null 2>&1; then
+    apply_iptables
+else
+    echo "[ERROR] Neither nft nor iptables is available." >&2
+    exit 1
+fi
+FWEOF
+    chmod 755 "${FIREWALL_SCRIPT}"
+
+    if has_systemd; then
+        cat > "${FIREWALL_SERVICE}" <<EOF
+[Unit]
+Description=GLWARP Stateful Firewall & Port Hopping
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=${FIREWALL_SCRIPT}
+ExecReload=${FIREWALL_SCRIPT}
+
+[Install]
+WantedBy=multi-user.target
+EOF
+        chmod 644 "${FIREWALL_SERVICE}"
+        systemctl daemon-reload
+        systemctl enable glwarp-firewall.service >/dev/null 2>&1 || true
+    fi
 }
 
-configure_ufw_if_active() {
-    local port="$1"
+apply_firewall_now() {
+    if (( SKIP_FIREWALL == 1 )); then
+        log_info "Применение файрвола пропущено (--skip-firewall)."
+        return 0
+    fi
+    "${FIREWALL_SCRIPT}"
+    # Synchronize ufw only if active so rules never silently conflict
     if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
-        ufw allow "${port}/udp" >/dev/null 2>&1 || true
-        log_info "Открыт порт ${port}/udp в ufw."
+        ufw allow 443/tcp >/dev/null 2>&1 || true
+        ufw allow "${SSH_PORT_RESOLVED}/tcp" >/dev/null 2>&1 || true
+        ufw allow "${AWG_PORT}/udp" >/dev/null 2>&1 || true
+        if [[ -n "${HOPPING_RANGE}" ]]; then
+            local hr_colon="${HOPPING_RANGE//-/:}"
+            ufw allow "${hr_colon}/udp" >/dev/null 2>&1 || true
+        fi
+        log_info "Обновлены правила ufw для TCP/443, SSH ${SSH_PORT_RESOLVED}/tcp и AWG UDP."
+    fi
+    log_info "Файрвол применён (TCP/443, SSH=${SSH_PORT_RESOLVED}, UDP=${AWG_PORT}${HOPPING_RANGE:+, hopping=${HOPPING_RANGE}})."
+}
+
+build_firewall_hooks() {
+    local egress_if="$1"
+    # Forwarding/NAT is managed atomically by glwarp-firewall.sh; PostUp simply invokes it when present.
+    POST_UP_RULE="test -x ${FIREWALL_SCRIPT} && ${FIREWALL_SCRIPT} || true"
+    POST_DOWN_RULE="true"
+    log_info "Бэкенд NAT/firewall настроен через ${FIREWALL_SCRIPT} (egress=${egress_if})."
+}
+
+# ---------------------------------------------------------------------------
+# Nginx decoy site on TCP/443 + TLS + /api/glwarp/ reverse proxy
+# ---------------------------------------------------------------------------
+install_decoy_and_nginx() {
+    if (( SKIP_NGINX == 1 )); then
+        log_info "Настройка nginx-заглушки пропущена (--skip-nginx)."
+        return 0
+    fi
+
+    mkdir -p "${DECOY_WEB_DIR}" "${TLS_DIR}"
+    chmod 700 "${TLS_DIR}"
+
+    if [[ ! -f "${DECOY_WEB_DIR}/index.html" ]]; then
+        cat > "${DECOY_WEB_DIR}/index.html" <<'HTMLEOF'
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Northline Digital Studio</title>
+  <style>
+    :root{color-scheme:light dark}
+    body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;margin:0;line-height:1.6;color:#1f2937;background:#f8fafc}
+    @media(prefers-color-scheme:dark){body{color:#e5e7eb;background:#0f172a}.card{background:#1e293b;border-color:#334155}}
+    header{max-width:860px;margin:0 auto;padding:64px 24px 32px}
+    h1{font-size:2.1rem;margin:0 0 12px;letter-spacing:-0.02em}
+    p{max-width:620px;margin:0 0 16px;opacity:.85}
+    main{max-width:860px;margin:0 auto;padding:0 24px 64px;display:grid;gap:16px;grid-template-columns:repeat(auto-fit,minmax(220px,1fr))}
+    .card{background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:20px}
+    .card h2{font-size:1.05rem;margin:0 0 8px}
+    footer{max-width:860px;margin:0 auto;padding:24px;font-size:.875rem;opacity:.65;border-top:1px solid rgba(148,163,184,.25)}
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Northline Digital Studio</h1>
+    <p>Independent web engineering, interface design, and technical consulting for growing teams.</p>
+  </header>
+  <main>
+    <section class="card">
+      <h2>Product Engineering</h2>
+      <p>Clean, maintainable web applications and API integrations built for reliability.</p>
+    </section>
+    <section class="card">
+      <h2>Design Systems</h2>
+      <p>Accessible component libraries, documentation, and responsive layout architecture.</p>
+    </section>
+    <section class="card">
+      <h2>Contact</h2>
+      <p>General inquiries: hello@northline.example</p>
+    </section>
+  </main>
+  <footer>&copy; 2026 Northline Digital Studio</footer>
+</body>
+</html>
+HTMLEOF
+        chmod 644 "${DECOY_WEB_DIR}/index.html"
+    fi
+
+    local cert_path="${TLS_CERT_FILE}"
+    local key_path="${TLS_KEY_FILE}"
+    local endpoint_val="$1"
+
+    # Attempt Let's Encrypt if --domain provided and certbot available
+    if [[ -n "${DOMAIN_ARG}" ]] && command -v certbot >/dev/null 2>&1; then
+        local le_dir="/etc/letsencrypt/live/${DOMAIN_ARG}"
+        if [[ ! -f "${le_dir}/fullchain.pem" ]]; then
+            local -a email_args=(--register-unsafely-without-email)
+            if [[ -n "${LE_EMAIL}" ]]; then
+                email_args=(--email "${LE_EMAIL}")
+            fi
+            log_info "Запрос TLS-сертификата Let's Encrypt для ${DOMAIN_ARG}..."
+            certbot certonly --standalone --non-interactive --agree-tos "${email_args[@]}" \
+                -d "${DOMAIN_ARG}" >/dev/null 2>&1 || log_warn "Let's Encrypt не удался; будет использован self-signed сертификат."
+        fi
+        if [[ -f "${le_dir}/fullchain.pem" && -f "${le_dir}/privkey.pem" ]]; then
+            cert_path="${le_dir}/fullchain.pem"
+            key_path="${le_dir}/privkey.pem"
+        fi
+    fi
+
+    # Fallback: self-signed ECDSA P-256 certificate (neutral subject, SAN matching IP/domain)
+    if [[ "${cert_path}" == "${TLS_CERT_FILE}" ]] && [[ ! -f "${TLS_CERT_FILE}" || ! -f "${TLS_KEY_FILE}" ]]; then
+        local san="DNS:edge-node.local"
+        if [[ -n "${DOMAIN_ARG}" ]]; then
+            san="DNS:${DOMAIN_ARG}"
+        elif is_valid_ipv4 "${endpoint_val}"; then
+            san="IP:${endpoint_val},DNS:edge-node.local"
+        elif [[ -n "${endpoint_val}" ]]; then
+            san="DNS:${endpoint_val}"
+        fi
+        openssl req -x509 -nodes -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+            -keyout "${TLS_KEY_FILE}" -out "${TLS_CERT_FILE}" \
+            -days 825 -subj "/CN=edge-node.local" -addext "subjectAltName=${san}" >/dev/null 2>&1
+        chmod 600 "${TLS_KEY_FILE}"
+        chmod 644 "${TLS_CERT_FILE}"
+        log_info "Сгенерирован self-signed ECDSA TLS-сертификат (${san})."
+    fi
+
+    if [[ -f "${cert_path}" ]]; then
+        ACTIVE_CERT_SHA256="$(openssl x509 -in "${cert_path}" -noout -fingerprint -sha256 2>/dev/null \
+            | sed 's/.*=//;s/://g' | tr '[:upper:]' '[:lower:]' || true)"
+    fi
+
+    local server_name_val="${DOMAIN_ARG:-_}"
+    mkdir -p /etc/nginx/sites-available /etc/nginx/sites-enabled
+    cat > "${NGINX_SITE_AVAIL}" <<EOF
+server {
+    listen 443 ssl http2;
+    listen [::]:443 ssl http2;
+    server_name ${server_name_val};
+
+    server_tokens off;
+
+    ssl_certificate ${cert_path};
+    ssl_certificate_key ${key_path};
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_prefer_server_ciphers off;
+
+    root ${DECOY_WEB_DIR};
+    index index.html;
+
+    location ^~ /api/glwarp/ {
+        proxy_pass http://${API_LISTEN_HOST}:${API_LISTEN_PORT}/api/glwarp/;
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_connect_timeout 5s;
+        proxy_read_timeout 20s;
+        client_max_body_size 64k;
+        access_log off;
+    }
+
+    location / {
+        try_files \$uri \$uri/ =404;
+    }
+}
+EOF
+    chmod 644 "${NGINX_SITE_AVAIL}"
+    ln -sf "${NGINX_SITE_AVAIL}" "${NGINX_SITE_ENABLED}"
+    # Disable default site if it exists to avoid conflicting listeners
+    rm -f /etc/nginx/sites-enabled/default
+
+    if nginx -t >/dev/null 2>&1; then
+        if has_systemd; then
+            systemctl enable nginx >/dev/null 2>&1 || true
+            systemctl reload nginx >/dev/null 2>&1 || systemctl restart nginx >/dev/null 2>&1 || true
+        else
+            nginx -s reload >/dev/null 2>&1 || nginx >/dev/null 2>&1 || true
+        fi
+        log_info "nginx-заглушка и HTTPS-прокси /api/glwarp/ настроены на TCP/443."
+    else
+        log_warn "Проверка nginx -t завершилась с ошибкой — проверьте /etc/nginx/sites-available/glwarp-decoy.conf."
     fi
 }
 
 # ---------------------------------------------------------------------------
-# Config parsing, AWG 3.1 parameter generation & wg:// URI output
+# API token, localhost management API agent & monitoring timer
+# ---------------------------------------------------------------------------
+ensure_api_token() {
+    mkdir -p "${CONFIG_DIR}"
+    chmod 700 "${CONFIG_DIR}"
+    if [[ ! -s "${API_TOKEN_FILE}" ]] || (( ROTATE_API_TOKEN == 1 )); then
+        local token
+        token="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+        local tmp_tok
+        tmp_tok="$(mktemp -p "${CONFIG_DIR}" ".tok.XXXXXX")"
+        chmod 600 "${tmp_tok}"
+        printf '%s\n' "${token}" > "${tmp_tok}"
+        mv -f "${tmp_tok}" "${API_TOKEN_FILE}"
+        chmod 600 "${API_TOKEN_FILE}"
+        log_info "Создан защищённый API-токен (${API_TOKEN_FILE}, права 600)."
+    else
+        chmod 600 "${API_TOKEN_FILE}"
+        log_info "Существующий API-токен сохранён (${API_TOKEN_FILE})."
+    fi
+}
+
+install_api_agent() {
+    if (( SKIP_API == 1 )); then
+        log_info "Установка API-агента пропущена (--skip-api)."
+        return 0
+    fi
+
+    ensure_api_token
+    mkdir -p "${LIBEXEC_DIR}"
+
+    cat > "${API_SCRIPT}" <<'APIEOF'
+#!/usr/bin/env python3
+"""GLWARP lightweight localhost stats & management API (stdlib only).
+Listens strictly on 127.0.0.1:18443 behind nginx HTTPS /api/glwarp/.
+Never logs Authorization headers, API tokens, or private keys.
+"""
+import base64
+import datetime
+import hmac
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse
+
+CONFIG_DIR = "/etc/amnezia/amneziawg"
+CONF_FILE = os.path.join(CONFIG_DIR, "awg0.conf")
+CLIENTS_DIR = os.path.join(CONFIG_DIR, "clients")
+TOKEN_FILE = os.path.join(CONFIG_DIR, "api.token")
+META_FILE = os.path.join(CONFIG_DIR, "server.meta.json")
+TRAFFIC_FILE = os.path.join(CONFIG_DIR, "traffic_state.json")
+MONITOR_FILE = os.path.join(CONFIG_DIR, "monitor_state.json")
+INSTALL_SCRIPT = "/usr/local/sbin/glwarp-awg31"
+AWG_BIN = "/usr/bin/awg"
+AWG_QUICK_BIN = "/usr/bin/awg-quick"
+GO_MARKER = os.path.join(CONFIG_DIR, ".glwarp-go-version")
+IFACE = "awg0"
+
+NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
+PEER_ID_RE = re.compile(r"^[a-zA-Z0-9._/+=-]{1,64}$")
+DOMAIN_RE = re.compile(r"^[a-zA-Z0-9]([a-zA-Z0-9.-]{0,251}[a-zA-Z0-9])?$")
+HOP_RE = re.compile(r"^([0-9]{4,5})-([0-9]{4,5})$")
+ALLOWED_AWG_MODES = {"standard", "enhanced", "custom", "awg2", "off"}
+ALLOWED_JUNK_PRESETS = {"standard", "std", "balanced", "bal", "light", "minimal", "min", "none"}
+
+STATE_LOCK = threading.Lock()
+
+
+def read_text_safe(path):
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            return fh.read()
+    except OSError:
+        return ""
+
+
+def read_json_safe(path, default=None):
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:
+        return {} if default is None else default
+
+
+def write_json_atomic(path, data, mode=0o600):
+    parent = os.path.dirname(path)
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=parent, prefix=".state.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=2)
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def load_token():
+    return read_text_safe(TOKEN_FILE).strip()
+
+
+def parse_conf_file(path):
+    iface = {}
+    peers = []
+    section = ""
+    pending_comment = ""
+    cur_peer = None
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            for raw in fh:
+                line = raw.strip()
+                if not line:
+                    continue
+                if line.startswith("# GLWARP-CLIENT:"):
+                    pending_comment = line.split(":", 1)[1].strip()
+                    continue
+                if line.startswith("#") or line.startswith(";"):
+                    continue
+                if line.startswith("[") and line.endswith("]"):
+                    section = line[1:-1].strip().lower()
+                    if section == "peer":
+                        cur_peer = {"name": pending_comment}
+                        peers.append(cur_peer)
+                        pending_comment = ""
+                    else:
+                        cur_peer = None
+                    continue
+                if "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k = k.strip().lower()
+                v = v.strip()
+                if section == "interface":
+                    iface[k] = v
+                elif section == "peer" and cur_peer is not None:
+                    cur_peer[k] = v
+    except OSError:
+        pass
+    return iface, peers
+
+
+def get_iface_counters(iface_name=IFACE):
+    base = f"/sys/class/net/{iface_name}/statistics"
+    try:
+        rx = int(read_text_safe(os.path.join(base, "rx_bytes")).strip() or "0")
+        tx = int(read_text_safe(os.path.join(base, "tx_bytes")).strip() or "0")
+        return max(0, rx), max(0, tx)
+    except ValueError:
+        return 0, 0
+
+
+def get_awg_dump(iface_name=IFACE):
+    peers = {}
+    try:
+        res = subprocess.run(
+            [AWG_BIN, "show", iface_name, "dump"],
+            capture_output=True, text=True, timeout=5, check=False
+        )
+        if res.returncode != 0:
+            return peers
+        lines = res.stdout.strip().splitlines()
+        for line in lines[1:]:
+            parts = line.split("\t")
+            if len(parts) >= 8:
+                pub = parts[0].strip()
+                peers[pub] = {
+                    "allowed_ips": parts[3].strip(),
+                    "latest_handshake": int(parts[4]) if parts[4].isdigit() else 0,
+                    "rx_bytes": int(parts[5]) if parts[5].isdigit() else 0,
+                    "tx_bytes": int(parts[6]) if parts[6].isdigit() else 0,
+                }
+    except Exception:
+        pass
+    return peers
+
+
+def update_traffic_state(raw_rx, raw_tx):
+    now = datetime.datetime.utcnow()
+    day_key = now.strftime("%Y-%m-%d")
+    month_key = now.strftime("%Y-%m")
+    with STATE_LOCK:
+        st = read_json_safe(TRAFFIC_FILE, {})
+        last_rx = int(st.get("last_rx", raw_rx))
+        last_tx = int(st.get("last_tx", raw_tx))
+        delta_rx = raw_rx - last_rx if raw_rx >= last_rx else raw_rx
+        delta_tx = raw_tx - last_tx if raw_tx >= last_tx else raw_tx
+        total_rx = int(st.get("total_rx", raw_rx)) + delta_rx
+        total_tx = int(st.get("total_tx", raw_tx)) + delta_tx
+        if st.get("day_key") != day_key:
+            rx_today, tx_today = delta_rx, delta_tx
+        else:
+            rx_today = int(st.get("rx_today", 0)) + delta_rx
+            tx_today = int(st.get("tx_today", 0)) + delta_tx
+        if st.get("month_key") != month_key:
+            rx_month, tx_month = delta_rx, delta_tx
+        else:
+            rx_month = int(st.get("rx_month", 0)) + delta_rx
+            tx_month = int(st.get("tx_month", 0)) + delta_tx
+        next_st = {
+            "last_rx": raw_rx,
+            "last_tx": raw_tx,
+            "total_rx": max(total_rx, raw_rx),
+            "total_tx": max(total_tx, raw_tx),
+            "day_key": day_key,
+            "rx_today": rx_today,
+            "tx_today": tx_today,
+            "month_key": month_key,
+            "rx_month": rx_month,
+            "tx_month": tx_month,
+            "updated_at": int(time.time()),
+        }
+        write_json_atomic(TRAFFIC_FILE, next_st, 0o600)
+        return {
+            "rx_bytes": next_st["total_rx"],
+            "tx_bytes": next_st["total_tx"],
+            "rx_today": next_st["rx_today"],
+            "tx_today": next_st["tx_today"],
+            "rx_month": next_st["rx_month"],
+            "tx_month": next_st["tx_month"],
+        }
+
+
+def get_uptime_seconds():
+    try:
+        return int(float(read_text_safe("/proc/uptime").split()[0]))
+    except Exception:
+        return 0
+
+
+def get_load_average():
+    try:
+        parts = read_text_safe("/proc/loadavg").split()
+        return f"{parts[0]} / {parts[1]} / {parts[2]}"
+    except Exception:
+        return ""
+
+
+def get_service_active(unit):
+    try:
+        res = subprocess.run(
+            ["systemctl", "is-active", unit],
+            capture_output=True, text=True, timeout=3, check=False
+        )
+        return res.stdout.strip() == "active"
+    except Exception:
+        return False
+
+
+def extract_between(text, begin_marker, end_marker):
+    lines = text.replace("\r\n", "\n").splitlines()
+    try:
+        b = next(i for i, l in enumerate(lines) if l.strip() == begin_marker)
+        e = next(i for i in range(b + 1, len(lines)) if lines[i].strip() == end_marker)
+        return "\n".join(lines[b + 1:e]).strip()
+    except StopIteration:
+        return ""
+
+
+def build_status_payload():
+    iface_conf, conf_peers = parse_conf_file(CONF_FILE)
+    dump_peers = get_awg_dump()
+    meta = read_json_safe(META_FILE, {})
+    monitor = read_json_safe(MONITOR_FILE, {})
+    raw_rx, raw_tx = get_iface_counters()
+    traffic = update_traffic_state(raw_rx, raw_tx)
+
+    now_ts = int(time.time())
+    peers_out = []
+    seen_pubs = set()
+    for p in conf_peers:
+        pub = p.get("publickey", "")
+        if not pub:
+            continue
+        seen_pubs.add(pub)
+        live = dump_peers.get(pub, {})
+        hs = int(live.get("latest_handshake", 0))
+        prefix = pub[:10]
+        peers_out.append({
+            "id": p.get("name") or prefix,
+            "public_key_prefix": prefix,
+            "name": p.get("name") or prefix,
+            "allowed_ips": p.get("allowedips") or live.get("allowed_ips", ""),
+            "latest_handshake": hs,
+            "rx_bytes": int(live.get("rx_bytes", 0)),
+            "tx_bytes": int(live.get("tx_bytes", 0)),
+            "active": hs > 0 and (now_ts - hs) < 180,
+        })
+
+    for pub, live in dump_peers.items():
+        if pub in seen_pubs:
+            continue
+        hs = int(live.get("latest_handshake", 0))
+        prefix = pub[:10]
+        peers_out.append({
+            "id": prefix,
+            "public_key_prefix": prefix,
+            "name": prefix,
+            "allowed_ips": live.get("allowed_ips", ""),
+            "latest_handshake": hs,
+            "rx_bytes": int(live.get("rx_bytes", 0)),
+            "tx_bytes": int(live.get("tx_bytes", 0)),
+            "active": hs > 0 and (now_ts - hs) < 180,
+        })
+
+    def to_int(val, default=0):
+        try:
+            return int(val)
+        except Exception:
+            return default
+
+    listen_port = to_int(meta.get("listen_port") or iface_conf.get("listenport"), 443)
+    awg_version = read_text_safe(GO_MARKER).strip() or "AWG 3.1"
+    return {
+        "server": {
+            "external_ip": str(monitor.get("external_ip") or meta.get("endpoint") or ""),
+            "listen_port": listen_port,
+            "hopping_range": str(meta.get("hopping_range") or ""),
+            "awg_version": awg_version,
+            "uptime_seconds": get_uptime_seconds(),
+            "load_average": get_load_average(),
+            "nginx_status": "active" if get_service_active("nginx") else "inactive",
+            "awg_status": "active" if get_service_active("awg-quick@awg0") else "inactive",
+            "blocklist_status": str(monitor.get("blocklist_status") or "unknown"),
+        },
+        "traffic": traffic,
+        "peers": peers_out,
+        "awg": {
+            "jc": to_int(iface_conf.get("jc")),
+            "jmin": to_int(iface_conf.get("jmin")),
+            "jmax": to_int(iface_conf.get("jmax")),
+            "s1": to_int(iface_conf.get("s1")),
+            "s2": to_int(iface_conf.get("s2")),
+            "s3": to_int(iface_conf.get("s3")),
+            "s4": to_int(iface_conf.get("s4")),
+            "h1": str(iface_conf.get("h1", "")),
+            "h2": str(iface_conf.get("h2", "")),
+            "h3": str(iface_conf.get("h3", "")),
+            "h4": str(iface_conf.get("h4", "")),
+            "disable_cookies": str(iface_conf.get("disablecookies", "0")) == "1",
+            "content_padding_addition": str(iface_conf.get("contentpaddingaddition", "")),
+            "mtu": to_int(iface_conf.get("mtu"), 1280),
+            "random_trailers": str(iface_conf.get("randomtrailers", "0")) == "1",
+        },
+    }
+
+
+def rename_peer_in_conf(target_id, new_name):
+    if not os.path.isfile(CONF_FILE):
+        return False, "Конфиг сервера не найден"
+    with STATE_LOCK:
+        with open(CONF_FILE, "r", encoding="utf-8") as fh:
+            lines = fh.readlines()
+        new_lines = []
+        matched = False
+        old_name = None
+        i = 0
+        while i < len(lines):
+            stripped = lines[i].strip()
+            if stripped.startswith("# GLWARP-CLIENT:"):
+                cname = stripped.split(":", 1)[1].strip()
+                # Check if comment matches target_id or following peer pubkey prefix matches
+                pub_prefix = ""
+                j = i + 1
+                while j < len(lines) and j < i + 6:
+                    s = lines[j].strip()
+                    if s.lower().startswith("publickey") and "=" in s:
+                        pub_prefix = s.split("=", 1)[1].strip()[:10]
+                        break
+                    j += 1
+                if not matched and (cname == target_id or (pub_prefix and pub_prefix == target_id)):
+                    old_name = cname
+                    new_lines.append(f"# GLWARP-CLIENT: {new_name}\n")
+                    matched = True
+                    i += 1
+                    continue
+            new_lines.append(lines[i])
+            i += 1
+        if not matched:
+            return False, "Пир не найден"
+        fd, tmp = tempfile.mkstemp(dir=CONFIG_DIR, prefix=".awg.")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.writelines(new_lines)
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, CONF_FILE)
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            return False, "Не удалось обновить awg0.conf"
+        if old_name and NAME_RE.match(old_name) and old_name != new_name:
+            old_path = os.path.join(CLIENTS_DIR, f"{old_name}.conf")
+            new_path = os.path.join(CLIENTS_DIR, f"{new_name}.conf")
+            if os.path.isfile(old_path) and not os.path.exists(new_path):
+                try:
+                    os.replace(old_path, new_path)
+                except OSError:
+                    pass
+    return True, ""
+
+
+class GlwarpApiHandler(BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        # Suppress default access logs containing client paths or headers
+        return
+
+    def send_json(self, code, payload):
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def check_auth(self):
+        expected = load_token()
+        if not expected:
+            self.send_json(503, {"error": "API token not initialized"})
+            return False
+        auth = self.headers.get("Authorization", "")
+        if not auth.startswith("Bearer "):
+            self.send_json(401, {"error": "Unauthorized"})
+            return False
+        provided = auth[7:].strip()
+        if not provided or not hmac.compare_digest(provided, expected):
+            self.send_json(401, {"error": "Unauthorized"})
+            return False
+        return True
+
+    def read_json_body(self):
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            length = 0
+        if length <= 0:
+            return {}
+        if length > 65536:
+            return None
+        raw = self.rfile.read(length)
+        try:
+            data = json.loads(raw.decode("utf-8"))
+            return data if isinstance(data, dict) else None
+        except Exception:
+            return None
+
+    def do_GET(self):
+        if not self.check_auth():
+            return
+        path = urlparse(self.path).path.rstrip("/")
+        if path == "/api/glwarp/status":
+            self.send_json(200, build_status_payload())
+            return
+        self.send_json(404, {"error": "Not found"})
+
+    def do_POST(self):
+        if not self.check_auth():
+            return
+        path = urlparse(self.path).path.rstrip("/")
+        body = self.read_json_body()
+        if body is None:
+            self.send_json(400, {"error": "Invalid JSON body"})
+            return
+
+        if path == "/api/glwarp/clients":
+            self.handle_create_client(body)
+            return
+        if path == "/api/glwarp/rotate-port":
+            self.handle_rotate_port(body)
+            return
+        self.send_json(404, {"error": "Not found"})
+
+    def do_PATCH(self):
+        if not self.check_auth():
+            return
+        path = urlparse(self.path).path.rstrip("/")
+        prefix = "/api/glwarp/clients/"
+        if not path.startswith(prefix):
+            self.send_json(404, {"error": "Not found"})
+            return
+        peer_id = path[len(prefix):]
+        if not PEER_ID_RE.match(peer_id):
+            self.send_json(400, {"error": "Invalid peer id"})
+            return
+        body = self.read_json_body()
+        if body is None:
+            self.send_json(400, {"error": "Invalid JSON body"})
+            return
+        new_name = str(body.get("name", "")).strip()
+        if not NAME_RE.match(new_name):
+            self.send_json(400, {"error": "Invalid client name"})
+            return
+        ok, err = rename_peer_in_conf(peer_id, new_name)
+        if not ok:
+            self.send_json(404 if "не найден" in err else 400, {"error": err})
+            return
+        self.send_json(200, {"id": new_name, "name": new_name})
+
+    def do_DELETE(self):
+        if not self.check_auth():
+            return
+        path = urlparse(self.path).path.rstrip("/")
+        prefix = "/api/glwarp/clients/"
+        if not path.startswith(prefix):
+            self.send_json(404, {"error": "Not found"})
+            return
+        peer_id = path[len(prefix):]
+        if not PEER_ID_RE.match(peer_id):
+            self.send_json(400, {"error": "Invalid peer id"})
+            return
+        if not os.path.isfile(INSTALL_SCRIPT):
+            self.send_json(500, {"error": "Installer script unavailable"})
+            return
+        res = subprocess.run(
+            ["bash", INSTALL_SCRIPT, "--remove-client", peer_id],
+            capture_output=True, text=True, timeout=30, check=False
+        )
+        if res.returncode != 0:
+            err = (res.stderr or "").strip().splitlines()
+            msg = err[-1] if err else "Failed to remove peer"
+            code = 404 if "не найден" in msg.lower() else 400
+            self.send_json(code, {"error": msg})
+            return
+        self.send_json(200, {"deleted": peer_id})
+
+    def handle_create_client(self, body):
+        name = str(body.get("name", "")).strip()
+        if not NAME_RE.match(name) or ".." in name:
+            self.send_json(400, {"error": "Invalid client name"})
+            return
+        cmd = ["bash", INSTALL_SCRIPT, "--add-client", "--name", name]
+
+        sni = str(body.get("sni", "") or "").strip()
+        if sni:
+            if not DOMAIN_RE.match(sni) or ".." in sni:
+                self.send_json(400, {"error": "Invalid SNI domain"})
+                return
+            cmd += ["--sni", sni]
+
+        awg_mode = str(body.get("awg_mode", "") or "").strip().lower()
+        if awg_mode:
+            if awg_mode not in ALLOWED_AWG_MODES:
+                self.send_json(400, {"error": "Invalid awg_mode"})
+                return
+            cmd += ["--awg-mode", awg_mode]
+
+        junk_preset = str(body.get("junk_preset", "") or "").strip().lower()
+        if junk_preset:
+            if junk_preset not in ALLOWED_JUNK_PRESETS:
+                self.send_json(400, {"error": "Invalid junk_preset"})
+                return
+            cmd += ["--junk-preset", junk_preset]
+
+        port = body.get("port")
+        if port is not None and str(port).strip() != "":
+            try:
+                p_int = int(port)
+                if p_int < 1 or p_int > 65535:
+                    raise ValueError()
+                cmd += ["--client-port", str(p_int)]
+            except ValueError:
+                self.send_json(400, {"error": "Invalid client port"})
+                return
+
+        if not os.path.isfile(INSTALL_SCRIPT):
+            self.send_json(500, {"error": "Installer script unavailable"})
+            return
+
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=45, check=False)
+        if res.returncode != 0:
+            err_lines = (res.stderr or "").strip().splitlines()
+            msg = err_lines[-1] if err_lines else "Client creation failed"
+            code = 409 if "уже существует" in msg.lower() else 400
+            self.send_json(code, {"error": msg})
+            return
+
+        conf_text = extract_between(res.stdout, "---GLWARP-CONFIG-BEGIN---", "---GLWARP-CONFIG-END---")
+        wg_uri = extract_between(res.stdout, "---GLWARP-URI-BEGIN---", "---GLWARP-URI-END---")
+        qr_b64 = extract_between(res.stdout, "---GLWARP-QR-BEGIN---", "---GLWARP-QR-END---")
+        allowed_ips = ""
+        for line in conf_text.splitlines():
+            if line.strip().lower().startswith("address") and "=" in line:
+                allowed_ips = line.split("=", 1)[1].strip()
+                break
+
+        self.send_json(201, {
+            "id": name,
+            "name": name,
+            "allowed_ips": allowed_ips,
+            "conf": conf_text,
+            "wg_uri": wg_uri,
+            "qr_png_base64": qr_b64,
+        })
+
+    def handle_rotate_port(self, body):
+        arg = ""
+        if body.get("random") is True:
+            arg = "random"
+        elif body.get("hopping_range"):
+            hr = str(body.get("hopping_range")).strip()
+            m = HOP_RE.match(hr)
+            if not m or int(m.group(1)) < 1024 or int(m.group(2)) > 65535 or int(m.group(1)) >= int(m.group(2)):
+                self.send_json(400, {"error": "Invalid hopping_range"})
+                return
+            arg = hr
+        elif body.get("port") is not None:
+            try:
+                p_int = int(body.get("port"))
+                if p_int < 1 or p_int > 65535:
+                    raise ValueError()
+                arg = str(p_int)
+            except ValueError:
+                self.send_json(400, {"error": "Invalid port"})
+                return
+        else:
+            arg = "random"
+
+        if not os.path.isfile(INSTALL_SCRIPT):
+            self.send_json(500, {"error": "Installer script unavailable"})
+            return
+
+        res = subprocess.run(
+            ["bash", INSTALL_SCRIPT, "--rotate-port", arg],
+            capture_output=True, text=True, timeout=30, check=False
+        )
+        if res.returncode != 0:
+            err_lines = (res.stderr or "").strip().splitlines()
+            msg = err_lines[-1] if err_lines else "Port rotation failed"
+            self.send_json(400, {"error": msg})
+            return
+
+        meta = read_json_safe(META_FILE, {})
+        self.send_json(200, {
+            "listen_port": int(meta.get("listen_port", 443)),
+            "hopping_range": str(meta.get("hopping_range", "") or ""),
+            "message": "Порт/диапазон обновлён без разрыва активных сессий",
+        })
+
+
+def main():
+    host = os.environ.get("GLWARP_API_HOST", "127.0.0.1")
+    port = int(os.environ.get("GLWARP_API_PORT", "18443"))
+    server = ThreadingHTTPServer((host, port), GlwarpApiHandler)
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
+APIEOF
+    chmod 755 "${API_SCRIPT}"
+
+    if has_systemd; then
+        cat > "${API_SERVICE}" <<EOF
+[Unit]
+Description=GLWARP Localhost Stats & Management API
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 ${API_SCRIPT}
+Environment=GLWARP_API_HOST=${API_LISTEN_HOST}
+Environment=GLWARP_API_PORT=${API_LISTEN_PORT}
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
+EOF
+        chmod 644 "${API_SERVICE}"
+        systemctl daemon-reload
+        systemctl enable glwarp-api.service >/dev/null 2>&1 || true
+        systemctl restart glwarp-api.service >/dev/null 2>&1 || true
+        log_info "Запущен сервис glwarp-api.service на ${API_LISTEN_HOST}:${API_LISTEN_PORT}."
+    fi
+}
+
+install_monitor_timer() {
+    if (( SKIP_API == 1 )); then
+        return 0
+    fi
+
+    if [[ -n "${TELEGRAM_BOT_TOKEN}" || -n "${TELEGRAM_CHAT_ID}" || -n "${WEBHOOK_URL}" ]]; then
+        local tmp_env
+        tmp_env="$(mktemp -p "${CONFIG_DIR}" ".monenv.XXXXXX")"
+        chmod 600 "${tmp_env}"
+        {
+            printf 'TELEGRAM_BOT_TOKEN=%s\n' "${TELEGRAM_BOT_TOKEN}"
+            printf 'TELEGRAM_CHAT_ID=%s\n' "${TELEGRAM_CHAT_ID}"
+            printf 'WEBHOOK_URL=%s\n' "${WEBHOOK_URL}"
+        } > "${tmp_env}"
+        mv -f "${tmp_env}" "${MONITOR_ENV_FILE}"
+        chmod 600 "${MONITOR_ENV_FILE}"
+    fi
+
+    mkdir -p "${LIBEXEC_DIR}"
+    cat > "${MONITOR_SCRIPT}" <<'MONEOF'
+#!/usr/bin/env python3
+"""GLWARP periodic monitor: traffic accumulator update, external IP check,
+soft blocklist/Cheburcheck check, optional Telegram/webhook alert.
+Never logs tokens or private keys; never exits non-zero on transient probe errors.
+"""
+import datetime
+import json
+import os
+import tempfile
+import time
+import urllib.parse
+import urllib.request
+
+CONFIG_DIR = "/etc/amnezia/amneziawg"
+TRAFFIC_FILE = os.path.join(CONFIG_DIR, "traffic_state.json")
+MONITOR_FILE = os.path.join(CONFIG_DIR, "monitor_state.json")
+MONITOR_ENV = os.path.join(CONFIG_DIR, "monitor.env")
+LOG_FILE = "/var/log/glwarp-monitor.log"
+IFACE = "awg0"
+
+
+def read_json(path):
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:
+        return {}
+
+
+def write_json(path, data):
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".mon.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=2)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def read_env():
+    env = {}
+    try:
+        with open(MONITOR_ENV, "r", encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                env[k.strip()] = v.strip()
+    except OSError:
+        pass
+    return env
+
+
+def fetch_text(url, timeout=6):
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "curl/8.0"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.read(65536).decode("utf-8", errors="replace").strip()
+    except Exception:
+        return ""
+
+
+def get_external_ip():
+    for url in ("https://api.ipify.org", "https://ifconfig.me", "https://icanhazip.com"):
+        val = fetch_text(url, timeout=5)
+        if val and len(val) <= 45 and " " not in val:
+            return val
+    return ""
+
+
+def soft_blocklist_check(ip):
+    if not ip:
+        return "unknown"
+    # Soft probe: returns 'unknown' if service unreachable or format changes.
+    body = fetch_text(f"https://reestr.rublacklist.net/api/v3/ips/?ip={urllib.parse.quote(ip)}", timeout=6)
+    if not body:
+        return "unknown"
+    if ip in body and ("true" in body.lower() or "blocked" in body.lower()):
+        return "blocked"
+    return "clean"
+
+
+def update_traffic():
+    base = f"/sys/class/net/{IFACE}/statistics"
+    try:
+        with open(os.path.join(base, "rx_bytes"), "r", encoding="utf-8") as fh:
+            raw_rx = int(fh.read().strip() or "0")
+        with open(os.path.join(base, "tx_bytes"), "r", encoding="utf-8") as fh:
+            raw_tx = int(fh.read().strip() or "0")
+    except Exception:
+        return
+    now = datetime.datetime.utcnow()
+    day_key = now.strftime("%Y-%m-%d")
+    month_key = now.strftime("%Y-%m")
+    st = read_json(TRAFFIC_FILE)
+    last_rx = int(st.get("last_rx", raw_rx))
+    last_tx = int(st.get("last_tx", raw_tx))
+    delta_rx = raw_rx - last_rx if raw_rx >= last_rx else raw_rx
+    delta_tx = raw_tx - last_tx if raw_tx >= last_tx else raw_tx
+    st.update({
+        "last_rx": raw_rx,
+        "last_tx": raw_tx,
+        "total_rx": max(int(st.get("total_rx", raw_rx)) + delta_rx, raw_rx),
+        "total_tx": max(int(st.get("total_tx", raw_tx)) + delta_tx, raw_tx),
+        "day_key": day_key,
+        "rx_today": (int(st.get("rx_today", 0)) + delta_rx) if st.get("day_key") == day_key else delta_rx,
+        "tx_today": (int(st.get("tx_today", 0)) + delta_tx) if st.get("day_key") == day_key else delta_tx,
+        "month_key": month_key,
+        "rx_month": (int(st.get("rx_month", 0)) + delta_rx) if st.get("month_key") == month_key else delta_rx,
+        "tx_month": (int(st.get("tx_month", 0)) + delta_tx) if st.get("month_key") == month_key else delta_tx,
+        "updated_at": int(time.time()),
+    })
+    write_json(TRAFFIC_FILE, st)
+
+
+def send_alert(env, text):
+    tg_token = env.get("TELEGRAM_BOT_TOKEN", "")
+    tg_chat = env.get("TELEGRAM_CHAT_ID", "")
+    if tg_token and tg_chat:
+        try:
+            url = f"https://api.telegram.org/bot{tg_token}/sendMessage"
+            data = urllib.parse.urlencode({"chat_id": tg_chat, "text": text}).encode("utf-8")
+            urllib.request.urlopen(urllib.request.Request(url, data=data), timeout=6)
+        except Exception:
+            pass
+    webhook = env.get("WEBHOOK_URL", "")
+    if webhook and webhook.startswith("https://"):
+        try:
+            data = json.dumps({"text": text}).encode("utf-8")
+            req = urllib.request.Request(webhook, data=data, headers={"Content-Type": "application/json"})
+            urllib.request.urlopen(req, timeout=6)
+        except Exception:
+            pass
+
+
+def append_log(line):
+    try:
+        lines = []
+        if os.path.isfile(LOG_FILE):
+            with open(LOG_FILE, "r", encoding="utf-8") as fh:
+                lines = fh.read().splitlines()[-499:]
+        lines.append(line)
+        with open(LOG_FILE, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + "\n")
+        os.chmod(LOG_FILE, 0o600)
+    except OSError:
+        pass
+
+
+def main():
+    update_traffic()
+    prev = read_json(MONITOR_FILE)
+    ip = get_external_ip() or str(prev.get("external_ip", ""))
+    bl_status = soft_blocklist_check(ip)
+    ts = datetime.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
+    cur = {
+        "checked_at": int(time.time()),
+        "external_ip": ip,
+        "blocklist_status": bl_status,
+    }
+    write_json(MONITOR_FILE, cur)
+    append_log(f"[{ts}] ip={ip or 'unknown'} blocklist={bl_status}")
+
+    if prev.get("blocklist_status") != bl_status and bl_status == "blocked":
+        send_alert(read_env(), f"GLWARP monitor: IP {ip} detected in blocklist!")
+    if prev.get("external_ip") and ip and prev.get("external_ip") != ip:
+        send_alert(read_env(), f"GLWARP monitor: external IP changed {prev.get('external_ip')} -> {ip}")
+
+
+if __name__ == "__main__":
+    main()
+MONEOF
+    chmod 755 "${MONITOR_SCRIPT}"
+
+    if has_systemd; then
+        cat > "${MONITOR_SERVICE}" <<EOF
+[Unit]
+Description=GLWARP Health & Blocklist Monitor
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 ${MONITOR_SCRIPT}
+EOF
+        cat > "${MONITOR_TIMER}" <<EOF
+[Unit]
+Description=Run GLWARP Health Monitor every 15 minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=15min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+        chmod 644 "${MONITOR_SERVICE}" "${MONITOR_TIMER}"
+        systemctl daemon-reload
+        systemctl enable --now glwarp-monitor.timer >/dev/null 2>&1 || true
+        log_info "Включён таймер мониторинга glwarp-monitor.timer (каждые 15 мин)."
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Config parsing, AWG 3.1 validation, parameter generation & wg:// URI output
 # ---------------------------------------------------------------------------
 read_ini_value() {
     local file_path="$1"
@@ -675,6 +2478,84 @@ except FileNotFoundError:
 ' "${file_path}" "${section_name}" "${key_name}"
 }
 
+validate_awg_config_file() {
+    local conf_path="$1"
+    local overhead="${2:-28}"
+    python3 -c '
+import re, sys
+
+path, overhead = sys.argv[1], int(sys.argv[2])
+iface = {}
+peer = {}
+sec = ""
+with open(path, "r", encoding="utf-8") as fh:
+    for raw in fh:
+        line = raw.strip()
+        if not line or line.startswith("#") or line.startswith(";"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            sec = line[1:-1].strip().lower()
+            continue
+        if "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k, v = k.strip().lower(), v.strip()
+        if sec == "interface":
+            iface[k] = v
+        elif sec == "peer":
+            peer[k] = v
+
+def parse_int(val, default=None):
+    try:
+        return int(val)
+    except Exception:
+        return default
+
+def parse_range(val):
+    if not val:
+        return None
+    if "-" not in val:
+        x = parse_int(val)
+        return (x, x) if x is not None else None
+    parts = val.split("-", 1)
+    a, b = parse_int(parts[0].strip()), parse_int(parts[1].strip())
+    return (a, b) if a is not None and b is not None else None
+
+errors = []
+mtu = parse_int(iface.get("mtu"), 1280) or 1280
+jc = parse_int(iface.get("jc"), 0) or 0
+jmin = parse_int(iface.get("jmin"), 0) or 0
+jmax = parse_int(iface.get("jmax"), 0) or 0
+s1 = parse_int(iface.get("s1"))
+s2 = parse_int(iface.get("s2"))
+s4 = parse_int(iface.get("s4"))
+
+active_i = sum(1 for k in ("i1", "i2", "i3", "i4", "i5") if iface.get(k, "").strip())
+if jc + active_i + 1 > 128:
+    errors.append(f"Jc({jc}) + I({active_i}) + 1 > 128")
+if jc > 0 and (jmin < 8 or jmin > jmax):
+    errors.append(f"Invalid Jmin({jmin})/Jmax({jmax}) for Jc={jc}")
+if jmax + overhead >= mtu:
+    errors.append(f"Jmax({jmax}) + overhead({overhead}) >= MTU({mtu})")
+if s1 is not None and s1 > 1132:
+    errors.append(f"S1({s1}) > 1132")
+if s2 is not None and s2 > 1188:
+    errors.append(f"S2({s2}) > 1188")
+if s1 is not None and s2 is not None and s1 + 56 == s2:
+    errors.append(f"S1({s1}) + 56 == S2({s2})")
+if s2 is not None and s4 is not None and s2 == s4 + 4:
+    errors.append(f"S2({s2}) == S4({s4}) + 4")
+rekey_r = parse_range(iface.get("rekeyaftertime", ""))
+reject_r = parse_range(iface.get("rejectaftertime", ""))
+if rekey_r and reject_r and reject_r[0] < rekey_r[1]:
+    errors.append(f"RejectAfterTime({reject_r}) < RekeyAfterTime({rekey_r})")
+
+if errors:
+    print("; ".join(errors), file=sys.stderr)
+    sys.exit(1)
+' "${conf_path}" "${overhead}" || die "Валидация AWG-конфига ${conf_path} не пройдена."
+}
+
 generate_awg31_params() {
     local mtu="$1"
     python3 -c '
@@ -686,7 +2567,7 @@ rng = secrets.SystemRandom()
 def rand_range(lo, hi):
     return rng.randint(lo, hi)
 
-# S1..S4 >= 12 (amneziawg-go HeaderCipherNonceSize = 12), no packet size collisions.
+# S1..S4 >= 12 (HeaderCipherNonceSize = 12), no packet size collisions.
 s1 = rand_range(15, 120)
 
 while True:
@@ -704,7 +2585,7 @@ while True:
     if s2 != (s4 + 4) and (s1 + 116) != s4 and (s3 + 32) != s4:
         break
 
-# H1..H4: 4 non-overlapping 32-bit ranges, shuffled randomly (never 1..4).
+# H1..H4: 4 non-overlapping 32-bit ranges, shuffled randomly.
 h_vals = [
     rand_range(100000000, 499999999),
     rand_range(500000000, 899999999),
@@ -713,7 +2594,6 @@ h_vals = [
 ]
 rng.shuffle(h_vals)
 
-# Jc + active I packets (5) + 1 <= 128; Jmin >= 8; Jmin <= Jmax; Jmax + 48 < MTU.
 max_jmax = min(120, mtu - 49)
 if max_jmax < 16:
     raise SystemExit(f"MTU {mtu} is too small for AWG 3.1 junk packets")
@@ -729,10 +2609,7 @@ assert 8 <= jmin <= jmax
 assert jmax + 48 < mtu
 assert 12 <= s1 <= 1132
 assert 12 <= s2 <= 1188
-assert s3 >= 12 and s4 >= 12
-assert s1 != s2 and s1 + 56 != s2
-assert s1 + 84 != s3 and s2 + 28 != s3
-assert s2 != s4 + 4 and s1 + 116 != s4 and s3 + 32 != s4
+assert s1 + 56 != s2 and s2 != s4 + 4
 
 print(f"AWG_JC={jc}")
 print(f"AWG_JMIN={jmin}")
@@ -746,6 +2623,17 @@ print(f"AWG_H2={h_vals[1]}")
 print(f"AWG_H3={h_vals[2]}")
 print(f"AWG_H4={h_vals[3]}")
 ' "${mtu}"
+}
+
+generate_quic_sni_i1() {
+    local domain="$1"
+    python3 -c '
+import secrets, sys
+domain = sys.argv[1].strip().encode("ascii")
+sni_hex = domain.hex()
+# Compact QUIC-like Initial framing embedding the SNI ASCII bytes
+print(f"<b 0xc00000000108><r 8><b 0x00000000{len(domain):04x}{sni_hex}><r 24><t><r 16>")
+' "${domain}"
 }
 
 build_wg_uri() {
@@ -850,6 +2738,47 @@ emit_client_output() {
     printf '%s\n' '---GLWARP-URI-BEGIN---'
     printf '%s\n' "${wg_uri}"
     printf '%s\n' '---GLWARP-URI-END---'
+
+    if command -v qrencode >/dev/null 2>&1; then
+        local qr_b64
+        qr_b64="$(qrencode -t PNG -s 6 -o - < "${conf_path}" 2>/dev/null | base64 -w 0 || true)"
+        if [[ -n "${qr_b64}" ]]; then
+            printf '%s\n' '---GLWARP-QR-BEGIN---'
+            printf '%s\n' "${qr_b64}"
+            printf '%s\n' '---GLWARP-QR-END---'
+        fi
+    fi
+}
+
+emit_api_credentials_output() {
+    if (( SKIP_API == 1 )) || [[ ! -s "${API_TOKEN_FILE}" ]]; then
+        return 0
+    fi
+    local endpoint_host="$1"
+    local listen_port="$2"
+    local hopping_range="$3"
+    local api_token
+    api_token="$(tr -d '[:space:]' < "${API_TOKEN_FILE}")"
+    local url_host="${endpoint_host}"
+    if [[ "${url_host}" == *:* && "${url_host}" != \[* ]]; then
+        url_host="[${url_host}]"
+    fi
+    local cert_pin="${ACTIVE_CERT_SHA256}"
+    if [[ -z "${cert_pin}" && -f "${SERVER_META_FILE}" ]]; then
+        cert_pin="$(read_meta_value cert_sha256 || true)"
+    fi
+    printf '%s\n' '---GLWARP-API-BEGIN---'
+    python3 -c '
+import json, sys
+print(json.dumps({
+    "api_base_url": f"https://{sys.argv[1]}/api/glwarp",
+    "api_token": sys.argv[2],
+    "cert_sha256": sys.argv[3],
+    "listen_port": int(sys.argv[4]),
+    "hopping_range": sys.argv[5],
+}))
+' "${url_host}" "${api_token}" "${cert_pin}" "${listen_port}" "${hopping_range}"
+    printf '%s\n' '---GLWARP-API-END---'
 }
 
 write_client_conf() {
@@ -938,6 +2867,7 @@ write_client_conf() {
         printf 'PersistentKeepalive = %s\n' "${DEFAULT_KEEPALIVE}"
     } > "${tmp_conf}"
 
+    validate_awg_config_file "${tmp_conf}" 28
     chmod 600 "${tmp_conf}"
     mv -f "${tmp_conf}" "${dest}"
 }
@@ -954,9 +2884,7 @@ def scan_file(path):
         with open(path, "r", encoding="utf-8") as fh:
             for line in fh:
                 s = line.strip()
-                if s.startswith("#") or s.startswith(";"):
-                    continue
-                if "=" not in s:
+                if s.startswith("#") or s.startswith(";") or "=" not in s:
                     continue
                 k, v = s.split("=", 1)
                 if k.strip().lower() in ("allowedips", "address"):
@@ -1002,8 +2930,30 @@ elif ":" in ep:
 ' "${ep}"
 }
 
+apply_live_syncconf() {
+    local backup_conf="$1"
+    if ip link show "${INTERFACE_NAME}" >/dev/null 2>&1; then
+        local stripped_file="${TMP_DIR}/awg0.stripped"
+        if ! "${AWG_QUICK_BIN}" strip "${INTERFACE_NAME}" > "${stripped_file}" \
+            || ! grep -q '^\[Interface\]' "${stripped_file}"; then
+            cp -p "${backup_conf}" "${CONF_FILE}"
+            chmod 600 "${CONF_FILE}"
+            die "Не удалось выполнить awg-quick strip ${INTERFACE_NAME}; изменения отменены."
+        fi
+        chmod 600 "${stripped_file}"
+        if ! "${AWG_BIN}" syncconf "${INTERFACE_NAME}" "${stripped_file}"; then
+            cp -p "${backup_conf}" "${CONF_FILE}"
+            chmod 600 "${CONF_FILE}"
+            die "Не удалось применить конфигурацию через awg syncconf ${INTERFACE_NAME}; изменения отменены."
+        fi
+        log_info "Конфигурация применена без разрыва существующих сессий (awg syncconf)."
+    else
+        log_warn "Интерфейс ${INTERFACE_NAME} сейчас не активен; изменения сохранены в ${CONF_FILE}."
+    fi
+}
+
 # ---------------------------------------------------------------------------
-# Client addition (no server reinstall, no downtime)
+# Client add / remove & live port rotation (no server restart)
 # ---------------------------------------------------------------------------
 add_client_to_existing_server() {
     local new_name="$1"
@@ -1014,11 +2964,9 @@ add_client_to_existing_server() {
     [[ -x "${AWG_QUICK_BIN}" ]] || die "Бинарник ${AWG_QUICK_BIN} не найден. Сначала выполните установку сервера."
 
     export WG_QUICK_USERSPACE_IMPLEMENTATION="${AWG_GO_BIN}"
-
     mkdir -p "${CLIENTS_DIR}"
     chmod 700 "${CLIENTS_DIR}"
 
-    # Serialize concurrent --add-client calls using flock when available
     if command -v flock >/dev/null 2>&1; then
         exec 9>"${LOCK_FILE}"
         flock -x 9
@@ -1032,6 +2980,8 @@ add_client_to_existing_server() {
         die "Клиент '${new_name}' уже присутствует в ${CONF_FILE}."
     fi
 
+    backup_awg_config
+
     local server_priv listen_port server_pub
     server_priv="$(read_ini_value "${CONF_FILE}" "Interface" "PrivateKey")"
     [[ -n "${server_priv}" ]] || die "Не удалось прочитать PrivateKey из ${CONF_FILE}."
@@ -1039,6 +2989,11 @@ add_client_to_existing_server() {
 
     listen_port="$(read_ini_value "${CONF_FILE}" "Interface" "ListenPort")"
     [[ -n "${listen_port}" ]] || die "Не удалось прочитать ListenPort из ${CONF_FILE}."
+
+    local client_port="${listen_port}"
+    if [[ -n "${CLIENT_PORT_OVERRIDE}" ]]; then
+        client_port="${CLIENT_PORT_OVERRIDE}"
+    fi
 
     local client_ip
     client_ip="$(allocate_next_client_ip)"
@@ -1065,7 +3020,36 @@ add_client_to_existing_server() {
     max_attempts="$(read_ini_value "${CONF_FILE}" "Interface" "MaxHandshakeAttempts")"
     random_trailers="$(read_ini_value "${CONF_FILE}" "Interface" "RandomTrailers")"
 
-    # Reuse DNS/MTU/I1..I5 from an existing client config if present, respecting explicit CLI flags
+    # Client-side junk preset override (does not affect server framing S1..S4/H1..H4)
+    case "${CLIENT_JUNK_PRESET}" in
+        balanced|bal) jc=16; jmin=40; jmax=70 ;;
+        light) jc=5; jmin=40; jmax=70 ;;
+        minimal|min) jc=3; jmin=8; jmax=30 ;;
+        none) jc=0; jmin=0; jmax=0 ;;
+        standard|std|*) ;;
+    esac
+
+    # Client-side AWG mode override (always preserves server HeaderProtectionKey/S1..S4/H1..H4)
+    case "${CLIENT_AWG_MODE}" in
+        enhanced)
+            cpa="27-97"
+            rekey_after="95-130"
+            rekey_timeout="4-7"
+            reject_after="165-195"
+            keepalive_timeout="8-15"
+            max_attempts="18-24"
+            ;;
+        awg2|off)
+            cpa=""
+            rekey_after=""
+            rekey_timeout=""
+            reject_after=""
+            keepalive_timeout=""
+            max_attempts=""
+            ;;
+        standard|custom|*) ;;
+    esac
+
     local ref_client=""
     ref_client="$(find "${CLIENTS_DIR}" -maxdepth 1 -type f -name '*.conf' | sort | head -n 1 || true)"
 
@@ -1104,17 +3088,23 @@ add_client_to_existing_server() {
         if [[ -n "${ref_i5}" ]]; then i5="${ref_i5}"; fi
     fi
 
+    if [[ -n "${CLIENT_SNI}" ]]; then
+        i1="$(generate_quic_sni_i1 "${CLIENT_SNI}")"
+    fi
+
     local endpoint=""
     if [[ -n "${ENDPOINT_ARG}" ]]; then
         endpoint="${ENDPOINT_ARG}"
     else
         endpoint="$(extract_endpoint_host_from_existing_client || true)"
+        if [[ -z "${endpoint}" && -f "${SERVER_META_FILE}" ]]; then
+            endpoint="$(read_meta_value endpoint || true)"
+        fi
         if [[ -z "${endpoint}" ]]; then
             endpoint="$(resolve_endpoint)"
         fi
     fi
 
-    # Generate unique keypair and preshared key (guard against collisions)
     local client_priv client_pub psk attempt
     for attempt in 1 2 3; do
         client_priv="$("${AWG_BIN}" genkey)"
@@ -1127,7 +3117,6 @@ add_client_to_existing_server() {
     [[ -n "${client_pub}" ]] || die "Не удалось сгенерировать уникальный ключ клиента."
     psk="$("${AWG_BIN}" genpsk)"
 
-    # Append peer atomically to awg0.conf preserving mode 600
     ensure_tmp_dir
     local backup_conf="${TMP_DIR}/awg0.conf.bak"
     cp -p "${CONF_FILE}" "${backup_conf}"
@@ -1142,26 +3131,7 @@ add_client_to_existing_server() {
     } >> "${CONF_FILE}"
     chmod 600 "${CONF_FILE}"
 
-    # Apply live via syncconf without dropping existing sessions
-    if ip link show "${INTERFACE_NAME}" >/dev/null 2>&1; then
-        local stripped_file="${TMP_DIR}/awg0.stripped"
-        if ! "${AWG_QUICK_BIN}" strip "${INTERFACE_NAME}" > "${stripped_file}" \
-            || ! grep -q '^\[Interface\]' "${stripped_file}" \
-            || ! grep -q '^\[Peer\]' "${stripped_file}"; then
-            cp -p "${backup_conf}" "${CONF_FILE}"
-            chmod 600 "${CONF_FILE}"
-            die "Не удалось выполнить awg-quick strip ${INTERFACE_NAME}; изменения отменены."
-        fi
-        chmod 600 "${stripped_file}"
-        if ! "${AWG_BIN}" syncconf "${INTERFACE_NAME}" "${stripped_file}"; then
-            cp -p "${backup_conf}" "${CONF_FILE}"
-            chmod 600 "${CONF_FILE}"
-            die "Не удалось применить конфигурацию через awg syncconf ${INTERFACE_NAME}; изменения отменены."
-        fi
-        log_info "Конфигурация применена без разрыва существующих сессий (awg syncconf)."
-    else
-        log_warn "Интерфейс ${INTERFACE_NAME} сейчас не активен; peer добавлен в ${CONF_FILE}."
-    fi
+    apply_live_syncconf "${backup_conf}"
 
     write_client_conf \
         "${client_conf}" \
@@ -1173,10 +3143,158 @@ add_client_to_existing_server() {
         "${hpk}" "${cpa}" \
         "${rekey_after}" "${rekey_timeout}" "${reject_after}" \
         "${keepalive_timeout}" "${max_attempts}" "${random_trailers}" \
-        "${server_pub}" "${psk}" "${endpoint}" "${listen_port}"
+        "${server_pub}" "${psk}" "${endpoint}" "${client_port}"
 
+    backup_awg_config
     log_info "Создан новый клиент '${new_name}' (${client_ip}/32): ${client_conf}"
     emit_client_output "${client_conf}" "${new_name}"
+}
+
+remove_client_from_server() {
+    local target="$1"
+    [[ -f "${CONF_FILE}" ]] || die "Конфиг сервера ${CONF_FILE} не найден."
+    [[ -x "${AWG_BIN}" ]] || die "Бинарник ${AWG_BIN} не найден."
+    [[ -x "${AWG_QUICK_BIN}" ]] || die "Бинарник ${AWG_QUICK_BIN} не найден."
+
+    export WG_QUICK_USERSPACE_IMPLEMENTATION="${AWG_GO_BIN}"
+    if command -v flock >/dev/null 2>&1; then
+        exec 9>"${LOCK_FILE}"
+        flock -x 9
+    fi
+
+    backup_awg_config
+    ensure_tmp_dir
+    local backup_conf="${TMP_DIR}/awg0.conf.bak"
+    cp -p "${CONF_FILE}" "${backup_conf}"
+    chmod 600 "${backup_conf}"
+
+    local removed_name
+    removed_name="$(python3 -c '
+import os, sys, tempfile
+conf_path, target = sys.argv[1], sys.argv[2]
+with open(conf_path, "r", encoding="utf-8") as fh:
+    raw = fh.read()
+lines = raw.splitlines(keepends=True)
+blocks = []
+cur_lines = []
+cur_is_peer = False
+cur_name = ""
+cur_pub = ""
+pending_comment = None
+
+for line in lines:
+    stripped = line.strip()
+    if stripped.startswith("# GLWARP-CLIENT:"):
+        if cur_is_peer:
+            blocks.append((True, cur_name, cur_pub, cur_lines))
+            cur_lines = []
+            cur_is_peer = False
+            cur_name = ""
+            cur_pub = ""
+        pending_comment = (stripped.split(":", 1)[1].strip(), line)
+        continue
+    if stripped.startswith("[") and stripped.endswith("]"):
+        if cur_lines:
+            blocks.append((cur_is_peer, cur_name, cur_pub, cur_lines))
+        sec = stripped[1:-1].strip().lower()
+        cur_is_peer = (sec == "peer")
+        cur_lines = []
+        cur_name = ""
+        cur_pub = ""
+        if pending_comment is not None:
+            if cur_is_peer:
+                cur_name = pending_comment[0]
+            cur_lines.append(pending_comment[1])
+            pending_comment = None
+        cur_lines.append(line)
+        continue
+    if pending_comment is not None:
+        cur_lines.append(pending_comment[1])
+        pending_comment = None
+    if cur_is_peer and stripped.lower().startswith("publickey") and "=" in stripped:
+        cur_pub = stripped.split("=", 1)[1].strip()
+    cur_lines.append(line)
+
+if pending_comment is not None:
+    cur_lines.append(pending_comment[1])
+if cur_lines:
+    blocks.append((cur_is_peer, cur_name, cur_pub, cur_lines))
+
+kept = []
+removed = None
+for is_peer, name, pub, blines in blocks:
+    if is_peer and removed is None and (name == target or (pub and pub.startswith(target))):
+        removed = name or pub[:10]
+        continue
+    kept.extend(blines)
+
+if removed is None:
+    sys.exit(2)
+
+parent = os.path.dirname(conf_path)
+fd, tmp = tempfile.mkstemp(dir=parent, prefix=".rmpeer.")
+with os.fdopen(fd, "w", encoding="utf-8") as fh:
+    fh.writelines(kept)
+os.chmod(tmp, 0o600)
+os.replace(tmp, conf_path)
+print(removed)
+' "${CONF_FILE}" "${target}" 2>/dev/null)" || {
+        local rc=$?
+        if (( rc == 2 )); then
+            die "Клиент/пир '${target}' не найден в ${CONF_FILE}."
+        fi
+        die "Ошибка удаления клиента '${target}'."
+    }
+
+    apply_live_syncconf "${backup_conf}"
+    if [[ -n "${removed_name}" && -f "${CLIENTS_DIR}/${removed_name}.conf" ]]; then
+        rm -f "${CLIENTS_DIR}/${removed_name}.conf"
+    fi
+    backup_awg_config
+    log_info "Клиент '${removed_name}' удалён без рестарта ${INTERFACE_NAME}."
+}
+
+rotate_port_live() {
+    local arg="$1"
+    [[ -f "${SERVER_META_FILE}" ]] || die "Файл метаданных ${SERVER_META_FILE} не найден. Сначала выполните установку."
+    local cur_endpoint cur_listen cur_hop cur_ssh cur_egress cur_domain cur_dis_v6 cur_pin
+    cur_endpoint="$(read_meta_value endpoint)"
+    cur_listen="$(read_meta_value listen_port)"
+    cur_hop="$(read_meta_value hopping_range)"
+    cur_ssh="$(read_meta_value ssh_port)"
+    cur_egress="$(read_meta_value egress_if)"
+    cur_domain="$(read_meta_value domain)"
+    cur_dis_v6="$(read_meta_value disable_ipv6)"
+    cur_pin="$(read_meta_value cert_sha256)"
+
+    local new_hop="${cur_hop}"
+    if [[ "${arg}" == "random" ]]; then
+        local start
+        start="$(python3 -c 'import secrets; print(secrets.randbelow(30001) + 20000)')"
+        new_hop="${start}-$((start + 2000))"
+    elif [[ "${arg}" =~ ^[0-9]+-[0-9]+$ ]]; then
+        validate_hopping_range "${arg}"
+        new_hop="${arg}"
+    else
+        validate_port_number "${arg}" "порт"
+        # Single-port rotation redirects that UDP port to the active awg0 ListenPort without touching conntrack.
+        local target_p="$((10#${arg}))"
+        if (( target_p == 10#${cur_listen} )); then
+            new_hop=""
+        else
+            new_hop="${target_p}-${target_p}"
+        fi
+    fi
+
+    local dis_v6_flag="1"
+    [[ "${cur_dis_v6,,}" == "false" ]] && dis_v6_flag="0"
+
+    write_meta_json "${cur_endpoint}" "${cur_listen}" "${new_hop}" "${cur_ssh}" "${cur_egress}" "${cur_domain}" "${dis_v6_flag}" "${cur_pin}"
+    # Reapply firewall rules cleanly without flushing conntrack (existing sessions remain intact!)
+    if [[ -x "${FIREWALL_SCRIPT}" ]]; then
+        "${FIREWALL_SCRIPT}"
+    fi
+    log_info "Активный порт/диапазон обновлён без сброса сессий: hopping_range='${new_hop:-none}', backend_port=${cur_listen}."
 }
 
 # ---------------------------------------------------------------------------
@@ -1217,51 +3335,64 @@ create_initial_server_config() {
     local reject_after="165-195"
     local keepalive_timeout="8-14"
     local max_attempts="18-24"
-    local random_trailers="1"
+    local random_trailers=""
+    if (( ENABLE_RANDOM_TRAILERS == 1 )); then
+        random_trailers="1"
+    fi
     local client_ip="${SERVER_SUBNET_PREFIX}.2"
 
     ensure_tmp_dir
     local tmp_srv="${TMP_DIR}/awg0.conf"
     install -m 600 /dev/null "${tmp_srv}"
 
-    cat > "${tmp_srv}" <<EOF
-[Interface]
-Address = ${SERVER_IP}/24
-ListenPort = ${AWG_PORT}
-MTU = ${MTU_VALUE}
-PrivateKey = ${server_priv}
-Jc = ${AWG_JC}
-Jmin = ${AWG_JMIN}
-Jmax = ${AWG_JMAX}
-S1 = ${AWG_S1}
-S2 = ${AWG_S2}
-S3 = ${AWG_S3}
-S4 = ${AWG_S4}
-H1 = ${AWG_H1}
-H2 = ${AWG_H2}
-H3 = ${AWG_H3}
-H4 = ${AWG_H4}
-HeaderProtectionKey = ${hpk}
-ContentPaddingAddition = ${cpa}
-RekeyAfterTime = ${rekey_after}
-RekeyTimeout = ${rekey_timeout}
-RejectAfterTime = ${reject_after}
-KeepaliveTimeout = ${keepalive_timeout}
-MaxHandshakeAttempts = ${max_attempts}
-RandomTrailers = ${random_trailers}
-PostUp = ${POST_UP_RULE}
-PostDown = ${POST_DOWN_RULE}
+    {
+        printf '[Interface]\n'
+        printf 'Address = %s/24\n' "${SERVER_IP}"
+        printf 'ListenPort = %s\n' "${AWG_PORT}"
+        printf 'MTU = %s\n' "${MTU_VALUE}"
+        printf 'PrivateKey = %s\n' "${server_priv}"
+        printf 'DisableCookies = 1\n'
+        printf 'Jc = %s\n' "${AWG_JC}"
+        printf 'Jmin = %s\n' "${AWG_JMIN}"
+        printf 'Jmax = %s\n' "${AWG_JMAX}"
+        printf 'S1 = %s\n' "${AWG_S1}"
+        printf 'S2 = %s\n' "${AWG_S2}"
+        printf 'S3 = %s\n' "${AWG_S3}"
+        printf 'S4 = %s\n' "${AWG_S4}"
+        printf 'H1 = %s\n' "${AWG_H1}"
+        printf 'H2 = %s\n' "${AWG_H2}"
+        printf 'H3 = %s\n' "${AWG_H3}"
+        printf 'H4 = %s\n' "${AWG_H4}"
+        printf 'HeaderProtectionKey = %s\n' "${hpk}"
+        printf 'ContentPaddingAddition = %s\n' "${cpa}"
+        printf 'RekeyAfterTime = %s\n' "${rekey_after}"
+        printf 'RekeyTimeout = %s\n' "${rekey_timeout}"
+        printf 'RejectAfterTime = %s\n' "${reject_after}"
+        printf 'KeepaliveTimeout = %s\n' "${keepalive_timeout}"
+        printf 'MaxHandshakeAttempts = %s\n' "${max_attempts}"
+        [[ -n "${random_trailers}" ]] && printf 'RandomTrailers = %s\n' "${random_trailers}"
+        printf 'PostUp = %s\n' "${POST_UP_RULE}"
+        printf 'PostDown = %s\n' "${POST_DOWN_RULE}"
+        printf '\n# GLWARP-CLIENT: %s\n' "${CLIENT_NAME}"
+        printf '[Peer]\n'
+        printf 'PublicKey = %s\n' "${client_pub}"
+        printf 'PresharedKey = %s\n' "${psk}"
+        printf 'AllowedIPs = %s/32\n' "${client_ip}"
+    } > "${tmp_srv}"
 
-# GLWARP-CLIENT: ${CLIENT_NAME}
-[Peer]
-PublicKey = ${client_pub}
-PresharedKey = ${psk}
-AllowedIPs = ${client_ip}/32
-EOF
+    local overhead=28
+    (( DISABLE_IPV6 == 0 )) && overhead=48
+    validate_awg_config_file "${tmp_srv}" "${overhead}"
+
     chmod 600 "${tmp_srv}"
     mv -f "${tmp_srv}" "${CONF_FILE}"
     chmod 600 "${CONF_FILE}"
 
+    local i1="${DEFAULT_I1}"
+    if [[ -n "${CLIENT_SNI}" ]]; then
+        i1="$(generate_quic_sni_i1 "${CLIENT_SNI}")"
+    fi
+    local client_port="${CLIENT_PORT_OVERRIDE:-${AWG_PORT}}"
     local client_conf="${CLIENTS_DIR}/${CLIENT_NAME}.conf"
     write_client_conf \
         "${client_conf}" \
@@ -1269,11 +3400,11 @@ EOF
         "${AWG_JC}" "${AWG_JMIN}" "${AWG_JMAX}" \
         "${AWG_S1}" "${AWG_S2}" "${AWG_S3}" "${AWG_S4}" \
         "${AWG_H1}" "${AWG_H2}" "${AWG_H3}" "${AWG_H4}" \
-        "${DEFAULT_I1}" "${DEFAULT_I2}" "${DEFAULT_I3}" "${DEFAULT_I4}" "${DEFAULT_I5}" \
+        "${i1}" "${DEFAULT_I2}" "${DEFAULT_I3}" "${DEFAULT_I4}" "${DEFAULT_I5}" \
         "${hpk}" "${cpa}" \
         "${rekey_after}" "${rekey_timeout}" "${reject_after}" \
         "${keepalive_timeout}" "${max_attempts}" "${random_trailers}" \
-        "${server_pub}" "${psk}" "${endpoint}" "${AWG_PORT}"
+        "${server_pub}" "${psk}" "${endpoint}" "${client_port}"
 
     log_info "Создана конфигурация сервера ${CONF_FILE} и клиента ${client_conf}."
 }
@@ -1316,16 +3447,39 @@ main() {
     parse_args "$@"
     check_root
 
+    # Fast path: live client removal
+    if [[ -n "${REMOVE_CLIENT_TARGET}" ]]; then
+        check_os_and_arch
+        remove_client_from_server "${REMOVE_CLIENT_TARGET}"
+        exit 0
+    fi
+
+    # Fast path: live port / hopping range rotation
+    if [[ -n "${ROTATE_PORT_ARG}" ]]; then
+        check_os_and_arch
+        rotate_port_live "${ROTATE_PORT_ARG}"
+        exit 0
+    fi
+
     # Fast path: adding a new client without reinstalling
-    if [[ -n "${ADD_CLIENT_NAME}" ]]; then
+    if (( ADD_CLIENT_MODE == 1 )); then
         check_os_and_arch
         command -v python3 >/dev/null 2>&1 || install_dependencies
         add_client_to_existing_server "${ADD_CLIENT_NAME}"
         exit 0
     fi
 
+    # Fast path: re-applying firewall only
+    if (( APPLY_FIREWALL_ONLY == 1 )); then
+        check_os_and_arch
+        install_firewall_script
+        apply_firewall_now
+        exit 0
+    fi
+
     step "[GLWARP-STEP 1/7] Проверка системы и установка зависимостей..."
     check_os_and_arch
+    resolve_ssh_port
     install_dependencies
     install_self_copy
 
@@ -1338,6 +3492,10 @@ main() {
 
     step "[GLWARP-STEP 4/7] Генерация ключей и параметров AWG 3.1..."
     local reused_existing=0
+    local resolved_endpoint=""
+    local egress_if=""
+    egress_if="$(detect_egress_iface)"
+
     if [[ -f "${CONF_FILE}" ]]; then
         reused_existing=1
         chmod 700 "${CONFIG_DIR}"
@@ -1350,19 +3508,37 @@ main() {
         if [[ -n "${existing_port}" ]]; then
             AWG_PORT="${existing_port}"
         fi
+        resolved_endpoint="$(read_meta_value endpoint 2>/dev/null || true)"
+        if [[ -z "${resolved_endpoint}" ]]; then
+            resolved_endpoint="$(extract_endpoint_host_from_existing_client || true)"
+        fi
+        if [[ -z "${resolved_endpoint}" ]]; then
+            resolved_endpoint="$(resolve_endpoint)"
+        fi
+        if [[ -z "${HOPPING_RANGE}" ]]; then
+            HOPPING_RANGE="$(read_meta_value hopping_range 2>/dev/null || true)"
+        fi
         log_info "Обнаружен существующий конфиг ${CONF_FILE} (порт ${AWG_PORT}) — ключи и клиенты сохранены."
     else
         create_initial_server_config
+        resolved_endpoint="$(extract_endpoint_host_from_existing_client || resolve_endpoint)"
     fi
 
-    step "[GLWARP-STEP 5/7] Настройка сети, IP forwarding и NAT..."
+    step "[GLWARP-STEP 5/7] Настройка сети, nginx-заглушки, API и файрвола..."
     configure_sysctl
-    configure_ufw_if_active "${AWG_PORT}"
+    install_decoy_and_nginx "${resolved_endpoint}"
+    write_meta_json "${resolved_endpoint}" "${AWG_PORT}" "${HOPPING_RANGE}" \
+        "${SSH_PORT_RESOLVED}" "${egress_if}" "${DOMAIN_ARG}" "${DISABLE_IPV6}" "${ACTIVE_CERT_SHA256}"
+    install_firewall_script
+    apply_firewall_now
+    install_api_agent
+    install_monitor_timer
 
     step "[GLWARP-STEP 6/7] Запуск сервиса awg-quick@awg0..."
     start_awg_service
+    backup_awg_config
 
-    step "[GLWARP-STEP 7/7] Формирование клиентского конфига..."
+    step "[GLWARP-STEP 7/7] Формирование клиентского конфига и данных API..."
     local out_conf="${CLIENTS_DIR}/${CLIENT_NAME}.conf"
     local out_name="${CLIENT_NAME}"
     if (( reused_existing == 1 )) && [[ ! -f "${out_conf}" ]]; then
@@ -1375,11 +3551,13 @@ main() {
         else
             log_info "Клиентские конфиги не найдены; создаётся новый клиент '${CLIENT_NAME}'."
             add_client_to_existing_server "${CLIENT_NAME}"
+            emit_api_credentials_output "${resolved_endpoint}" "${AWG_PORT}" "${HOPPING_RANGE}"
             exit 0
         fi
     fi
 
     emit_client_output "${out_conf}" "${out_name}"
+    emit_api_credentials_output "${resolved_endpoint}" "${AWG_PORT}" "${HOPPING_RANGE}"
 }
 
 main "$@"

@@ -43,6 +43,7 @@ import androidx.compose.ui.unit.dp
 import com.glwarp.app.BuildConfig
 import com.glwarp.app.model.AppRoute
 import com.glwarp.app.model.GeneratedConfig
+import com.glwarp.app.model.GeneratorTarget
 import com.glwarp.app.model.VpnConnectionState
 import com.glwarp.app.model.VpnProvider
 import com.glwarp.app.ui.components.ConfigResultSheet
@@ -50,6 +51,7 @@ import com.glwarp.app.ui.components.HelpBottomSheet
 import com.glwarp.app.ui.components.HelpTopic
 import com.glwarp.app.ui.components.ImportConfigSheet
 import com.glwarp.app.ui.components.ProjectsBottomSheet
+import com.glwarp.app.ui.components.SelfHostedServerBottomSheet
 import com.glwarp.app.ui.components.TopBarLogPill
 import com.glwarp.app.ui.components.VpnLogBottomSheet
 import com.glwarp.app.ui.screens.AppSplitTunnelScreen
@@ -67,6 +69,7 @@ import com.glwarp.app.viewmodel.GlwarpViewModel
 import com.glwarp.app.viewmodel.UiEvent
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import java.util.UUID
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -95,6 +98,7 @@ fun GlwarpApp(
     var showProjectsSheet by remember { mutableStateOf(false) }
     var showDiagnosticsSheet by remember { mutableStateOf(false) }
     var showLogSheet by remember { mutableStateOf(false) }
+    var showSelfHostedSheet by remember { mutableStateOf(false) }
 
     val diagnosticReport by viewModel.diagnosticReport.collectAsState()
     val installedApps by viewModel.installedApps.collectAsState()
@@ -103,6 +107,7 @@ fun GlwarpApp(
     val tunerState by viewModel.tunerState.collectAsState()
     val warpScannerState by viewModel.warpScannerState.collectAsState()
     val vpsDeployState by viewModel.vpsDeployState.collectAsState()
+    val selfHostedServerState by viewModel.selfHostedServerState.collectAsState()
     val configHealth by viewModel.configHealth.collectAsState()
     val updateCheckState by viewModel.updateCheckState.collectAsState()
     val updateInstallState by viewModel.updateInstallState.collectAsState()
@@ -224,6 +229,21 @@ fun GlwarpApp(
     }
 
     val selectedAwgConfig = uiState.selectedAwgConfig
+    val isOnConnectWithSelfHosted = uiState.currentRoute == AppRoute.CONNECT &&
+        (selectedAwgConfig?.provider ?: uiState.settings.provider) == VpnProvider.SELF_HOSTED
+
+    LaunchedEffect(showSelfHostedSheet) {
+        if (showSelfHostedSheet) {
+            viewModel.onRefreshSelfHostedStatus(force = false)
+        }
+    }
+
+    LaunchedEffect(isOnConnectWithSelfHosted, selectedAwgConfig?.id, selfHostedServerState.isConfigured) {
+        if (isOnConnectWithSelfHosted && selfHostedServerState.isConfigured) {
+            viewModel.onRefreshSelfHostedStatus(force = false)
+        }
+    }
+
     val isVpnConnected = uiState.vpnStatus.state == VpnConnectionState.CONNECTED
     val isVpnTransitioning = uiState.vpnStatus.state == VpnConnectionState.CONNECTING ||
         uiState.vpnStatus.state == VpnConnectionState.DISCONNECTING
@@ -394,6 +414,8 @@ fun GlwarpApp(
                     viewModel.onSelectSelfHostedProvider()
                 },
                 onOpenVpsDeploy = viewModel::onOpenVpsDeploy,
+                selfHostedServerState = selfHostedServerState,
+                onOpenSelfHostedSheet = { showSelfHostedSheet = true },
                 onImportProfile = { showImportSheet = true },
                 onRunDiagnostics = viewModel::onRunDiagnostics,
                 onStartAutoRecovery = handleAutoPickPort,
@@ -455,6 +477,8 @@ fun GlwarpApp(
                     viewModel.onGenerateAndConnectProton()
                 },
                 onOpenVpsDeploy = viewModel::onOpenVpsDeploy,
+                selfHostedServerState = selfHostedServerState,
+                onOpenSelfHostedSheet = { showSelfHostedSheet = true },
                 modifier = contentModifier
             )
 
@@ -505,6 +529,9 @@ fun GlwarpApp(
                     onCopyText("GLWARP Диагностика", txt, "Отчёт диагностики скопирован")
                 },
                 onResetSettings = viewModel::onResetSettings,
+                selfHostedServerState = selfHostedServerState,
+                onSaveSelfHostedApiConfig = viewModel::onSaveSelfHostedApiConfig,
+                onClearSelfHostedApiConfig = viewModel::onClearSelfHostedApiConfig,
                 modifier = contentModifier
             )
 
@@ -672,6 +699,44 @@ fun GlwarpApp(
                 viewModel.notifyMessage("Журнал скопирован в буфер обмена")
             },
             onDismiss = { showLogSheet = false }
+        )
+    }
+
+    if (showSelfHostedSheet) {
+        SelfHostedServerBottomSheet(
+            state = selfHostedServerState,
+            onDismiss = { showSelfHostedSheet = false },
+            onRefresh = { viewModel.onRefreshSelfHostedStatus(force = true) },
+            onSaveApiConfig = viewModel::onSaveSelfHostedApiConfig,
+            onSetMonthlyLimit = viewModel::onSetSelfHostedMonthlyLimit,
+            onCreateClient = viewModel::onCreateSelfHostedClient,
+            onClearCreatedClient = viewModel::onClearLastCreatedSelfHostedClient,
+            onImportCreatedClient = { result ->
+                showSelfHostedSheet = false
+                viewModel.onImportCreatedSelfHostedClient(result)
+            },
+            onCopyText = onCopyText,
+            onShareConf = { fileName, conf ->
+                onShareConfig(
+                    GeneratedConfig(
+                        id = "share-${UUID.randomUUID()}",
+                        fileName = fileName,
+                        content = conf,
+                        target = GeneratorTarget.IMPORTED,
+                        createdAtMillis = System.currentTimeMillis(),
+                        summary = "Свой сервер · $fileName",
+                        provider = VpnProvider.SELF_HOSTED
+                    )
+                )
+            },
+            onRenamePeer = viewModel::onRenameSelfHostedPeer,
+            onDeletePeer = viewModel::onDeleteSelfHostedPeer,
+            onRotatePort = viewModel::onRotateSelfHostedPort,
+            onOpenServerDiagnostics = {
+                showSelfHostedSheet = false
+                viewModel.navigateTo(AppRoute.DIAGNOSTICS)
+                viewModel.onRunDiagnostics()
+            }
         )
     }
 }

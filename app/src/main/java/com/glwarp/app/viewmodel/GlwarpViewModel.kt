@@ -19,6 +19,8 @@ import com.glwarp.app.core.ProtonApiClient
 import com.glwarp.app.core.ProtonSessionExpiredException
 import com.glwarp.app.core.QuicMaskGenerator
 import com.glwarp.app.core.RussianAppsCatalog
+import com.glwarp.app.core.ServerApiClient
+import com.glwarp.app.core.ServerApiException
 import com.glwarp.app.core.SettingsTunerEngine
 import com.glwarp.app.core.UpdateApkInstaller
 import com.glwarp.app.core.UpdateCheckResult
@@ -30,6 +32,7 @@ import com.glwarp.app.data.EndpointStatsRepository
 import com.glwarp.app.data.HistoryRepository
 import com.glwarp.app.data.ProtonSessionRepository
 import com.glwarp.app.data.RoscomGeoIpRepository
+import com.glwarp.app.data.SelfHostedServerRepository
 import com.glwarp.app.data.SettingsRepository
 import com.glwarp.app.model.AppBackStack
 import com.glwarp.app.model.AppRoute
@@ -56,7 +59,13 @@ import com.glwarp.app.model.ProtonDefaults
 import com.glwarp.app.model.ProtonServer
 import com.glwarp.app.model.ProtonStoredCredentials
 import com.glwarp.app.model.SavedNetworkRecipe
+import com.glwarp.app.model.SelfHostedServerConfig
+import com.glwarp.app.model.SelfHostedServerStore
+import com.glwarp.app.model.SelfHostedServerUiState
+import com.glwarp.app.model.ServerCreateClientRequest
+import com.glwarp.app.model.ServerCreatedClientResult
 import com.glwarp.app.model.ServerOption
+import com.glwarp.app.model.ServerStatusSnapshot
 import com.glwarp.app.model.SettingsSection
 import com.glwarp.app.model.SplitTunnelSite
 import com.glwarp.app.model.TunerGoal
@@ -85,6 +94,7 @@ import com.glwarp.app.model.extractEndpoint
 import com.glwarp.app.model.resolveSniDomain
 import com.glwarp.app.vpn.AwgConfigSanitizer
 import com.glwarp.app.vpn.GlwarpVpnManager
+import com.glwarp.app.vpn.VpnLogStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -175,7 +185,9 @@ class GlwarpViewModel(
     private val protonApiClient: ProtonApiClient,
     private val githubUpdateClient: GitHubUpdateClient = GitHubUpdateClient(
         currentVersionName = BuildConfig.VERSION_NAME
-    )
+    ),
+    private val selfHostedServerStore: SelfHostedServerStore = SelfHostedServerRepository(appContext),
+    private val serverApiClient: ServerApiClient = ServerApiClient()
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(
@@ -225,6 +237,13 @@ class GlwarpViewModel(
     private val warpEndpointScanner = WarpEndpointScanner()
     private val vpsDeployEngine = VpsDeployEngine(appContext)
     val vpsDeployState: StateFlow<VpsDeployUiState> = vpsDeployEngine.state
+    private val _selfHostedServerState = MutableStateFlow(
+        buildSelfHostedUiState(
+            cfg = selfHostedServerStore.currentConfig(),
+            status = selfHostedServerStore.currentCachedStatus()
+        )
+    )
+    val selfHostedServerState: StateFlow<SelfHostedServerUiState> = _selfHostedServerState.asStateFlow()
     private val geoIpRepo = RoscomGeoIpRepository.getInstance(appContext)
     val geoIpState: StateFlow<GeoIpUiState> = geoIpRepo.state
     private val _diagnosticReport = MutableStateFlow(DiagnosticReport())
@@ -296,6 +315,9 @@ class GlwarpViewModel(
     private var lastProtonConfigId: String? = null
     private var lastSelfHostedConfigId: String? = null
     private var vpsDeployJob: Job? = null
+    private var selfHostedRefreshJob: Job? = null
+    private var selfHostedMutationJob: Job? = null
+    private var lastSelfHostedRefreshAttemptMillis: Long = 0L
 
     init {
         viewModelScope.launch {
@@ -2851,11 +2873,363 @@ class GlwarpViewModel(
         }
     }
 
+    private fun buildSelfHostedUiState(
+        cfg: SelfHostedServerConfig,
+        status: ServerStatusSnapshot?,
+        isLoading: Boolean = false,
+        isMutating: Boolean = false,
+        errorMessage: String? = null,
+        lastCreatedClient: ServerCreatedClientResult? = null
+    ): SelfHostedServerUiState = SelfHostedServerUiState(
+        isConfigured = cfg.isConfigured,
+        apiBaseUrl = cfg.apiBaseUrl,
+        hasToken = cfg.apiToken.isNotBlank(),
+        certSha256Pin = cfg.certSha256Pin,
+        monthlyLimitGb = cfg.monthlyLimitGb,
+        status = status,
+        isLoading = isLoading,
+        isMutating = isMutating,
+        errorMessage = errorMessage,
+        lastCreatedClient = lastCreatedClient
+    )
+
+    fun onRefreshSelfHostedStatus(force: Boolean = false) {
+        val cfg = selfHostedServerStore.currentConfig()
+        if (!cfg.isConfigured) {
+            selfHostedRefreshJob?.cancel()
+            selfHostedRefreshJob = null
+            _selfHostedServerState.update { current ->
+                buildSelfHostedUiState(
+                    cfg = cfg,
+                    status = selfHostedServerStore.currentCachedStatus(),
+                    isLoading = false,
+                    isMutating = current.isMutating,
+                    errorMessage = null,
+                    lastCreatedClient = current.lastCreatedClient
+                )
+            }
+            return
+        }
+
+        val now = System.currentTimeMillis()
+        val current = _selfHostedServerState.value
+        if (!force) {
+            if (selfHostedRefreshJob?.isActive == true) return
+            if (lastSelfHostedRefreshAttemptMillis > 0L &&
+                now - lastSelfHostedRefreshAttemptMillis < SELF_HOSTED_REFRESH_DEBOUNCE_MS
+            ) {
+                return
+            }
+            val cached = current.status
+            if (cached != null &&
+                cached.fetchedAtMillis > 0L &&
+                now - cached.fetchedAtMillis < SELF_HOSTED_CACHE_FRESH_MS &&
+                current.errorMessage == null
+            ) {
+                return
+            }
+        }
+
+        lastSelfHostedRefreshAttemptMillis = now
+        selfHostedRefreshJob?.cancel()
+        _selfHostedServerState.update { state ->
+            buildSelfHostedUiState(
+                cfg = cfg,
+                status = state.status,
+                isLoading = true,
+                isMutating = state.isMutating,
+                errorMessage = state.errorMessage,
+                lastCreatedClient = state.lastCreatedClient
+            )
+        }
+
+        selfHostedRefreshJob = viewModelScope.launch {
+            try {
+                serverApiClient.fetchStatus(cfg, nowMillis = System.currentTimeMillis())
+                    .onSuccess { snapshot ->
+                        selfHostedServerStore.saveCachedStatus(snapshot)
+                        val latestCfg = selfHostedServerStore.currentConfig()
+                        _selfHostedServerState.update { state ->
+                            buildSelfHostedUiState(
+                                cfg = latestCfg,
+                                status = snapshot,
+                                isLoading = false,
+                                isMutating = state.isMutating,
+                                errorMessage = null,
+                                lastCreatedClient = state.lastCreatedClient
+                            )
+                        }
+                    }
+                    .onFailure { err ->
+                        if (err is CancellationException) throw err
+                        val latestCfg = selfHostedServerStore.currentConfig()
+                        _selfHostedServerState.update { state ->
+                            buildSelfHostedUiState(
+                                cfg = latestCfg,
+                                status = state.status,
+                                isLoading = false,
+                                isMutating = state.isMutating,
+                                errorMessage = err.message ?: "Не удалось получить статус сервера.",
+                                lastCreatedClient = state.lastCreatedClient
+                            )
+                        }
+                    }
+            } catch (e: CancellationException) {
+                throw e
+            } finally {
+                selfHostedRefreshJob = null
+            }
+        }
+    }
+
+    fun onSaveSelfHostedApiConfig(
+        apiBaseUrl: String,
+        apiToken: String,
+        certSha256Pin: String
+    ) {
+        val normalizedUrl = try {
+            ServerApiClient.normalizeApiBaseUrl(apiBaseUrl)
+        } catch (e: ServerApiException) {
+            notifyMessage(e.message ?: "Некорректный адрес API сервера.", isError = true)
+            return
+        }
+
+        val existing = selfHostedServerStore.currentConfig()
+        val effectiveToken = apiToken.trim().ifBlank { existing.apiToken }
+        if (effectiveToken.isBlank()) {
+            notifyMessage("Введите токен API.", isError = true)
+            return
+        }
+
+        val normalizedPin = ServerApiClient.normalizeCertSha256(certSha256Pin)
+        if (normalizedPin.isNotEmpty() && !SELF_HOSTED_HEX_64_REGEX.matches(normalizedPin)) {
+            notifyMessage(
+                "Некорректный отпечаток TLS-сертификата (нужно 64 hex-символа).",
+                isError = true
+            )
+            return
+        }
+
+        selfHostedServerStore.updateConfig { current ->
+            current.copy(
+                apiBaseUrl = normalizedUrl,
+                apiToken = effectiveToken,
+                certSha256Pin = normalizedPin
+            )
+        }
+        val savedCfg = selfHostedServerStore.currentConfig()
+        _selfHostedServerState.update { state ->
+            buildSelfHostedUiState(
+                cfg = savedCfg,
+                status = state.status,
+                isLoading = state.isLoading,
+                isMutating = state.isMutating,
+                errorMessage = null,
+                lastCreatedClient = state.lastCreatedClient
+            )
+        }
+        notifyMessage("Настройки API сервера сохранены")
+        onRefreshSelfHostedStatus(force = true)
+    }
+
+    fun onClearSelfHostedApiConfig() {
+        selfHostedRefreshJob?.cancel()
+        selfHostedRefreshJob = null
+        selfHostedMutationJob?.cancel()
+        selfHostedMutationJob = null
+        lastSelfHostedRefreshAttemptMillis = 0L
+        selfHostedServerStore.updateConfig { SelfHostedServerConfig() }
+        selfHostedServerStore.saveCachedStatus(null)
+        _selfHostedServerState.value = buildSelfHostedUiState(
+            cfg = selfHostedServerStore.currentConfig(),
+            status = null
+        )
+        notifyMessage("Настройки API сервера очищены")
+    }
+
+    fun onSetSelfHostedMonthlyLimit(limitGb: Int?) {
+        val normalized = limitGb?.takeIf { it > 0 }
+        selfHostedServerStore.updateConfig { it.copy(monthlyLimitGb = normalized) }
+        _selfHostedServerState.update { it.copy(monthlyLimitGb = normalized) }
+    }
+
+    fun onCreateSelfHostedClient(request: ServerCreateClientRequest) {
+        val cfg = selfHostedServerStore.currentConfig()
+        if (!cfg.isConfigured) {
+            notifyMessage("Сначала настройте API своего сервера.", isError = true)
+            return
+        }
+        if (selfHostedMutationJob?.isActive == true) return
+        _selfHostedServerState.update { it.copy(isMutating = true, errorMessage = null) }
+        selfHostedMutationJob = viewModelScope.launch {
+            try {
+                serverApiClient.createClient(cfg, request)
+                    .onSuccess { result ->
+                        _selfHostedServerState.update {
+                            it.copy(
+                                isMutating = false,
+                                lastCreatedClient = result,
+                                errorMessage = null
+                            )
+                        }
+                        notifyMessage("Устройство «${result.name}» создано")
+                        onRefreshSelfHostedStatus(force = true)
+                    }
+                    .onFailure { err ->
+                        if (err is CancellationException) throw err
+                        val msg = err.message ?: "Не удалось создать устройство."
+                        _selfHostedServerState.update { it.copy(isMutating = false, errorMessage = msg) }
+                        notifyMessage(msg, isError = true)
+                    }
+            } catch (e: CancellationException) {
+                throw e
+            } finally {
+                selfHostedMutationJob = null
+            }
+        }
+    }
+
+    fun onClearLastCreatedSelfHostedClient() {
+        _selfHostedServerState.update { it.copy(lastCreatedClient = null) }
+    }
+
+    fun onImportCreatedSelfHostedClient(result: ServerCreatedClientResult) {
+        val safeName = result.name.trim().ifBlank { "client" }
+        onImportConfig(
+            rawInput = result.conf,
+            preferredFileName = "$safeName.conf",
+            providerOverride = VpnProvider.SELF_HOSTED
+        )
+    }
+
+    fun onRenameSelfHostedPeer(peerId: String, newName: String) {
+        val cfg = selfHostedServerStore.currentConfig()
+        if (!cfg.isConfigured) {
+            notifyMessage("Сначала настройте API своего сервера.", isError = true)
+            return
+        }
+        if (selfHostedMutationJob?.isActive == true) return
+        _selfHostedServerState.update { it.copy(isMutating = true, errorMessage = null) }
+        selfHostedMutationJob = viewModelScope.launch {
+            try {
+                serverApiClient.renameClient(cfg, peerId, newName)
+                    .onSuccess {
+                        _selfHostedServerState.update { it.copy(isMutating = false, errorMessage = null) }
+                        notifyMessage("Пир переименован")
+                        onRefreshSelfHostedStatus(force = true)
+                    }
+                    .onFailure { err ->
+                        if (err is CancellationException) throw err
+                        val msg = err.message ?: "Не удалось переименовать пир."
+                        _selfHostedServerState.update { it.copy(isMutating = false, errorMessage = msg) }
+                        notifyMessage(msg, isError = true)
+                    }
+            } catch (e: CancellationException) {
+                throw e
+            } finally {
+                selfHostedMutationJob = null
+            }
+        }
+    }
+
+    fun onDeleteSelfHostedPeer(peerId: String) {
+        val cfg = selfHostedServerStore.currentConfig()
+        if (!cfg.isConfigured) {
+            notifyMessage("Сначала настройте API своего сервера.", isError = true)
+            return
+        }
+        if (selfHostedMutationJob?.isActive == true) return
+        _selfHostedServerState.update { it.copy(isMutating = true, errorMessage = null) }
+        selfHostedMutationJob = viewModelScope.launch {
+            try {
+                serverApiClient.deleteClient(cfg, peerId)
+                    .onSuccess {
+                        _selfHostedServerState.update { it.copy(isMutating = false, errorMessage = null) }
+                        notifyMessage("Пир удалён")
+                        onRefreshSelfHostedStatus(force = true)
+                    }
+                    .onFailure { err ->
+                        if (err is CancellationException) throw err
+                        val msg = err.message ?: "Не удалось удалить пир."
+                        _selfHostedServerState.update { it.copy(isMutating = false, errorMessage = msg) }
+                        notifyMessage(msg, isError = true)
+                    }
+            } catch (e: CancellationException) {
+                throw e
+            } finally {
+                selfHostedMutationJob = null
+            }
+        }
+    }
+
+    fun onRotateSelfHostedPort(port: Int?, hoppingRange: String?, random: Boolean) {
+        val cfg = selfHostedServerStore.currentConfig()
+        if (!cfg.isConfigured) {
+            notifyMessage("Сначала настройте API своего сервера.", isError = true)
+            return
+        }
+        if (selfHostedMutationJob?.isActive == true) return
+        _selfHostedServerState.update { it.copy(isMutating = true, errorMessage = null) }
+        selfHostedMutationJob = viewModelScope.launch {
+            try {
+                serverApiClient.rotatePort(
+                    config = cfg,
+                    port = port,
+                    hoppingRange = hoppingRange,
+                    random = random
+                )
+                    .onSuccess { rotateResult ->
+                        _selfHostedServerState.update { it.copy(isMutating = false, errorMessage = null) }
+                        val msg = rotateResult.message.ifBlank {
+                            if (rotateResult.hoppingRange.isNotBlank()) {
+                                "Порт обновлён: ${rotateResult.listenPort} (диапазон ${rotateResult.hoppingRange})"
+                            } else {
+                                "Порт сервера обновлён: ${rotateResult.listenPort}"
+                            }
+                        }
+                        notifyMessage(msg)
+                        onRefreshSelfHostedStatus(force = true)
+                    }
+                    .onFailure { err ->
+                        if (err is CancellationException) throw err
+                        val msg = err.message ?: "Не удалось сменить порт сервера."
+                        _selfHostedServerState.update { it.copy(isMutating = false, errorMessage = msg) }
+                        notifyMessage(msg, isError = true)
+                    }
+            } catch (e: CancellationException) {
+                throw e
+            } finally {
+                selfHostedMutationJob = null
+            }
+        }
+    }
+
     fun onStartVpsDeploy(request: VpsDeployRequest) {
         if (vpsDeployJob?.isActive == true || vpsDeployEngine.state.value.isRunning) return
         vpsDeployJob = viewModelScope.launch {
             try {
-                vpsDeployEngine.deploy(request)
+                vpsDeployEngine.deploy(
+                    request = request,
+                    onApiCredentialsExtracted = { apiConfig ->
+                        selfHostedServerStore.updateConfig { existing ->
+                            apiConfig.copy(
+                                monthlyLimitGb = apiConfig.monthlyLimitGb ?: existing.monthlyLimitGb
+                            )
+                        }
+                        val savedCfg = selfHostedServerStore.currentConfig()
+                        _selfHostedServerState.update { current ->
+                            buildSelfHostedUiState(
+                                cfg = savedCfg,
+                                status = current.status,
+                                isLoading = current.isLoading,
+                                isMutating = current.isMutating,
+                                errorMessage = null,
+                                lastCreatedClient = current.lastCreatedClient
+                            )
+                        }
+                        onRefreshSelfHostedStatus(force = true)
+                    }
+                )
                     .onSuccess { config ->
                         historyRepo.add(config)
                         lastSelfHostedConfigId = config.id
@@ -2907,6 +3281,8 @@ class GlwarpViewModel(
 
     override fun onCleared() {
         vpsDeployJob?.cancel()
+        selfHostedRefreshJob?.cancel()
+        selfHostedMutationJob?.cancel()
         super.onCleared()
     }
 
@@ -3770,8 +4146,15 @@ class GlwarpViewModel(
         }
     }
 
-    fun buildDiagnosticReportText(): String =
-        diagnosticsEngine.formatReportText(_diagnosticReport.value)
+    fun buildDiagnosticReportText(): String {
+        val raw = buildString {
+            append(diagnosticsEngine.formatReportText(_diagnosticReport.value))
+            appendLine()
+            appendLine()
+            append(formatVpnLogsForExport())
+        }
+        return VpnLogStore.sanitizeSecrets(raw)
+    }
 
     fun loadInstalledApps(forceRefresh: Boolean = false) {
         if (!forceRefresh && (_installedApps.value.isNotEmpty() || _isLoadingApps.value)) return
@@ -4430,9 +4813,10 @@ class GlwarpViewModel(
     fun onImportConfig(
         rawInput: String,
         preferredFileName: String? = null,
-        notifyError: Boolean = true
+        notifyError: Boolean = true,
+        providerOverride: VpnProvider? = null
     ): String? {
-        val result = ConfigImporter.importFromRaw(rawInput, preferredFileName)
+        val result = ConfigImporter.importFromRaw(rawInput, preferredFileName, providerOverride)
         return result.fold(
             onSuccess = { config ->
                 historyRepo.add(config)
@@ -4475,6 +4859,9 @@ class GlwarpViewModel(
         private const val VERIFIED_RX_BYTES_THRESHOLD = 2048L
         private const val CONFIG_HEALTH_TIMEOUT_MS = 35_000L
         private const val CONFIG_HEALTH_FRESH_MS = 10 * 60 * 1000L
+        private const val SELF_HOSTED_REFRESH_DEBOUNCE_MS = 15_000L
+        private const val SELF_HOSTED_CACHE_FRESH_MS = 30_000L
+        private val SELF_HOSTED_HEX_64_REGEX = Regex("^[0-9a-f]{64}$")
         internal val WARP_ROTATION_PORTS = listOf(500, 4500, 443, 2408, 1701, 51820)
         private val JUNK_CYCLE_ORDER = listOf(
             JunkPreset.STANDARD,
@@ -4792,6 +5179,8 @@ class GlwarpViewModel(
                         val githubUpdateClient = GitHubUpdateClient(
                             currentVersionName = BuildConfig.VERSION_NAME
                         )
+                        val selfHostedServerRepo = SelfHostedServerRepository(application)
+                        val serverApiClient = ServerApiClient()
                         return GlwarpViewModel(
                             appContext = application.applicationContext,
                             settingsRepo = settingsRepo,
@@ -4801,7 +5190,9 @@ class GlwarpViewModel(
                             configGenerator = configGenerator,
                             vpnManager = vpnManager,
                             protonApiClient = protonApiClient,
-                            githubUpdateClient = githubUpdateClient
+                            githubUpdateClient = githubUpdateClient,
+                            selfHostedServerStore = selfHostedServerRepo,
+                            serverApiClient = serverApiClient
                         ) as T
                     }
                     throw IllegalArgumentException("Unknown ViewModel class: ${modelClass.name}")

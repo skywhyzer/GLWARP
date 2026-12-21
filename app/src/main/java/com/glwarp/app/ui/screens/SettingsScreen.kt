@@ -37,8 +37,12 @@ import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material.icons.rounded.WarningAmber
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -59,6 +63,7 @@ import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -75,6 +80,8 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -91,9 +98,12 @@ import com.glwarp.app.model.GeoIpBypassMode
 import com.glwarp.app.model.GeoIpUiState
 import com.glwarp.app.model.GitHubRelease
 import com.glwarp.app.model.JunkPreset
+import com.glwarp.app.model.SelfHostedServerUiState
 import com.glwarp.app.model.UpdateCheckState
 import com.glwarp.app.model.UpdateInstallState
 import com.glwarp.app.model.VpnProvider
+import com.glwarp.app.model.formatCompactServerSummary
+import com.glwarp.app.model.staleAgeMinutes
 import com.glwarp.app.ui.components.GlwarpHelpTopics
 import com.glwarp.app.ui.components.HelpBottomSheet
 import com.glwarp.app.ui.components.HelpTopic
@@ -142,9 +152,23 @@ fun SettingsScreen(
     onOpenProjectsSheet: () -> Unit,
     onExportDiagnosticLogs: () -> Unit,
     onResetSettings: () -> Unit,
+    selfHostedServerState: SelfHostedServerUiState = SelfHostedServerUiState(),
+    onSaveSelfHostedApiConfig: (apiBaseUrl: String, apiToken: String, certSha256Pin: String) -> Unit = { _, _, _ -> },
+    onClearSelfHostedApiConfig: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var advancedExpanded by rememberSaveable { mutableStateOf(false) }
+    var selfHostedApiExpanded by rememberSaveable { mutableStateOf(false) }
+    var apiUrlInput by remember(selfHostedServerState.apiBaseUrl) {
+        mutableStateOf(selfHostedServerState.apiBaseUrl)
+    }
+    // Токен хранится строго в remember (не rememberSaveable), чтобы не попадать в saved instance state.
+    var apiTokenInput by remember { mutableStateOf("") }
+    var apiTokenVisible by remember { mutableStateOf(false) }
+    var apiCertPinInput by remember(selfHostedServerState.certSha256Pin) {
+        mutableStateOf(selfHostedServerState.certSha256Pin)
+    }
+    var showClearSelfHostedApiDialog by remember { mutableStateOf(false) }
     var showHelpCatalog by remember { mutableStateOf(false) }
     var selectedHelpTopic by remember { mutableStateOf<HelpTopic?>(null) }
 
@@ -266,7 +290,8 @@ fun SettingsScreen(
                                     java.text.SimpleDateFormat("dd.MM HH:mm", java.util.Locale.getDefault())
                                         .format(java.util.Date(meta.updatedAtMillis))
                                 }
-                                "Активно: ${meta.activeRouteCount} подсетей (~${meta.coveragePercent}% IP) · обновлено $formattedDate"
+                                val covPart = if (meta.coveragePercent > 0) " (~${meta.coveragePercent}% IP)" else ""
+                                "Активно: ${meta.activeRouteCount} подсетей$covPart · обновлено $formattedDate"
                             } else if (geoIpState.isUpdating) {
                                 "Загрузка базы roscomvpn-geoip..."
                             } else {
@@ -704,6 +729,168 @@ fun SettingsScreen(
                         )
                     }
                 }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { selfHostedApiExpanded = !selfHostedApiExpanded }
+                        .padding(vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "API своего сервера (GLWARP VPS)",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Medium
+                        )
+                        Text(
+                            text = if (selfHostedServerState.isConfigured) {
+                                "Подключено · ${selfHostedServerState.apiBaseUrl}"
+                            } else {
+                                "Не настроено"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Icon(
+                        imageVector = if (selfHostedApiExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                        contentDescription = if (selfHostedApiExpanded) "Свернуть" else "Развернуть",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                AnimatedVisibility(visible = selfHostedApiExpanded) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = apiUrlInput,
+                            onValueChange = { apiUrlInput = it },
+                            label = { Text("Адрес API") },
+                            placeholder = { Text("https://203.0.113.10/api/glwarp") },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        OutlinedTextField(
+                            value = apiTokenInput,
+                            onValueChange = { apiTokenInput = it },
+                            label = { Text("Токен API") },
+                            placeholder = {
+                                Text(
+                                    if (selfHostedServerState.hasToken) {
+                                        "Токен сохранён (оставьте пустым, чтобы не менять)"
+                                    } else {
+                                        "Введите bearer-токен"
+                                    }
+                                )
+                            },
+                            singleLine = true,
+                            visualTransformation = if (apiTokenVisible) {
+                                VisualTransformation.None
+                            } else {
+                                PasswordVisualTransformation()
+                            },
+                            trailingIcon = {
+                                IconButton(onClick = { apiTokenVisible = !apiTokenVisible }) {
+                                    Icon(
+                                        imageVector = if (apiTokenVisible) {
+                                            Icons.Rounded.VisibilityOff
+                                        } else {
+                                            Icons.Rounded.Visibility
+                                        },
+                                        contentDescription = if (apiTokenVisible) "Скрыть токен" else "Показать токен"
+                                    )
+                                }
+                            },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        OutlinedTextField(
+                            value = apiCertPinInput,
+                            onValueChange = { apiCertPinInput = it },
+                            label = { Text("SHA-256 отпечаток TLS (опционально)") },
+                            placeholder = { Text("AA:BB:CC:… или hex") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        val statusText = when {
+                            !selfHostedServerState.errorMessage.isNullOrBlank() ->
+                                selfHostedServerState.errorMessage
+                            selfHostedServerState.isLoading ->
+                                "Проверка подключения к API сервера…"
+                            selfHostedServerState.status != null ->
+                                formatCompactServerSummary(selfHostedServerState.status)
+                            else -> null
+                        }
+                        if (!statusText.isNullOrBlank()) {
+                            val isError = !selfHostedServerState.errorMessage.isNullOrBlank()
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = statusText,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (isError) {
+                                        MaterialTheme.colorScheme.error
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    }
+                                )
+                                if (isError && selfHostedServerState.status != null) {
+                                    Text(
+                                        text = "Кэш устарел на ${staleAgeMinutes(selfHostedServerState.status.fetchedAtMillis)} мин.",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Button(
+                                onClick = {
+                                    val tokenToSave = apiTokenInput
+                                    apiTokenInput = ""
+                                    onSaveSelfHostedApiConfig(
+                                        apiUrlInput.trim(),
+                                        tokenToSave.trim(),
+                                        apiCertPinInput.trim()
+                                    )
+                                },
+                                enabled = !selfHostedServerState.isLoading && !selfHostedServerState.isMutating,
+                                shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text(
+                                    text = "Сохранить и проверить",
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            if (selfHostedServerState.isConfigured) {
+                                OutlinedButton(
+                                    onClick = { showClearSelfHostedApiDialog = true },
+                                    enabled = !selfHostedServerState.isMutating,
+                                    shape = RoundedCornerShape(GlwarpTokens.ButtonRadius)
+                                ) {
+                                    Text("Очистить")
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -895,6 +1082,32 @@ fun SettingsScreen(
         HelpBottomSheet(
             topic = topic,
             onDismiss = { selectedHelpTopic = null }
+        )
+    }
+
+    if (showClearSelfHostedApiDialog) {
+        AlertDialog(
+            onDismissRequest = { showClearSelfHostedApiDialog = false },
+            title = { Text("Удалить настройки API сервера?") },
+            text = {
+                Text("Сохранённый адрес, токен доступа, TLS-отпечаток и кэш статистики будут удалены с устройства.")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showClearSelfHostedApiDialog = false
+                        apiTokenInput = ""
+                        onClearSelfHostedApiConfig()
+                    }
+                ) {
+                    Text("Удалить")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearSelfHostedApiDialog = false }) {
+                    Text("Отмена")
+                }
+            }
         )
     }
 }

@@ -114,12 +114,12 @@ class VpnLogStore(
         const val DEFAULT_MAX_ENTRIES = 200
 
         private val SECRET_KEY_VALUE_REGEX = Regex(
-            pattern = """(?i)(PrivateKey|PublicKey|PresharedKey|HeaderProtectionKey|Authorization|Bearer|AccessToken|RefreshToken)\s*[:=]\s*[^\s,;]+"""
+            pattern = """(?i)\b(PrivateKey|PublicKey|PresharedKey|HeaderProtectionKey|Authorization|Bearer|AccessToken|RefreshToken|api_token|apiToken|token)["']?\s*[:=]\s*(?:Bearer\s+)?[^\s,;]+|\b(Bearer)\s+[^\s,;]+"""
         )
 
         internal fun sanitizeSecrets(input: String): String =
             SECRET_KEY_VALUE_REGEX.replace(input) { match ->
-                val key = match.groupValues[1]
+                val key = match.groupValues[1].ifEmpty { match.groupValues[2] }
                 "$key=[скрыто]"
             }
     }

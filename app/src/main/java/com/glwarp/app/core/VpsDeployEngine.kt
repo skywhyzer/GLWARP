@@ -3,6 +3,7 @@ package com.glwarp.app.core
 import android.content.Context
 import com.glwarp.app.model.GeneratedConfig
 import com.glwarp.app.model.GeneratorTarget
+import com.glwarp.app.model.SelfHostedServerConfig
 import com.glwarp.app.model.VpnProvider
 import com.glwarp.app.model.VpsAuthMethod
 import com.glwarp.app.model.VpsDeployPhase
@@ -26,6 +27,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
 import org.amnezia.awg.config.Config
+import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.ByteArrayOutputStream
 import java.io.IOException
@@ -52,7 +54,10 @@ class VpsDeployEngine(
         _state.value = VpsDeployUiState()
     }
 
-    suspend fun deploy(request: VpsDeployRequest): Result<GeneratedConfig> =
+    suspend fun deploy(
+        request: VpsDeployRequest,
+        onApiCredentialsExtracted: ((SelfHostedServerConfig) -> Unit)? = null
+    ): Result<GeneratedConfig> =
         withContext(Dispatchers.IO) {
             val validationError = validateRequest(request)
             if (validationError != null) {
@@ -152,12 +157,16 @@ class VpsDeployEngine(
 
                 val portArg = request.udpPort?.toString() ?: "random"
                 val endpointHost = formatEndpointHost(host)
-                val scriptArgs = "--non-interactive --port $portArg --endpoint ${shellQuote(endpointHost)}"
 
                 val installCommand: String
                 val sudoStdinBytes: ByteArray?
                 if (username == "root") {
-                    installCommand = "bash $REMOTE_SCRIPT_PATH $scriptArgs; rc=\$?; rm -f $REMOTE_SCRIPT_PATH; exit \$rc"
+                    installCommand = buildInstallCommand(
+                        runnerPrefix = "",
+                        portArg = portArg,
+                        endpointHost = endpointHost,
+                        sshPort = request.sshPort
+                    )
                     sudoStdinBytes = null
                 } else {
                     val sudoCheck = execQuickCommand(
@@ -167,8 +176,12 @@ class VpsDeployEngine(
                     )
                     when {
                         sudoCheck.exitStatus == 0 -> {
-                            installCommand =
-                                "sudo -n bash $REMOTE_SCRIPT_PATH $scriptArgs; rc=\$?; rm -f $REMOTE_SCRIPT_PATH; exit \$rc"
+                            installCommand = buildInstallCommand(
+                                runnerPrefix = "sudo -n ",
+                                portArg = portArg,
+                                endpointHost = endpointHost,
+                                sshPort = request.sshPort
+                            )
                             sudoStdinBytes = null
                         }
                         sudoCheck.exitStatus == 127 -> {
@@ -178,8 +191,12 @@ class VpsDeployEngine(
                             )
                         }
                         request.password.isNotEmpty() -> {
-                            installCommand =
-                                "sudo -S -p '' bash $REMOTE_SCRIPT_PATH $scriptArgs; rc=\$?; rm -f $REMOTE_SCRIPT_PATH; exit \$rc"
+                            installCommand = buildInstallCommand(
+                                runnerPrefix = "sudo -S -p '' ",
+                                portArg = portArg,
+                                endpointHost = endpointHost,
+                                sshPort = request.sshPort
+                            )
                             sudoStdinBytes = (request.password + "\n").toByteArray(StandardCharsets.UTF_8)
                         }
                         else -> {
@@ -241,6 +258,11 @@ class VpsDeployEngine(
                 }
 
                 val rawClientConf = extractConfigFromOutput(execResult.fullStdout)
+                val apiCredentials = extractApiCredentialsFromOutput(execResult.fullStdout)
+                if (apiCredentials != null && apiCredentials.isConfigured) {
+                    appendLog("Данные API управления получены.")
+                    onApiCredentialsExtracted?.invoke(apiCredentials)
+                }
                 val deployedConfig = applyClientMaskAndBuildProfile(
                     rawServerClientConf = rawClientConf,
                     maskOption = request.maskOption,
@@ -385,6 +407,7 @@ class VpsDeployEngine(
             val stdoutThread = Thread({
                 var inConfigBlock = false
                 var inUriBlock = false
+                var inApiBlock = false
                 try {
                     stdout.bufferedReader(Charsets.UTF_8).use { reader ->
                         while (true) {
@@ -409,8 +432,17 @@ class VpsDeployEngine(
                                     inUriBlock = false
                                     continue
                                 }
+                                API_BEGIN_MARKER -> {
+                                    inApiBlock = true
+                                    appendLog("Данные API управления получены (скрыты из лога для безопасности)")
+                                    continue
+                                }
+                                API_END_MARKER -> {
+                                    inApiBlock = false
+                                    continue
+                                }
                             }
-                            if (inConfigBlock || inUriBlock) continue
+                            if (inConfigBlock || inUriBlock || inApiBlock) continue
 
                             parseStepLine(line)?.let { (step, total, text) ->
                                 val scrubbedStatus = scrubSecrets(text, secrets)
@@ -565,6 +597,8 @@ class VpsDeployEngine(
         const val CONFIG_END_MARKER = "---GLWARP-CONFIG-END---"
         const val URI_BEGIN_MARKER = "---GLWARP-URI-BEGIN---"
         const val URI_END_MARKER = "---GLWARP-URI-END---"
+        const val API_BEGIN_MARKER = "---GLWARP-API-BEGIN---"
+        const val API_END_MARKER = "---GLWARP-API-END---"
         const val DEFAULT_INSTALL_SCRIPT_URL =
             "https://raw.githubusercontent.com/skywhyzer/GLWARP/master/scripts/install-awg31.sh"
 
@@ -604,6 +638,43 @@ class VpsDeployEngine(
                 beginMarker = URI_BEGIN_MARKER,
                 endMarker = URI_END_MARKER
             )?.takeIf { it.isNotBlank() }
+
+        fun extractApiCredentialsFromOutput(rawOutput: String): SelfHostedServerConfig? {
+            val raw = extractBetweenMarkers(
+                rawOutput = rawOutput,
+                beginMarker = API_BEGIN_MARKER,
+                endMarker = API_END_MARKER
+            )?.takeIf { it.isNotBlank() } ?: return null
+            return try {
+                val obj = JSONObject(raw)
+                val apiBaseUrl = if (obj.has("api_base_url") && !obj.isNull("api_base_url")) {
+                    obj.optString("api_base_url", "").trim()
+                } else {
+                    ""
+                }
+                val apiToken = if (obj.has("api_token") && !obj.isNull("api_token")) {
+                    obj.optString("api_token", "").trim()
+                } else {
+                    ""
+                }
+                val certSha256 = if (obj.has("cert_sha256") && !obj.isNull("cert_sha256")) {
+                    obj.optString("cert_sha256", "").trim()
+                } else {
+                    ""
+                }
+                if (apiBaseUrl.isBlank() || apiToken.isBlank()) {
+                    null
+                } else {
+                    SelfHostedServerConfig(
+                        apiBaseUrl = apiBaseUrl,
+                        apiToken = apiToken,
+                        certSha256Pin = certSha256
+                    )
+                }
+            } catch (_: Exception) {
+                null
+            }
+        }
 
         fun scrubSecrets(line: String, secrets: Collection<String>): String {
             if (line.isEmpty() || secrets.isEmpty()) return line
@@ -697,6 +768,18 @@ class VpsDeployEngine(
 
         fun buildManualInstallCommand(udpPort: Int? = 443): String =
             "curl -fsSL $DEFAULT_INSTALL_SCRIPT_URL | sudo bash -s -- --port ${udpPort?.toString() ?: "random"}"
+
+        internal fun buildInstallCommand(
+            runnerPrefix: String,
+            portArg: String,
+            endpointHost: String,
+            sshPort: Int
+        ): String {
+            val baseArgs = "--non-interactive --port $portArg --endpoint ${shellQuote(endpointHost)}"
+            val sshPortPrefix =
+                "extra_args=''; grep -q -- '--ssh-port' $REMOTE_SCRIPT_PATH 2>/dev/null && extra_args='--ssh-port $sshPort'; "
+            return "${sshPortPrefix}${runnerPrefix}bash $REMOTE_SCRIPT_PATH $baseArgs \$extra_args; rc=\$?; rm -f $REMOTE_SCRIPT_PATH; exit \$rc"
+        }
 
         internal fun buildRemoteDownloadCommand(
             scriptUrl: String = DEFAULT_INSTALL_SCRIPT_URL

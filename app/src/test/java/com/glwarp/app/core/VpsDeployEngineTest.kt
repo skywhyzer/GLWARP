@@ -354,4 +354,83 @@ class VpsDeployEngineTest {
             duplicateAsset.exists()
         )
     }
+
+    @Test
+    fun `extractApiCredentialsFromOutput parses valid block and rejects missing empty or malformed`() {
+        val rawOutput = """
+            [GLWARP-STEP 7/7] Готово!
+            ${VpsDeployEngine.API_BEGIN_MARKER}
+            {"api_base_url":"https://203.0.113.10/api/glwarp","api_token":"tok_abc123","cert_sha256":"AABBCC"}
+            ${VpsDeployEngine.API_END_MARKER}
+            All done.
+        """.trimIndent()
+
+        val extracted = VpsDeployEngine.extractApiCredentialsFromOutput(rawOutput)
+        assertNotNull(extracted)
+        assertEquals("https://203.0.113.10/api/glwarp", extracted!!.apiBaseUrl)
+        assertEquals("tok_abc123", extracted.apiToken)
+        assertEquals("AABBCC", extracted.certSha256Pin)
+        assertTrue(extracted.isConfigured)
+
+        assertNull(VpsDeployEngine.extractApiCredentialsFromOutput("no api block here"))
+        assertNull(
+            VpsDeployEngine.extractApiCredentialsFromOutput(
+                "${VpsDeployEngine.API_BEGIN_MARKER}\n   \n${VpsDeployEngine.API_END_MARKER}"
+            )
+        )
+        assertNull(
+            VpsDeployEngine.extractApiCredentialsFromOutput(
+                "${VpsDeployEngine.API_BEGIN_MARKER}\n{malformed json\n${VpsDeployEngine.API_END_MARKER}"
+            )
+        )
+        assertNull(
+            VpsDeployEngine.extractApiCredentialsFromOutput(
+                "${VpsDeployEngine.API_BEGIN_MARKER}\n{\"api_base_url\":\"https://203.0.113.10/api/glwarp\"}\n${VpsDeployEngine.API_END_MARKER}"
+            )
+        )
+    }
+
+    @Test
+    fun `install-awg31 script contains decoy API firewall hopping trailers cookies monitor and markers`() {
+        val scriptFile = File("scripts/install-awg31.sh").takeIf { it.exists() }
+            ?: File("../scripts/install-awg31.sh")
+        assertTrue("scripts/install-awg31.sh not found (cwd=${System.getProperty("user.dir")})", scriptFile.exists())
+
+        val content = scriptFile.readText(Charsets.UTF_8)
+        assertFalse("scripts/install-awg31.sh must use Unix LF only (no CR)", content.contains('\r'))
+        assertTrue(content.contains("glwarp-decoy"))
+        assertTrue(content.contains("/api/glwarp/"))
+        assertTrue(content.contains("api.token"))
+        assertTrue(content.contains("nft"))
+        assertTrue(content.contains("--hopping-range"))
+        assertTrue(content.contains("--random-trailers"))
+        assertTrue(content.contains("ENABLE_RANDOM_TRAILERS=0"))
+        assertTrue(content.contains("DisableCookies = 1"))
+        assertTrue(content.contains("glwarp-monitor.timer"))
+        assertTrue(content.contains("---GLWARP-API-BEGIN---"))
+        assertTrue(content.contains("---GLWARP-API-END---"))
+    }
+
+    @Test
+    fun `buildInstallCommand probes ssh-port support before passing flag`() {
+        val rootCmd = VpsDeployEngine.buildInstallCommand(
+            runnerPrefix = "",
+            portArg = "443",
+            endpointHost = "203.0.113.10",
+            sshPort = 2222
+        )
+        assertTrue(rootCmd.contains("grep -q -- '--ssh-port'"))
+        assertTrue(rootCmd.contains("extra_args='--ssh-port 2222'"))
+        assertTrue(rootCmd.contains("bash /tmp/glwarp-install-awg31.sh --non-interactive --port 443 --endpoint '203.0.113.10' \$extra_args"))
+        assertTrue(rootCmd.contains("rm -f /tmp/glwarp-install-awg31.sh"))
+
+        val sudoCmd = VpsDeployEngine.buildInstallCommand(
+            runnerPrefix = "sudo -S -p '' ",
+            portArg = "random",
+            endpointHost = "vpn.example.com",
+            sshPort = 22
+        )
+        assertTrue(sudoCmd.contains("sudo -S -p '' bash /tmp/glwarp-install-awg31.sh"))
+        assertTrue(sudoCmd.contains("extra_args='--ssh-port 22'"))
+    }
 }
