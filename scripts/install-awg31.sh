@@ -1222,7 +1222,7 @@ create_initial_server_config() {
 
     ensure_tmp_dir
     local tmp_srv="${TMP_DIR}/awg0.conf"
-    chmod 600 "${tmp_srv}"
+    install -m 600 /dev/null "${tmp_srv}"
 
     cat > "${tmp_srv}" <<EOF
 [Interface]
