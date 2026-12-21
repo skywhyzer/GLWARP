@@ -1,6 +1,8 @@
 package com.glwarp.app.viewmodel
 
+import com.glwarp.app.core.ConfigGenerator
 import com.glwarp.app.core.QuicMaskGenerator
+import com.glwarp.app.core.SplitTunnelProvider
 import com.glwarp.app.model.AppSplitMode
 import com.glwarp.app.model.EndpointMemorySnapshot
 import com.glwarp.app.model.GeneratedConfig
@@ -8,13 +10,20 @@ import com.glwarp.app.model.GeneratorSettings
 import com.glwarp.app.model.GeneratorTarget
 import com.glwarp.app.model.ProtonServer
 import com.glwarp.app.model.ProtonStoredCredentials
+import com.glwarp.app.model.SplitTunnelSite
 import com.glwarp.app.model.VpnProvider
+import com.glwarp.app.model.WarpCredentials
 import com.glwarp.app.vpn.AwgConfigSanitizer
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
+import java.io.IOException
 
 class GlwarpViewModelFallbackTest {
 
@@ -341,6 +350,45 @@ class GlwarpViewModelFallbackTest {
     }
 
     @Test
+    fun `collectKnownWarpEndpoints combines WARP history and endpoint memory but skips Proton`() {
+        val warp = cfg("w", "warp", "162.159.192.9:2408", provider = VpnProvider.CLOUDFLARE_WARP)
+        val proton = cfg("p", "proton", "185.107.56.28:500", provider = VpnProvider.PROTON_VPN)
+        val memory = EndpointMemorySnapshot(
+            verifiedEndpoints = listOf("8.39.214.3:4177"),
+            recentlyFailedEndpoints = setOf("188.114.96.4:854")
+        )
+
+        val result = GlwarpViewModel.collectKnownWarpEndpoints(listOf(warp, proton), memory)
+
+        assertEquals(
+            setOf("162.159.192.9:2408", "8.39.214.3:4177", "188.114.96.4:854"),
+            result
+        )
+    }
+
+    @Test
+    fun `needsFreshWarpConfig recreates only forced missing or recently failed WARP profiles`() {
+        val warp = cfg("w", "warp", "162.159.192.9:2408", provider = VpnProvider.CLOUDFLARE_WARP)
+        val proton = cfg("p", "proton", "185.107.56.28:500", provider = VpnProvider.PROTON_VPN)
+        val failedMemory = EndpointMemorySnapshot(
+            recentlyFailedEndpoints = setOf("162.159.192.9:2408")
+        )
+
+        assertTrue(GlwarpViewModel.needsFreshWarpConfig(null, false, EndpointMemorySnapshot()))
+        assertTrue(GlwarpViewModel.needsFreshWarpConfig(warp, true, EndpointMemorySnapshot()))
+        assertFalse(GlwarpViewModel.needsFreshWarpConfig(warp, false, EndpointMemorySnapshot()))
+        assertTrue(GlwarpViewModel.needsFreshWarpConfig(warp, false, failedMemory))
+        assertFalse(GlwarpViewModel.needsFreshWarpConfig(proton, false, failedMemory))
+        assertTrue(
+            GlwarpViewModel.needsFreshWarpConfig(
+                warp.copy(content = "[Interface]\nPrivateKey = a\n[Peer]\nPublicKey = b"),
+                false,
+                EndpointMemorySnapshot()
+            )
+        )
+    }
+
+    @Test
     fun `protonServerRegionTier prefers low-load european servers`() {
         assertEquals(0, GlwarpViewModel.protonServerRegionTier(server("NL", 50)))
         // Country is trimmed and case-insensitive, load just below the limit is still preferred
@@ -351,5 +399,316 @@ class GlwarpViewModelFallbackTest {
         // Non-European or unknown countries are always second tier
         assertEquals(1, GlwarpViewModel.protonServerRegionTier(server("US", 10)))
         assertEquals(1, GlwarpViewModel.protonServerRegionTier(server("", 0)))
+    }
+
+    private class FakeSplitTunnelProvider : SplitTunnelProvider {
+        override fun getExcludeLanCidrs(): String = "1.0.0.0/8, 128.0.0.0/3, ::/1"
+
+        override fun getSiteCidrs(site: SplitTunnelSite): String = "10.0.${site.ordinal}.0/24"
+    }
+
+    private val realGenerator = ConfigGenerator(FakeSplitTunnelProvider())
+
+    private fun warpConf(
+        privateKey: String,
+        address: String = "172.16.0.2/32",
+        publicKey: String = "peerPub=",
+        endpoint: String = "162.159.192.1:2408"
+    ): String = """
+        [Interface]
+        PrivateKey = $privateKey
+        Address = $address
+
+        [Peer]
+        PublicKey = $publicKey
+        Endpoint = $endpoint
+    """.trimIndent()
+
+    private val extractPrivateKey: (String) -> WarpCredentials? = { content ->
+        content.lineSequence()
+            .firstOrNull { it.trim().startsWith("PrivateKey") }
+            ?.substringAfter('=')
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?.let {
+                WarpCredentials(
+                    privKey = it,
+                    peerPub = "pub",
+                    clientIpv4 = "1.1.1.1/32",
+                    clientIpv6 = ""
+                )
+            }
+    }
+
+    @Test
+    fun `findLocalWarpCredentials prefers the selected WARP profile`() {
+        val older = cfg("a", "a", "10.0.0.1:500", createdAt = 100L, provider = VpnProvider.CLOUDFLARE_WARP)
+            .copy(content = warpConf("keyA"))
+        val selected = cfg("b", "b", "10.0.0.2:500", createdAt = 200L, provider = VpnProvider.CLOUDFLARE_WARP)
+            .copy(content = warpConf("keyB"))
+
+        val creds = GlwarpViewModel.findLocalWarpCredentials(
+            history = listOf(older, selected),
+            selectedConfigId = selected.id,
+            activeConfig = null,
+            extractCredentials = extractPrivateKey
+        )
+
+        assertEquals("keyB", creds?.privKey)
+    }
+
+    @Test
+    fun `findLocalWarpCredentials ignores Proton profiles even when selected`() {
+        val proton = cfg("p", "proton", "185.107.56.28:500", provider = VpnProvider.PROTON_VPN)
+            .copy(content = warpConf("protonKey"))
+        val warp = cfg("w", "warp", "162.159.192.9:2408", provider = VpnProvider.CLOUDFLARE_WARP)
+            .copy(content = warpConf("warpKey"))
+
+        val fromProtonSelection = GlwarpViewModel.findLocalWarpCredentials(
+            history = listOf(proton, warp),
+            selectedConfigId = proton.id,
+            activeConfig = null,
+            extractCredentials = extractPrivateKey
+        )
+        assertEquals("warpKey", fromProtonSelection?.privKey)
+
+        val onlyProton = GlwarpViewModel.findLocalWarpCredentials(
+            history = listOf(proton),
+            selectedConfigId = proton.id,
+            activeConfig = null,
+            extractCredentials = extractPrivateKey
+        )
+        assertNull(onlyProton)
+    }
+
+    @Test
+    fun `findLocalWarpCredentials uses active or another saved WARP profile when selection is absent`() {
+        val first = cfg("a", "a", "10.0.0.1:500", provider = VpnProvider.CLOUDFLARE_WARP)
+            .copy(content = warpConf("keyA"))
+        val activeSaved = cfg("live", "live", "10.0.0.9:500", provider = VpnProvider.CLOUDFLARE_WARP)
+            .copy(content = warpConf("keyLive"))
+
+        // Active profile is also in history: it must win over the older history entry.
+        val withActive = GlwarpViewModel.findLocalWarpCredentials(
+            history = listOf(first, activeSaved),
+            selectedConfigId = "missing",
+            activeConfig = activeSaved,
+            extractCredentials = extractPrivateKey
+        )
+        assertEquals("keyLive", withActive?.privKey)
+
+        val historyOnly = GlwarpViewModel.findLocalWarpCredentials(
+            history = listOf(first),
+            selectedConfigId = null,
+            activeConfig = null,
+            extractCredentials = extractPrivateKey
+        )
+        assertEquals("keyA", historyOnly?.privKey)
+    }
+
+    @Test
+    fun `findLocalWarpCredentials returns null when no WARP profile has usable credentials`() {
+        val proton = cfg("p", "proton", "185.107.56.28:500", provider = VpnProvider.PROTON_VPN)
+        assertNull(
+            GlwarpViewModel.findLocalWarpCredentials(
+                history = emptyList(),
+                selectedConfigId = null,
+                activeConfig = null,
+                extractCredentials = extractPrivateKey
+            )
+        )
+        assertNull(
+            GlwarpViewModel.findLocalWarpCredentials(
+                history = listOf(proton),
+                selectedConfigId = null,
+                activeConfig = null,
+                extractCredentials = extractPrivateKey
+            )
+        )
+        val noAddress = cfg("w", "warp", "162.159.192.9:2408", provider = VpnProvider.CLOUDFLARE_WARP)
+            .copy(content = "[Interface]\nPrivateKey = only_priv=\n[Peer]\nPublicKey = pub=")
+        assertNull(
+            GlwarpViewModel.findLocalWarpCredentials(
+                history = listOf(noAddress),
+                selectedConfigId = noAddress.id,
+                activeConfig = null,
+                extractCredentials = realGenerator::extractWarpCredentials
+            )
+        )
+    }
+
+    @Test
+    fun `findLocalWarpCredentials extracts IPv4 and IPv6 from a saved WARP profile with a real generator`() {
+        val proton = GeneratedConfig(
+            id = "p",
+            fileName = "Proton_NL.conf",
+            content = warpConf("protonPriv", address = "10.2.0.2/32", publicKey = "protonPub="),
+            target = GeneratorTarget.AWG_V2,
+            createdAtMillis = 2L,
+            summary = "Proton",
+            provider = VpnProvider.PROTON_VPN
+        )
+        val warp = GeneratedConfig(
+            id = "w",
+            fileName = "WARPv2_42.conf",
+            content = warpConf(
+                privateKey = "warpPriv=",
+                address = "172.16.0.2/32, 2606:4700:110::2/128",
+                publicKey = "warpPub="
+            ),
+            target = GeneratorTarget.AWG_V2,
+            createdAtMillis = 1L,
+            summary = "WARP",
+            provider = VpnProvider.CLOUDFLARE_WARP
+        )
+
+        val creds = GlwarpViewModel.findLocalWarpCredentials(
+            history = listOf(proton, warp),
+            selectedConfigId = proton.id,
+            activeConfig = null,
+            extractCredentials = realGenerator::extractWarpCredentials
+        )
+
+        assertNotNull(creds)
+        assertEquals("warpPriv=", creds!!.privKey)
+        assertEquals("warpPub=", creds.peerPub)
+        assertEquals("172.16.0.2/32", creds.clientIpv4)
+        assertEquals("2606:4700:110::2/128", creds.clientIpv6)
+    }
+
+    @Test
+    fun `findLocalWarpCredentials skips WARP profiles without usable credentials`() {
+        val broken = cfg("broken", "broken", "162.159.192.9:2408", provider = VpnProvider.CLOUDFLARE_WARP)
+            .copy(content = "[Interface]\nPrivateKey = broken=\n[Peer]\nPublicKey = pub=")
+        val good = cfg("good", "good", "162.159.192.10:2408", provider = VpnProvider.CLOUDFLARE_WARP)
+            .copy(content = warpConf("goodKey"))
+
+        val creds = GlwarpViewModel.findLocalWarpCredentials(
+            history = listOf(broken, good),
+            selectedConfigId = broken.id,
+            activeConfig = null,
+            extractCredentials = realGenerator::extractWarpCredentials
+        )
+
+        assertEquals("goodKey", creds?.privKey)
+    }
+
+    @Test
+    fun `cleanVerifiedConfigForPersistence strips split tunneling and keeps endpoint SNI AWG keys and CRLF`() {
+        val content = listOf(
+            "[Interface]",
+            "PrivateKey = priv",
+            "Address = 172.16.0.2/32",
+            "Jc = 120",
+            "I1 = <b 0xabc>",
+            "IncludedApplications = com.example",
+            "ExcludedApplications = org.other",
+            "",
+            "[Peer]",
+            "PublicKey = pub",
+            "Endpoint = 162.159.192.1:2408"
+        ).joinToString("\r\n")
+        val config = GeneratedConfig(
+            id = "w",
+            fileName = "WARPv2_42.conf",
+            content = content,
+            target = GeneratorTarget.AWG_V2,
+            createdAtMillis = 1L,
+            summary = "AWG 2.0",
+            usedSniDomain = "ivi.ru",
+            provider = VpnProvider.CLOUDFLARE_WARP
+        )
+
+        val cleaned = GlwarpViewModel.cleanVerifiedConfigForPersistence(config)
+
+        assertFalse(cleaned.content.contains("IncludedApplications"))
+        assertFalse(cleaned.content.contains("ExcludedApplications"))
+        assertTrue(cleaned.content.contains("Endpoint = 162.159.192.1:2408"))
+        assertTrue(cleaned.content.contains("Jc = 120"))
+        assertTrue(cleaned.content.contains("I1 = <b 0xabc>"))
+        assertTrue(cleaned.content.contains("\r\n"))
+        assertEquals(config.id, cleaned.id)
+        assertEquals(config.fileName, cleaned.fileName)
+        assertEquals(config.summary, cleaned.summary)
+        assertEquals(config.usedSniDomain, cleaned.usedSniDomain)
+        assertEquals(VpnProvider.CLOUDFLARE_WARP, cleaned.provider)
+    }
+
+    @Test
+    fun `resolveWarpCredentialsForGeneration uses saved WARP keys locally without network call`() = runTest {
+        val localCreds = WarpCredentials("localPriv=", "localPub=", "172.16.0.2", "2606::2")
+        var remoteCalls = 0
+
+        val resolved = GlwarpViewModel.resolveWarpCredentialsForGeneration(
+            hasCachedKeys = false,
+            forceFreshKeys = false,
+            localCredentials = { localCreds },
+            fetchRemote = {
+                remoteCalls++
+                error("Network must not be called when saved WARP keys exist")
+            }
+        )
+
+        assertEquals(localCreds, resolved.credentials)
+        assertFalse(resolved.usedOfflineFallbackAfterApiFailure)
+        assertEquals(0, remoteCalls)
+    }
+
+    @Test
+    fun `resolveWarpCredentialsForGeneration falls back to saved keys if forced refresh API fails`() = runTest {
+        val localCreds = WarpCredentials("localPriv=", "localPub=", "172.16.0.2", "2606::2")
+        var remoteCalls = 0
+        var receivedForceRefresh: Boolean? = null
+
+        val resolved = GlwarpViewModel.resolveWarpCredentialsForGeneration(
+            hasCachedKeys = false,
+            forceFreshKeys = true,
+            localCredentials = { localCreds },
+            fetchRemote = { forceRefresh ->
+                remoteCalls++
+                receivedForceRefresh = forceRefresh
+                throw IOException("TSPU blocked all endpoints")
+            }
+        )
+
+        assertEquals(localCreds, resolved.credentials)
+        assertTrue(resolved.usedOfflineFallbackAfterApiFailure)
+        assertEquals(1, remoteCalls)
+        assertEquals(true, receivedForceRefresh)
+    }
+
+    @Test
+    fun `resolveWarpCredentialsForGeneration calls remote API when no saved WARP keys exist`() = runTest {
+        val remoteCreds = WarpCredentials("remotePriv=", "remotePub=", "172.16.0.3", "2606::3")
+        var remoteCalls = 0
+
+        val resolved = GlwarpViewModel.resolveWarpCredentialsForGeneration(
+            hasCachedKeys = false,
+            forceFreshKeys = false,
+            localCredentials = { null },
+            fetchRemote = {
+                remoteCalls++
+                remoteCreds
+            }
+        )
+
+        assertEquals(remoteCreds, resolved.credentials)
+        assertFalse(resolved.usedOfflineFallbackAfterApiFailure)
+        assertEquals(1, remoteCalls)
+    }
+
+    @Test
+    fun `resolveWarpCredentialsForGeneration propagates error when remote fails and no local keys exist`() = runTest {
+        try {
+            GlwarpViewModel.resolveWarpCredentialsForGeneration(
+                hasCachedKeys = false,
+                forceFreshKeys = false,
+                localCredentials = { null },
+                fetchRemote = { throw IOException("offline") }
+            )
+            fail("Expected IOException")
+        } catch (e: IOException) {
+            assertEquals("offline", e.message)
+        }
     }
 }

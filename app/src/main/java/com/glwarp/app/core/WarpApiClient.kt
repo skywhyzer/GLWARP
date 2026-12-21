@@ -22,14 +22,27 @@ import java.util.concurrent.TimeUnit
 
 /**
  * Fetches and caches Cloudflare WARP (WireGuard) credentials, preferring direct local
- * Cloudflare registration with automatic fallback to redundant API mirrors.
+ * Cloudflare registration (with an automatic TLS ClientHello SNI split retry on network/TLS
+ * failures) and falling back to redundant API mirrors.
  */
 class WarpApiClient(
     private val client: OkHttpClient = defaultClient(),
     private val cloudflareRegUrl: String = CLOUDFLARE_REG_URL,
     private val mirrorEndpoints: List<String> = WARP_ENDPOINTS,
-    private val keyPairFactory: () -> KeyPair = { KeyPair() }
+    private val keyPairFactory: () -> KeyPair = { KeyPair() },
+    private val tlsSplitClient: OkHttpClient = defaultTlsSplitClient(client),
+    private val onLog: ((title: String, detail: String?) -> Unit)? = null
 ) {
+
+    private val directCloudflareClient: OkHttpClient = client.newBuilder()
+        .connectTimeout(DIRECT_CF_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        .readTimeout(DIRECT_CF_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        .callTimeout(DIRECT_CF_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(false)
+        .build()
+
+    private class HttpStatusException(val code: Int) : IOException("HTTP $code")
+    private class InvalidResponseException(message: String) : IOException(message)
 
     @Volatile
     private var cachedWarp: WarpCredentials? = null
@@ -38,8 +51,10 @@ class WarpApiClient(
 
     /**
      * Fetches WARP WireGuard credentials, returning the cached session credentials unless
-     * [forceRefresh] is true. Tries direct local registration with Cloudflare first on
-     * [Dispatchers.IO], falling back to [mirrorEndpoints] on failure.
+     * [forceRefresh] is true. Order:
+     * 1. Direct local registration with Cloudflare via [client].
+     * 2. On network/TLS [IOException], retry direct registration via [tlsSplitClient].
+     * 3. On remaining failure (or HTTP/JSON error), fall back to [mirrorEndpoints].
      */
     suspend fun fetchWarpConfig(
         forceRefresh: Boolean = false,
@@ -53,14 +68,44 @@ class WarpApiClient(
                 cachedWarp?.let { return@withLock it }
             }
             val creds = withContext(Dispatchers.IO) {
-                val directError = try {
+                var directError: String
+                var shouldTryTlsSplit = false
+                try {
                     onProgress?.invoke("Регистрация ключей в Cloudflare…")
-                    return@withContext registerLocallyWithCloudflare()
+                    return@withContext registerLocallyWithCloudflare(directCloudflareClient)
                 } catch (e: CancellationException) {
                     throw e
+                } catch (e: HttpStatusException) {
+                    directError = e.message ?: "HTTP ${e.code}"
+                    onLog?.invoke("WARP: прямой запрос к Cloudflare", directError)
+                } catch (e: InvalidResponseException) {
+                    directError = e.message ?: e.javaClass.simpleName
+                    onLog?.invoke("WARP: некорректный ответ Cloudflare", directError)
+                } catch (e: IOException) {
+                    directError = e.message ?: e.javaClass.simpleName
+                    onLog?.invoke("WARP: сбой прямого запроса к Cloudflare", directError)
+                    shouldTryTlsSplit = true
                 } catch (e: Exception) {
-                    e.message ?: e.javaClass.simpleName
+                    directError = e.message ?: e.javaClass.simpleName
+                    onLog?.invoke("WARP: ошибка регистрации Cloudflare", directError)
                 }
+
+                runCatching { directCloudflareClient.connectionPool.evictAll() }
+                runCatching { client.connectionPool.evictAll() }
+
+                if (shouldTryTlsSplit) {
+                    try {
+                        onProgress?.invoke("Повторная регистрация в Cloudflare (TLS-split)…")
+                        return@withContext registerLocallyWithCloudflare(tlsSplitClient)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        val splitError = e.message ?: e.javaClass.simpleName
+                        onLog?.invoke("WARP: TLS-split к Cloudflare не сработал", splitError)
+                        directError = "$directError; TLS-split: $splitError"
+                    }
+                }
+
                 fetchFromEndpoints(
                     endpoints = mirrorEndpoints,
                     headers = mapOf("X-Client" to "WARP"),
@@ -85,7 +130,7 @@ class WarpApiClient(
     /** Returns the [WarpKeySource] of the currently cached credentials, if any. */
     fun cachedKeySource(): WarpKeySource? = cachedWarp?.source
 
-    private fun registerLocallyWithCloudflare(): WarpCredentials {
+    private fun registerLocallyWithCloudflare(httpClient: OkHttpClient): WarpCredentials {
         val keyPair = keyPairFactory()
         val privateKeyBase64 = keyPair.privateKey.toBase64()
         val publicKeyBase64 = keyPair.publicKey.toBase64()
@@ -109,13 +154,19 @@ class WarpApiClient(
             .header("Accept", "application/json")
             .build()
 
-        client.newCall(request).execute().use { response ->
+        httpClient.newCall(request).execute().use { response ->
             if (!response.isSuccessful) {
-                throw IOException("HTTP ${response.code}")
+                throw HttpStatusException(response.code)
             }
             val body = response.body?.string()
-                ?: throw IOException("Empty response body")
-            return parseCloudflareRegResponse(body, privateKeyBase64)
+                ?: throw InvalidResponseException("Empty response body")
+            return try {
+                parseCloudflareRegResponse(body, privateKeyBase64)
+            } catch (e: InvalidResponseException) {
+                throw e
+            } catch (e: Exception) {
+                throw InvalidResponseException(e.message ?: e.javaClass.simpleName)
+            }
         }
     }
 
@@ -129,19 +180,19 @@ class WarpApiClient(
     ): WarpCredentials {
         val root = JSONObject(jsonBody)
         val config = root.optJSONObject("config")
-            ?: throw IOException("Missing 'config' object in Cloudflare response")
+            ?: throw InvalidResponseException("Missing 'config' object in Cloudflare response")
         val peers = config.optJSONArray("peers")?.takeIf { it.length() > 0 }
-            ?: throw IOException("Missing 'config.peers' in Cloudflare response")
+            ?: throw InvalidResponseException("Missing 'config.peers' in Cloudflare response")
         val peerPub = peers.optJSONObject(0)?.nonNullString("public_key").orEmpty()
         val iface = config.optJSONObject("interface")
-            ?: throw IOException("Missing 'config.interface' in Cloudflare response")
+            ?: throw InvalidResponseException("Missing 'config.interface' in Cloudflare response")
         val addresses = iface.optJSONObject("addresses")
-            ?: throw IOException("Missing 'config.interface.addresses' in Cloudflare response")
+            ?: throw InvalidResponseException("Missing 'config.interface.addresses' in Cloudflare response")
         val v4 = addresses.nonNullString("v4")
         val v6 = addresses.nonNullString("v6")
 
         if (privateKeyBase64.isBlank() || peerPub.isBlank() || v4.isBlank() || v6.isBlank()) {
-            throw IOException("Incomplete credential fields in Cloudflare registration response")
+            throw InvalidResponseException("Incomplete credential fields in Cloudflare registration response")
         }
         return WarpCredentials(
             privKey = privateKeyBase64,
@@ -161,24 +212,37 @@ class WarpApiClient(
     ): WarpCredentials {
         val errors = mutableListOf<String>()
         for ((index, endpoint) in endpoints.withIndex()) {
-            try {
-                onProgress?.invoke("Cloudflare недоступен — зеркало ${index + 1} из ${endpoints.size}…")
-                val requestBuilder = Request.Builder().url(endpoint).get()
-                headers.forEach { (name, value) -> requestBuilder.header(name, value) }
+            val requestBuilder = Request.Builder().url(endpoint).get()
+            headers.forEach { (name, value) -> requestBuilder.header(name, value) }
+            val request = requestBuilder.build()
 
-                client.newCall(requestBuilder.build()).execute().use { response ->
-                    if (!response.isSuccessful) {
-                        throw IOException("HTTP ${response.code}")
-                    }
-                    val body = response.body?.string()
-                        ?: throw IOException("Empty response body")
-                    return parseCredentials(body)
-                }
+            val mirrorError: String = try {
+                onProgress?.invoke("Cloudflare недоступен — зеркало ${index + 1} из ${endpoints.size}…")
+                return fetchMirrorCredentials(client, request)
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: HttpStatusException) {
+                e.message ?: "HTTP ${e.code}"
+            } catch (e: InvalidResponseException) {
+                e.message ?: e.javaClass.simpleName
+            } catch (e: IOException) {
+                val primaryError = e.message ?: e.javaClass.simpleName
+                runCatching { client.connectionPool.evictAll() }
+                try {
+                    onProgress?.invoke("Зеркало ${index + 1} из ${endpoints.size} (TLS-split)…")
+                    return fetchMirrorCredentials(tlsSplitClient, request)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (splitEx: Exception) {
+                    val splitError = splitEx.message ?: splitEx.javaClass.simpleName
+                    "$primaryError; TLS-split: $splitError"
+                }
             } catch (e: Exception) {
-                errors += "$endpoint (${e.message ?: e.javaClass.simpleName})"
+                e.message ?: e.javaClass.simpleName
             }
+
+            onLog?.invoke("WARP: зеркало ${index + 1}/${endpoints.size} недоступно", "$endpoint ($mirrorError)")
+            errors += "$endpoint ($mirrorError)"
         }
         val mirrorFailure = "Failed to fetch $kind config from all ${endpoints.size} endpoints: ${errors.joinToString("; ")}"
         val message = if (directError != null) {
@@ -187,6 +251,26 @@ class WarpApiClient(
             mirrorFailure
         }
         throw IOException(message)
+    }
+
+    private fun fetchMirrorCredentials(
+        httpClient: OkHttpClient,
+        request: Request
+    ): WarpCredentials {
+        httpClient.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) {
+                throw HttpStatusException(response.code)
+            }
+            val body = response.body?.string()
+                ?: throw InvalidResponseException("Empty response body")
+            return try {
+                parseCredentials(body)
+            } catch (e: InvalidResponseException) {
+                throw e
+            } catch (e: Exception) {
+                throw InvalidResponseException(e.message ?: e.javaClass.simpleName)
+            }
+        }
     }
 
     private fun parseCredentials(jsonBody: String): WarpCredentials {
@@ -212,6 +296,7 @@ class WarpApiClient(
 
     companion object {
         const val CLOUDFLARE_REG_URL = "https://api.cloudflareclient.com/v0a2158/reg"
+        const val DIRECT_CF_TIMEOUT_SECONDS = 4L
         private const val CLOUDFLARE_USER_AGENT = "okhttp/3.12.1"
         private const val CLOUDFLARE_CLIENT_VERSION = "a-6.11-2223"
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
@@ -219,17 +304,32 @@ class WarpApiClient(
             DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US)
 
         val WARP_ENDPOINTS = listOf(
-            "https://warp-workers.warp-api.cfd",
-            "https://warp-sub.warp-api.cfd",
-            "https://warp-vercel-chi.warp-api.cfd",
             "https://warp-vercel-murex.warp-api.cfd",
-            "https://warp-netlify.warp-api.cfd"
+            "https://warp-netlify.warp-api.cfd",
+            "https://warp-vercel-chi.warp-api.cfd",
+            "https://warp-workers.warp-api.cfd"
         )
 
         fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
-            .connectTimeout(3, TimeUnit.SECONDS)
-            .readTimeout(4, TimeUnit.SECONDS)
-            .callTimeout(4, TimeUnit.SECONDS)
+            .dns(ResilientDns())
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(6, TimeUnit.SECONDS)
+            .callTimeout(8, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
             .build()
+
+        fun defaultTlsSplitClient(base: OkHttpClient): OkHttpClient {
+            val builder = base.newBuilder()
+                .socketFactory(TlsSplitSocketFactory())
+                .connectTimeout(DIRECT_CF_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                .readTimeout(DIRECT_CF_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                .callTimeout(DIRECT_CF_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                .retryOnConnectionFailure(false)
+            val baseDns = base.dns
+            if (baseDns is ResilientDns) {
+                builder.dns(baseDns.asDohPreferred())
+            }
+            return builder.build()
+        }
     }
 }

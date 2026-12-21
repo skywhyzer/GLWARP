@@ -22,6 +22,14 @@ object QuicMaskGenerator {
     private val HEX_CHARS = "0123456789abcdef".toCharArray()
     private val secureRandom = SecureRandom()
 
+    const val DEFAULT_DCID_LENGTH = 8
+
+    /**
+     * Default QUIC Initial packet padding target in bytes (RFC 9000 §14.1).
+     * Passes AwgConfigValidator at MTU=1280 for both IPv4 (+28) and IPv6 (+48).
+     */
+    const val DEFAULT_PAD_TO = 1200
+
     internal data class QuicLengths(
         val total: Int,
         val header: Int,
@@ -32,40 +40,86 @@ object QuicMaskGenerator {
      * Generates a full AmneziaWG `I1` line (`I1 = <b 0x...>`) with a QUIC Initial packet
      * containing the specified [sni] domain.
      */
-    fun generateI1Line(sni: String, level: Int = 3): String =
-        "I1 = <b 0x${generateRawHex(sni, level)}>"
+    fun generateI1Line(
+        sni: String,
+        level: Int = 3,
+        padTo: Int = DEFAULT_PAD_TO
+    ): String = "I1 = <b 0x${generateRawHex(sni, level, padTo = padTo)}>"
 
     /**
      * Generates an AmneziaWG/Clash `<b 0x...>` tag with a QUIC Initial packet
      * containing the specified [sni] domain.
      */
-    fun generateI1Tag(sni: String, level: Int = 3): String =
-        "<b 0x${generateRawHex(sni, level)}>"
+    fun generateI1Tag(
+        sni: String,
+        level: Int = 3,
+        padTo: Int = DEFAULT_PAD_TO
+    ): String = "<b 0x${generateRawHex(sni, level, padTo = padTo)}>"
 
     /**
      * Generates the raw lowercase hex representation of a QUIC v1 Initial packet for [sni].
      *
      * @param sni Server Name Indication domain to embed in the TLS ClientHello.
      * @param level Frame slicing preset (0..4); default is 3 matching the web generator.
-     * @param dcid Optional 1-byte (or custom) destination connection ID; defaults to 1 random byte.
+     * @param dcid Optional destination connection ID; defaults to [DEFAULT_DCID_LENGTH] random bytes.
      * @param randomBytes Optional 32-byte TLS ClientHello random; defaults to 32 secure random bytes.
+     * @param padTo Target minimum packet size in bytes (RFC 9000 §14.1); defaults to [DEFAULT_PAD_TO].
      */
     fun generateRawHex(
         sni: String,
         level: Int = 3,
         dcid: ByteArray? = null,
-        randomBytes: ByteArray? = null
+        randomBytes: ByteArray? = null,
+        padTo: Int = DEFAULT_PAD_TO
     ): String {
-        val effectiveDcid = dcid ?: ByteArray(1).also { secureRandom.nextBytes(it) }
+        val effectiveDcid = dcid ?: ByteArray(DEFAULT_DCID_LENGTH).also { secureRandom.nextBytes(it) }
+        val effectivePadTo = padTo.coerceAtLeast(0)
         val scid = ByteArray(0)
         val token = ByteArray(0)
         val pkn = byteArrayOf(0x00)
         val clientHello = quicTlsClientHelloSniOnly(sni, randomBytes)
         val (payload, cutSettings) = quicTlsClientHelloToFrames(clientHello, level)
-        val packet = quicInitial(effectiveDcid, scid, token, pkn, payload, 0)
+        val packet = quicInitial(effectiveDcid, scid, token, pkn, payload, effectivePadTo)
         quicFixCutSettings(cutSettings, packet.size, pkn.size, payload.size)
         return quicToHex(packet)
     }
+
+    /**
+     * Caps the QUIC Initial target size so the resulting `I1` packet stays strictly below [mtu]
+     * after outer IP/UDP overhead (with a 2-byte margin for strict `< MTU` and varint length checks).
+     */
+    fun safePadToForMtu(
+        mtu: Int,
+        ipv6Enabled: Boolean = false,
+        desiredPadTo: Int = DEFAULT_PAD_TO
+    ): Int {
+        val overhead = if (ipv6Enabled) {
+            AwgConfigValidator.IPV6_OVERHEAD_BYTES
+        } else {
+            AwgConfigValidator.IPV4_OVERHEAD_BYTES
+        }
+        val maxPayload = (mtu - overhead - 2).coerceAtLeast(0)
+        return minOf(desiredPadTo.coerceAtLeast(0), maxPayload)
+    }
+
+    /**
+     * Computes a safe QUIC Initial target size for an existing WireGuard/AmneziaWG config text
+     * by reading its `MTU` and detecting whether IPv6 routing or endpoints are present.
+     */
+    fun safePadToForConfig(
+        configContent: String,
+        desiredPadTo: Int = DEFAULT_PAD_TO
+    ): Int {
+        val mtu = CONFIG_MTU_REGEX.find(configContent)
+            ?.groupValues?.getOrNull(1)?.toIntOrNull()
+            ?: AwgConfigValidator.DEFAULT_MTU
+        val hasIpv6 = configContent.contains("::/") ||
+            CONFIG_IPV6_ADDR_REGEX.containsMatchIn(configContent)
+        return safePadToForMtu(mtu = mtu, ipv6Enabled = hasIpv6, desiredPadTo = desiredPadTo)
+    }
+
+    private val CONFIG_MTU_REGEX = Regex("(?im)^\\s*MTU\\s*=\\s*(\\d+)")
+    private val CONFIG_IPV6_ADDR_REGEX = Regex("(?im)^\\s*(?:Address|Endpoint)\\s*=.*:.*:")
 
     internal fun quicStr8(data: String?): ByteArray {
         if (data.isNullOrEmpty()) return ByteArray(1)
@@ -223,7 +277,7 @@ object QuicMaskGenerator {
         payloadLength: Int,
         padto: Int = 0
     ): QuicLengths {
-        val baseHeaderLength = 8 + dcidLength + scidLength + tokenLength + pknLength
+        val baseHeaderLength = 7 + dcidLength + scidLength + quicVarintLength(tokenLength.toLong()) + tokenLength + pknLength
         val tagLength = 16
         var paddingLength = 0
 
@@ -277,7 +331,7 @@ object QuicMaskGenerator {
                 byteArrayOf((0xC0 or (pkn.size - 1)).toByte(), 0x00, 0x00, 0x00, 0x01),
                 quicStr8(dcid),
                 quicStr8(scid),
-                quicStr8(token),
+                quicConcatBuffers(listOf(quicVarint(token.size.toLong()), token)),
                 quicVarint((pkn.size + payload.size + lengths.padding + 16).toLong()),
                 pkn
             )
@@ -476,7 +530,8 @@ object QuicMaskGenerator {
         val mask = quicDeriveHpMask(quicHp, sample)
         data[0] = (data[0].toInt() xor (mask[0].toInt() and 0x0F)).toByte()
         val pknLen = (data[0].toInt() and 0x03) + 1
-        if (pknLen !in 1..4 || pknOff + pknLen + 16 > data.size) return@runCatching null
+        val packetEnd = pknOff + lenVarint.first
+        if (pknLen !in 1..4 || lenVarint.first < pknLen + 16 || packetEnd > data.size) return@runCatching null
 
         for (i in 0 until pknLen) {
             data[pknOff + i] = (data[pknOff + i].toInt() xor (mask[1 + i].toInt() and 0xFF)).toByte()
@@ -486,7 +541,7 @@ object QuicMaskGenerator {
         quicXorBuffer(quicIv, pkn, 12 - pknLen, 0, pknLen)
 
         val aad = data.copyOfRange(0, pknOff + pknLen)
-        val ciphertext = data.copyOfRange(pknOff + pknLen, data.size)
+        val ciphertext = data.copyOfRange(pknOff + pknLen, packetEnd)
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(quicKey, "AES"), GCMParameterSpec(128, quicIv))
         cipher.updateAAD(aad)

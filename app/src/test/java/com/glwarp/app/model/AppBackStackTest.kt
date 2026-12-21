@@ -131,4 +131,21 @@ class AppBackStackTest {
         fromDiagnostics = AppBackStack.popBack(fromDiagnostics)
         assertEquals(listOf(AppRoute.CONNECT, AppRoute.DIAGNOSTICS), fromDiagnostics)
     }
+
+    @Test
+    fun `navigating to VPS_DEPLOY from CONNECT and CONFIGS pops back cleanly`() {
+        var fromConnect = AppBackStack.navigateTo(AppBackStack.INITIAL, AppRoute.VPS_DEPLOY)
+        assertEquals(listOf(AppRoute.CONNECT, AppRoute.VPS_DEPLOY), fromConnect)
+        fromConnect = AppBackStack.popBack(fromConnect)
+        assertEquals(listOf(AppRoute.CONNECT), fromConnect)
+
+        var fromConfigs = AppBackStack.navigateTo(AppBackStack.INITIAL, AppRoute.CONFIGS)
+        fromConfigs = AppBackStack.navigateTo(fromConfigs, AppRoute.VPS_DEPLOY)
+        assertEquals(
+            listOf(AppRoute.CONNECT, AppRoute.CONFIGS, AppRoute.VPS_DEPLOY),
+            fromConfigs
+        )
+        fromConfigs = AppBackStack.popBack(fromConfigs)
+        assertEquals(listOf(AppRoute.CONNECT, AppRoute.CONFIGS), fromConfigs)
+    }
 }

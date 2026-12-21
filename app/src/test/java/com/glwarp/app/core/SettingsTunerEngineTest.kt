@@ -149,14 +149,17 @@ class SettingsTunerEngineTest {
         assertEquals("1280", mtsLadder.first().mtu)
         assertTrue(mtsLadder.any { it.id == "direct_8x" })
         assertTrue(mtsLadder.any { it.id == "no_junk_quic" })
-        assertTrue(mtsLadder.any { it.id == "lte_relay_fi" })
+        assertTrue(mtsLadder.any { it.id == "stun_bypass" && it.variant == 5 })
+        assertTrue(mtsLadder.any { it.id == "dns_bypass" && it.variant == 6 })
+        assertFalse(mtsLadder.any { it.server != ServerOption.DEFAULT })
 
-        val directOnlyLadder = SettingsTunerEngine.buildStrategyLadder(
-            mtsIdentity,
-            null,
-            allowLteRelays = false
-        )
-        assertFalse(directOnlyLadder.any { it.server != ServerOption.DEFAULT })
+        // STUN & DNS come after QUIC recipes
+        val lastQuicIndex = mtsLadder.indexOfLast { it.variant == 2 || it.variant == 4 }
+        val stunIndex = mtsLadder.indexOfFirst { it.id == "stun_bypass" }
+        val dnsIndex = mtsLadder.indexOfFirst { it.id == "dns_bypass" }
+        assertTrue(stunIndex > mtsLadder.indexOfFirst { it.id == "no_junk_quic" })
+        assertTrue(dnsIndex > stunIndex)
+        assertTrue(lastQuicIndex >= 0)
 
         val wifiIdentity = NetworkIdentity(
             bucket = NetworkBucket.WIFI,
@@ -167,6 +170,8 @@ class SettingsTunerEngineTest {
         val wifiLadder = SettingsTunerEngine.buildStrategyLadder(wifiIdentity, null)
         assertEquals("lte_balanced", wifiLadder.first().id)
         assertEquals("1280", wifiLadder.first().mtu)
+        assertTrue(wifiLadder.any { it.id == "stun_bypass" })
+        assertTrue(wifiLadder.any { it.id == "dns_bypass" })
 
         val saved = SavedNetworkRecipe(
             profileKey = "mobile:mts",
@@ -190,13 +195,9 @@ class SettingsTunerEngineTest {
         assertEquals("saved_mobile:mts", withSaved.first().id)
         assertEquals("mts_light", withSaved[1].id)
 
-        val savedRelay = saved.copy(serverId = ServerOption.LTE_FI.id)
-        val noRelayWithSavedRelay = SettingsTunerEngine.buildStrategyLadder(
-            mtsIdentity,
-            savedRelay,
-            allowLteRelays = false
-        )
-        assertEquals("mts_light", noRelayWithSavedRelay.first().id)
+        // Legacy saved serverId safely falls back to ServerOption.DEFAULT
+        val savedLegacy = saved.copy(serverId = "lteFL")
+        assertEquals(ServerOption.DEFAULT, savedLegacy.toTunerRecipe().server)
     }
 
     @Test
@@ -522,13 +523,16 @@ class SettingsTunerEngineTest {
         assertEquals(80L, result.winner?.latencyMs)
         assertTrue(result.workingCandidates.any { it.isCurrentProfile })
 
-        // Verify rankCandidates explicitly prefers direct WARP + MTU 1280 over lower-latency LTE relay.
-        val relayFast = result.workingCandidates.first().copy(
-            recipe = result.workingCandidates.first().recipe.copy(server = ServerOption.LTE_FI, mtu = "1200"),
+        // Verify rankCandidates explicitly prefers full MTU 1280 over reduced MTU 1200.
+        val reducedMtuFast = result.workingCandidates.first().copy(
+            recipe = result.workingCandidates.first().recipe.copy(mtu = "1200"),
             latencyMs = 20L
         )
-        val directNormal = result.workingCandidates.first().copy(latencyMs = 95L)
-        val ranked = SettingsTunerEngine.rankCandidates(listOf(relayFast, directNormal))
-        assertEquals(ServerOption.DEFAULT, ranked.first().recipe.server)
+        val fullMtuNormal = result.workingCandidates.first().copy(
+            recipe = result.workingCandidates.first().recipe.copy(mtu = "1280"),
+            latencyMs = 95L
+        )
+        val ranked = SettingsTunerEngine.rankCandidates(listOf(reducedMtuFast, fullMtuNormal))
+        assertEquals("1280", ranked.first().recipe.mtu)
     }
 }

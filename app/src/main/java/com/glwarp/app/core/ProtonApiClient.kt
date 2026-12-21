@@ -14,7 +14,6 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.Callback
-import okhttp3.Dns
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -24,8 +23,6 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
 import java.io.IOException
-import java.net.Inet4Address
-import java.net.InetAddress
 import java.net.SocketTimeoutException
 import java.util.Locale
 import java.util.concurrent.TimeUnit
@@ -51,7 +48,8 @@ class ProtonApiClient(
     private val sessionStore: ProtonSessionStore = InMemoryProtonSessionStore(),
     private val clock: () -> Long = { System.currentTimeMillis() },
     private val maxRetryAttempts: Int = DEFAULT_MAX_RETRY_ATTEMPTS,
-    private val retryDelayMillis: (Int) -> Long = { attempt -> 500L * attempt }
+    private val retryDelayMillis: (Int) -> Long = { attempt -> 500L * attempt },
+    private val tlsSplitClient: OkHttpClient = defaultTlsSplitClient(client)
 ) {
 
     private val mutex = Mutex()
@@ -226,15 +224,31 @@ class ProtonApiClient(
         val totalAttempts = maxRetryAttempts.coerceAtLeast(1)
         var lastException: IOException? = null
         var lastResponse: RawHttpResponse? = null
+        var useTlsSplit = false
 
         for (attempt in 1..totalAttempts) {
             if (attempt > 1) {
+                runCatching { client.connectionPool.evictAll() }
+                runCatching { tlsSplitClient.connectionPool.evictAll() }
                 onProgress?.invoke("Повтор запроса к Proton VPN ($attempt/$totalAttempts)…")
                 val waitMs = retryDelayMillis(attempt - 1).coerceAtLeast(0L)
                 if (waitMs > 0L) delay(waitMs)
             }
             try {
-                val response = executePost(path, bodyJson)
+                val response = if (!useTlsSplit) {
+                    try {
+                        executePost(client, path, bodyJson)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: IOException) {
+                        runCatching { client.connectionPool.evictAll() }
+                        useTlsSplit = true
+                        onProgress?.invoke("Повтор запроса к Proton VPN (TLS-split)…")
+                        executePost(tlsSplitClient, path, bodyJson)
+                    }
+                } else {
+                    executePost(tlsSplitClient, path, bodyJson)
+                }
                 lastResponse = response
                 if (!isRetryableHttpCode(response.code) || attempt == totalAttempts) {
                     return response
@@ -255,7 +269,11 @@ class ProtonApiClient(
     private fun isRetryableHttpCode(code: Int): Boolean =
         code == 408 || code == 429 || code == 502 || code == 503 || code == 504 || code in 520..526
 
-    private suspend fun executePost(path: String, bodyJson: String): RawHttpResponse {
+    private suspend fun executePost(
+        httpClient: OkHttpClient,
+        path: String,
+        bodyJson: String
+    ): RawHttpResponse {
         val url = baseUrl.trimEnd('/') + path
         val request = Request.Builder()
             .url(url)
@@ -264,7 +282,7 @@ class ProtonApiClient(
             .header("Accept", "application/json")
             .build()
         return suspendCancellableCoroutine { continuation ->
-            val call = client.newCall(request)
+            val call = httpClient.newCall(request)
             continuation.invokeOnCancellation { call.cancel() }
             call.enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
@@ -388,16 +406,21 @@ class ProtonApiClient(
         private val ERROR_KEYS = listOf("error", "message", "detail", "reason")
 
         fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
-            .dns(IPv4FirstDns)
+            .dns(ResilientDns())
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(45, TimeUnit.SECONDS)
             .callTimeout(60, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
             .build()
 
-        private val IPv4FirstDns = Dns { hostname ->
-            val resolved: List<InetAddress> = Dns.SYSTEM.lookup(hostname)
-            resolved.sortedBy { if (it is Inet4Address) 0 else 1 }
+        fun defaultTlsSplitClient(base: OkHttpClient): OkHttpClient {
+            val builder = base.newBuilder()
+                .socketFactory(TlsSplitSocketFactory())
+            val baseDns = base.dns
+            if (baseDns is ResilientDns) {
+                builder.dns(baseDns.asDohPreferred())
+            }
+            return builder.build()
         }
     }
 }

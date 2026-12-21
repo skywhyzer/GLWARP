@@ -22,10 +22,12 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.VpnKey
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -35,11 +37,13 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -76,10 +80,12 @@ fun ConfigResultSheet(
     onShare: (GeneratedConfig) -> Unit,
     onSave: (GeneratedConfig) -> Unit,
     onCopy: (GeneratedConfig) -> Unit,
-    onCopyWgUri: (GeneratedConfig) -> Unit
+    onCopyWgUri: (GeneratedConfig) -> Unit,
+    onRename: ((GeneratedConfig, String) -> Unit)? = null
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var showExportHelp by remember { mutableStateOf(false) }
+    var showRenameDialog by remember { mutableStateOf(false) }
     val sni = remember(config.id, config.usedSniDomain, config.content) { config.resolveSniDomain() }
 
     ModalBottomSheet(
@@ -144,6 +150,14 @@ fun ConfigResultSheet(
                 }
 
                 Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (onRename != null) {
+                        IconButton(onClick = { showRenameDialog = true }) {
+                            Icon(
+                                imageVector = Icons.Rounded.Edit,
+                                contentDescription = "Переименовать профиль"
+                            )
+                        }
+                    }
                     HelpIconButton(
                         onClick = { showExportHelp = true },
                         contentDescription = "Справка о действиях с конфигом"
@@ -407,6 +421,53 @@ fun ConfigResultSheet(
         HelpDialog(
             topic = GlwarpHelpTopics.configExport,
             onDismiss = { showExportHelp = false }
+        )
+    }
+
+    if (showRenameDialog && onRename != null) {
+        var nameInput by remember(config.id, config.customTitle) {
+            mutableStateOf(config.customTitle.orEmpty())
+        }
+        AlertDialog(
+            onDismissRequest = { showRenameDialog = false },
+            title = { Text("Переименовать профиль") },
+            text = {
+                OutlinedTextField(
+                    value = nameInput,
+                    onValueChange = { if (it.length <= 64) nameInput = it },
+                    label = { Text("Название профиля") },
+                    placeholder = { Text(config.copy(customTitle = null).displayTitle()) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        onRename(config, nameInput.trim())
+                        showRenameDialog = false
+                    }
+                ) {
+                    Text("Сохранить")
+                }
+            },
+            dismissButton = {
+                Row {
+                    if (!config.customTitle.isNullOrBlank()) {
+                        TextButton(
+                            onClick = {
+                                onRename(config, "")
+                                showRenameDialog = false
+                            }
+                        ) {
+                            Text("Сбросить")
+                        }
+                    }
+                    TextButton(onClick = { showRenameDialog = false }) {
+                        Text("Отмена")
+                    }
+                }
+            }
         )
     }
 }

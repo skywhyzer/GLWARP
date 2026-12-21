@@ -1,7 +1,19 @@
+import java.io.File
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.plugin.compose")
 }
+
+val keystorePropertiesFile = rootProject.file("keystore.properties")
+val keystoreProperties = Properties().apply {
+    if (keystorePropertiesFile.exists()) {
+        keystorePropertiesFile.inputStream().use { load(it) }
+    }
+}
+val hasReleaseKeystore = keystorePropertiesFile.exists()
+val appVersionName = "0.0.1"
 
 android {
     namespace = "com.glwarp.app"
@@ -12,12 +24,27 @@ android {
         minSdk = 26
         targetSdk = 35
         versionCode = 1
-        versionName = "1.0.0"
+        versionName = appVersionName
+    }
+
+    signingConfigs {
+        create("release") {
+            if (hasReleaseKeystore) {
+                storeFile = rootProject.file(keystoreProperties.getProperty("storeFile"))
+                storePassword = keystoreProperties.getProperty("storePassword")
+                keyAlias = keystoreProperties.getProperty("keyAlias")
+                keyPassword = keystoreProperties.getProperty("keyPassword")
+            }
+        }
     }
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            if (hasReleaseKeystore) {
+                signingConfig = signingConfigs.getByName("release")
+            }
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -32,11 +59,29 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
+            excludes += "/META-INF/*.kotlin_module"
+            excludes += "/META-INF/*.version"
+        }
+    }
+}
+
+tasks.configureEach {
+    if (name == "assembleRelease") {
+        doLast {
+            val outputDir = layout.buildDirectory.dir("outputs/apk/release").get().asFile
+            val builtApk = File(outputDir, "app-release.apk")
+            if (builtApk.isFile) {
+                builtApk.copyTo(
+                    File(outputDir, "GLWARP v$appVersionName.apk"),
+                    overwrite = true
+                )
+            }
         }
     }
 }
@@ -63,6 +108,7 @@ dependencies {
     implementation(project(":tunnel"))
     implementation("com.squareup.okhttp3:okhttp:5.3.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+    implementation("com.github.mwiede:jsch:2.28.9")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
 

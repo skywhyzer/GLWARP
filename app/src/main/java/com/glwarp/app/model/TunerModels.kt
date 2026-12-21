@@ -90,7 +90,7 @@ data class TunerRecipe(
             junkPreset = junkPreset,
             awg3Mode = awg3Mode,
             customEndpoint = "",
-            quickConnectVariant = variant.coerceIn(1, 4)
+            quickConnectVariant = variant.coerceIn(1, 6)
         )
     }
 }
@@ -118,7 +118,7 @@ data class SavedNetworkRecipe(
         val awg3 = Awg3Mode.fromId(awg3ModeId)
         val srv = ServerOption.fromId(serverId)
         val dns = DnsOption.fromId(dnsId)
-        val normalizedVariant = variant.coerceIn(1, 4)
+        val normalizedVariant = variant.coerceIn(1, 6)
         return TunerRecipe(
             id = "saved_${profileKey}",
             name = "Сохранённый рецепт ($recipeName)",
@@ -188,7 +188,6 @@ data class TunerUiState(
     val networkIdentity: NetworkIdentity = NetworkIdentity(),
     val selectedGoal: TunerGoal = TunerGoal.TELEGRAM_AND_WEB,
     val selectedMode: TunerMode = TunerMode.FAST,
-    val allowLteRelays: Boolean = true,
     val savedRecipeForNetwork: SavedNetworkRecipe? = null,
     val currentStepIndex: Int = 0,
     val totalPlannedSteps: Int = 0,

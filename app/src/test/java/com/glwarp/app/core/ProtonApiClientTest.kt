@@ -530,4 +530,69 @@ class ProtonApiClientTest {
         assertEquals(3, backend.requests.size)
         assertEquals(initial, store.current())
     }
+
+    @Test
+    fun `network IOException triggers TLS-split fallback for session and servers`() = runTest {
+        val now = 15_000_000L
+        val progress = mutableListOf<String>()
+        val primaryCalls = mutableListOf<String>()
+        val splitBackend = FakeBackend()
+        splitBackend.enqueue(200, """{"ok":true,"session":"tok-split"}""")
+        splitBackend.enqueue(200, """{"ok":true,"servers":[$validServerJson]}""")
+
+        val failingPrimary = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                primaryCalls += chain.request().url.encodedPath
+                throw IOException("simulated DPI reset")
+            }
+            .build()
+
+        val api = ProtonApiClient(
+            client = failingPrimary,
+            baseUrl = "https://proton.test",
+            sessionStore = InMemoryProtonSessionStore(),
+            clock = { now },
+            retryDelayMillis = { 0L },
+            tlsSplitClient = splitBackend.client()
+        )
+
+        val servers = api.fetchServers(onProgress = { progress += it })
+
+        assertEquals(1, servers.size)
+        assertEquals("s1", servers[0].id)
+        assertEquals(listOf("/api/proton/session", "/api/proton/servers"), primaryCalls)
+        assertEquals(
+            listOf("/api/proton/session", "/api/proton/servers"),
+            splitBackend.requests.map { it.path }
+        )
+        assertTrue(progress.any { it.contains("TLS-split") })
+    }
+
+    @Test
+    fun `HTTP 403 and 500 do not trigger TLS-split client`() = runTest {
+        for (statusCode in listOf(403, 500)) {
+            val now = 16_000_000L
+            val store = InMemoryProtonSessionStore(activeCredentials(now))
+            val primaryBackend = FakeBackend()
+            primaryBackend.enqueue(statusCode, """{"ok":false,"error":"http error $statusCode"}""")
+            val splitBackend = FakeBackend()
+
+            val api = ProtonApiClient(
+                client = primaryBackend.client(),
+                baseUrl = "https://proton.test",
+                sessionStore = store,
+                clock = { now },
+                retryDelayMillis = { 0L },
+                tlsSplitClient = splitBackend.client()
+            )
+
+            runCatching { api.fetchServers() }
+
+            assertEquals(1, primaryBackend.requests.size)
+            assertTrue(
+                "tlsSplitClient must not be called for HTTP $statusCode",
+                splitBackend.requests.isEmpty()
+            )
+        }
+    }
 }

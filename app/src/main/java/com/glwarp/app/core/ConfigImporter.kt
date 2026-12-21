@@ -2,6 +2,8 @@ package com.glwarp.app.core
 
 import com.glwarp.app.model.GeneratedConfig
 import com.glwarp.app.model.GeneratorTarget
+import com.glwarp.app.model.VpnProvider
+import com.glwarp.app.vpn.AwgConfigSanitizer
 import java.net.URI
 import java.net.URLDecoder
 import java.util.Locale
@@ -42,9 +44,13 @@ object ConfigImporter {
         "disable_cookies" to "DisableCookies"
     )
 
+    private val PROTON_SERVER_COMMENT_REGEX = Regex("""^[A-Z]{2}[-#]""")
+    private val SERVER_COMMENT_LINE_REGEX = Regex("""^#\s*Server\s*:\s*(.+)$""", RegexOption.IGNORE_CASE)
+
     fun importFromRaw(
         rawInput: String,
-        preferredFileName: String? = null
+        preferredFileName: String? = null,
+        providerOverride: VpnProvider? = null
     ): Result<GeneratedConfig> {
         val trimmed = rawInput.removePrefix("\uFEFF").trim()
         if (trimmed.isBlank()) {
@@ -78,6 +84,12 @@ object ConfigImporter {
                 preferred = preferredFileName?.takeIf { it.isNotBlank() } ?: uriName
             )
             val trimmedConf = confText.trim()
+            val resolvedProvider = providerOverride ?: detectProvider(trimmedConf, endpoint)
+            val serverName = if (resolvedProvider == VpnProvider.SELF_HOSTED) {
+                extractEndpointHost(endpoint).takeIf { it.isNotBlank() }
+            } else {
+                null
+            }
             GeneratedConfig(
                 id = UUID.randomUUID().toString(),
                 fileName = fileName,
@@ -85,10 +97,79 @@ object ConfigImporter {
                 target = GeneratorTarget.IMPORTED,
                 createdAtMillis = System.currentTimeMillis(),
                 summary = summary,
-                usedSniDomain = QuicMaskGenerator.extractSniFromConfig(trimmedConf)
+                usedSniDomain = QuicMaskGenerator.extractSniFromConfig(trimmedConf),
+                provider = resolvedProvider,
+                serverName = serverName
             )
         }
     }
+
+    internal fun detectProvider(confText: String, endpoint: String): VpnProvider {
+        if (AwgConfigSanitizer.hasServerSideAwgKeys(confText)) {
+            return VpnProvider.SELF_HOSTED
+        }
+
+        val host = extractEndpointHost(endpoint).lowercase(Locale.US)
+        val publicKey = extractField(confText, "PublicKey", section = "peer")
+        val address = extractField(confText, "Address", section = "interface").orEmpty()
+        val dns = extractField(confText, "DNS", section = "interface").orEmpty()
+        val serverComment = extractServerComment(confText)
+
+        val matchesWarpPrefix = host.isNotBlank() && ConfigGenerator.prefixes.any { prefix ->
+            val cleanPrefix = prefix.lowercase(Locale.US)
+            if (cleanPrefix.endsWith(".")) {
+                host.startsWith(cleanPrefix)
+            } else {
+                host == cleanPrefix || host.startsWith("$cleanPrefix.")
+            }
+        }
+        val isWarp = matchesWarpPrefix ||
+            host.startsWith("162.159.") ||
+            host.startsWith("188.114.") ||
+            host.endsWith(".cloudflareclient.com") ||
+            host == "engage.cloudflareclient.com" ||
+            publicKey == WireGuardHandshakeBuilder.CLOUDFLARE_WARP_PUBLIC_KEY
+        if (isWarp) {
+            return VpnProvider.CLOUDFLARE_WARP
+        }
+
+        val isProtonServerComment = serverComment != null && (
+            serverComment.contains("-FREE", ignoreCase = true) ||
+                PROTON_SERVER_COMMENT_REGEX.containsMatchIn(serverComment)
+            )
+        val isProton = host.endsWith(".protonvpn.net") ||
+            host.endsWith(".protonvpn.com") ||
+            isProtonServerComment ||
+            (address.contains("10.2.0.2/32") && dns.contains("10.2.0.1"))
+        if (isProton) {
+            return VpnProvider.PROTON_VPN
+        }
+
+        return VpnProvider.SELF_HOSTED
+    }
+
+    private fun extractEndpointHost(endpoint: String): String {
+        val clean = endpoint.trim()
+        if (clean.isBlank()) return ""
+        return when {
+            clean.startsWith("[") && clean.contains("]:") -> clean.substring(1, clean.indexOf("]:")).trim()
+            clean.startsWith("[") && clean.endsWith("]") -> clean.substring(1, clean.length - 1).trim()
+            clean.count { it == ':' } >= 2 -> clean
+            clean.contains(':') -> clean.substringBeforeLast(':').trim()
+            else -> clean
+        }
+    }
+
+    private fun extractServerComment(confText: String): String? =
+        confText.lineSequence()
+            .mapNotNull { rawLine ->
+                SERVER_COMMENT_LINE_REGEX.matchEntire(rawLine.trim())
+                    ?.groupValues
+                    ?.getOrNull(1)
+                    ?.trim()
+                    ?.takeIf { it.isNotBlank() }
+            }
+            .firstOrNull()
 
     private fun convertWgUriToConf(rawUri: String): Result<Pair<String, String?>> {
         return runCatching {
@@ -218,20 +299,28 @@ object ConfigImporter {
         }
     }
 
-    private fun extractField(confText: String, targetKey: String): String? =
-        confText.lineSequence()
-            .map { it.trim() }
-            .firstOrNull { line ->
-                val eq = line.indexOf('=')
-                eq > 0 && line.substring(0, eq).trim().equals(targetKey, ignoreCase = true)
+    private fun extractField(confText: String, targetKey: String, section: String? = null): String? {
+        var currentSection = ""
+        for (rawLine in confText.lineSequence()) {
+            val line = rawLine.trim()
+            if (line.isEmpty() || line.startsWith("#") || line.startsWith(";")) continue
+            if (line.startsWith("[") && line.endsWith("]")) {
+                currentSection = line.substring(1, line.length - 1).trim().lowercase(Locale.US)
+                continue
             }
-            ?.substringAfter('=')
-            ?.trim()
-            ?.takeIf { it.isNotBlank() }
+            if (section != null && currentSection != section) continue
+            val eq = line.indexOf('=')
+            if (eq > 0 && line.substring(0, eq).trim().equals(targetKey, ignoreCase = true)) {
+                return line.substring(eq + 1).trim().takeIf { it.isNotBlank() }
+            }
+        }
+        return null
+    }
 
     private fun hasParameters(confText: String, targetKeys: Set<String>): Boolean =
         confText.lineSequence().any { rawLine ->
             val line = rawLine.trim()
+            if (line.isEmpty() || line.startsWith("#") || line.startsWith(";")) return@any false
             val eq = line.indexOf('=')
             if (eq <= 0) return@any false
             val key = line.substring(0, eq).trim().lowercase(Locale.US)

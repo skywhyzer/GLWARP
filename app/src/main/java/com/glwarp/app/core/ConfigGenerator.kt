@@ -18,6 +18,7 @@ import com.glwarp.app.model.extractEndpoint
 import com.glwarp.app.model.resolveSniDomain
 import java.net.InetAddress
 import java.net.URLEncoder
+import java.security.SecureRandom
 import java.util.Locale
 import java.util.UUID
 import kotlin.random.Random
@@ -33,7 +34,8 @@ class ConfigGenerator(
 
     /**
      * Generates an AmneziaWG `.conf` configuration for [variant] (1 = static I1, 2 = QUIC mask,
-     * 3 = SIP I1+I2, 4 = combined QUIC I1 + I2 + I3).
+     * 3 = dynamic SIP OPTIONS, 4 = combined QUIC I1 + I2 + I3, 5 = STUN Binding Request,
+     * 6 = DNS Query).
      */
     fun generateAmneziaWg(
         variant: Int,
@@ -41,20 +43,32 @@ class ConfigGenerator(
         creds: WarpCredentials,
         customI1Override: String? = null,
         endpointMemory: EndpointMemorySnapshot = EndpointMemorySnapshot(),
-        preferFreshSni: Boolean = false
+        preferFreshSni: Boolean = false,
+        excludeEndpoints: Set<String> = emptySet(),
+        preferFreshEndpoint: Boolean = false
     ): GeneratedConfig {
-        require(variant in 1..4) { "Unsupported AmneziaWG variant: $variant" }
+        require(variant in 1..6) { "Unsupported AmneziaWG variant: $variant" }
 
         val randomNumber = random.nextInt(10, 100)
-        val endpoint = generateEndpoint(settings, endpointMemory)
-            ?: throw IllegalStateException("Не удалось подобрать допустимый Endpoint для выбранного сервера")
+        val endpoint = generateEndpoint(
+            settings = settings,
+            endpointMemory = endpointMemory,
+            excludeEndpoints = excludeEndpoints,
+            preferFreshEndpoint = preferFreshEndpoint
+        ) ?: throw IllegalStateException("Не удалось подобрать допустимый Endpoint для выбранного сервера")
+        val mtuVal = resolveMtu(settings.mtu)
+        val quicPadTo = QuicMaskGenerator.safePadToForMtu(
+            mtu = mtuVal.toIntOrNull() ?: AwgConfigValidator.DEFAULT_MTU,
+            ipv6Enabled = settings.ipv6Enabled
+        )
         val (i1Value, selectedSni) = resolveI1Value(
             variant = variant,
             settings = settings,
             customI1Override = customI1Override,
             endpointMemory = endpointMemory,
             preferFreshSni = preferFreshSni,
-            preferRuSni = false
+            preferRuSni = false,
+            quicPadTo = quicPadTo
         )
 
         val address = if (settings.ipv6Enabled && creds.clientIpv6.isNotBlank()) {
@@ -62,8 +76,7 @@ class ConfigGenerator(
         } else {
             creds.clientIpv4
         }
-        val dns = resolveDns(settings.dns, settings.ipv6Enabled)
-        val mtuVal = resolveMtu(settings.mtu)
+        val dns = resolveEffectiveDns(settings)
         val allowedIps = resolveAllowedIps(settings)
         val persistentKeepalive = resolvePersistentKeepalive(
             settings.keepaliveEnabled,
@@ -119,20 +132,26 @@ class ConfigGenerator(
         endpointMemory: EndpointMemorySnapshot = EndpointMemorySnapshot(),
         preferFreshSni: Boolean = false
     ): GeneratedConfig {
-        require(variant in 1..4) { "Неподдерживаемый вариант AmneziaWG: $variant" }
+        require(variant in 1..6) { "Неподдерживаемый вариант AmneziaWG: $variant" }
         require(wgPrivateKeyBase64.isNotBlank()) { "Не указан приватный ключ WireGuard" }
         require(server.entryIp.isNotBlank() && server.publicKey.isNotBlank()) {
             "Не указаны данные сервера Proton VPN"
         }
 
         val effectivePort = if (port in 1..65535) port else ProtonDefaults.DEFAULT_PORT
+        val mtuVal = resolveMtu(settings.mtu)
+        val quicPadTo = QuicMaskGenerator.safePadToForMtu(
+            mtu = mtuVal.toIntOrNull() ?: AwgConfigValidator.DEFAULT_MTU,
+            ipv6Enabled = settings.ipv6Enabled
+        )
         val (i1Value, selectedSni) = resolveI1Value(
             variant = variant,
             settings = settings,
             customI1Override = customI1Override,
             endpointMemory = endpointMemory,
             preferFreshSni = preferFreshSni,
-            preferRuSni = true
+            preferRuSni = true,
+            quicPadTo = quicPadTo
         )
 
         val address = if (settings.ipv6Enabled) {
@@ -142,8 +161,7 @@ class ConfigGenerator(
         }
         // Proton's internal 10.2.0.1 DNS is not reachable on all servers; use the user's
         // selected DNS option (Cloudflare 1.1.1.1 by default) routed through the tunnel.
-        val dns = resolveDns(settings.dns, settings.ipv6Enabled)
-        val mtuVal = resolveMtu(settings.mtu)
+        val dns = resolveEffectiveDns(settings)
         val allowedIps = resolveProtonAllowedIps(settings, dns)
         val persistentKeepalive = resolvePersistentKeepalive(
             settings.keepaliveEnabled,
@@ -218,6 +236,9 @@ class ConfigGenerator(
         1 -> GeneratorTarget.AWG_V1
         2 -> GeneratorTarget.AWG_V2
         3 -> GeneratorTarget.AWG_V3
+        4 -> GeneratorTarget.AWG_V4
+        5 -> GeneratorTarget.AWG_V5
+        6 -> GeneratorTarget.AWG_V6
         else -> GeneratorTarget.AWG_V4
     }
 
@@ -227,7 +248,8 @@ class ConfigGenerator(
         customI1Override: String?,
         endpointMemory: EndpointMemorySnapshot,
         preferFreshSni: Boolean,
-        preferRuSni: Boolean
+        preferRuSni: Boolean,
+        quicPadTo: Int = QuicMaskGenerator.DEFAULT_PAD_TO
     ): Pair<String, String?> {
         val customDomain = settings.customI1Domain.trim()
         val blockedLower = BLOCKED_SNI_DOMAINS.mapTo(HashSet()) { it.lowercase(Locale.US) }
@@ -245,17 +267,32 @@ class ConfigGenerator(
                     preferRuDomains = preferRu
                 ) ?: throw IllegalStateException("Нет допустимого SNI-домена: все кандидаты заблокированы")
             }
+            variant == 6 -> {
+                selectQuicSniDomain(
+                    preferredSni = null,
+                    excludeDomains = emptySet(),
+                    preferRuDomains = true,
+                    ruDomains = neutralRuDomains,
+                    cfDomains = emptyList()
+                )
+            }
             else -> null
         }
         val i1Value = when {
             hasCustomI1 -> {
-                val baseI1 = customI1Override ?: QuicMaskGenerator.generateI1Line(selectedSni!!)
-                if (variant == 4) "$baseI1\n$AWG_V4_I2\n$AWG_V4_I3" else baseI1
+                val baseI1 = customI1Override ?: QuicMaskGenerator.generateI1Line(selectedSni!!, padTo = quicPadTo)
+                if (variant == 4) {
+                    "$baseI1\n${generateVariant4I2Line()}\n${generateVariant4I3Line()}"
+                } else {
+                    baseI1
+                }
             }
             variant == 1 -> AWG_V1_I1
-            variant == 2 -> QuicMaskGenerator.generateI1Line(selectedSni!!)
-            variant == 3 -> "$AWG_V3_I1\n$AWG_V3_I2"
-            else -> "${QuicMaskGenerator.generateI1Line(selectedSni!!)}\n$AWG_V4_I2\n$AWG_V4_I3"
+            variant == 2 -> QuicMaskGenerator.generateI1Line(selectedSni!!, padTo = quicPadTo)
+            variant == 3 -> ProtocolMaskGenerator.generateSipI1Line()
+            variant == 5 -> ProtocolMaskGenerator.generateStunI1Line()
+            variant == 6 -> ProtocolMaskGenerator.generateDnsI1Line(domain = selectedSni)
+            else -> "${QuicMaskGenerator.generateI1Line(selectedSni!!, padTo = quicPadTo)}\n${generateVariant4I2Line()}\n${generateVariant4I3Line()}"
         }
         return i1Value to selectedSni
     }
@@ -450,7 +487,8 @@ class ConfigGenerator(
         config: GeneratedConfig,
         settings: GeneratorSettings,
         endpointMemory: EndpointMemorySnapshot = EndpointMemorySnapshot(),
-        excludeEndpoints: Set<String> = emptySet()
+        excludeEndpoints: Set<String> = emptySet(),
+        preferFreshEndpoint: Boolean = false
     ): GeneratedConfig {
         val currentEndpoint = config.extractEndpoint()
         val effectiveExclusions = buildSet {
@@ -461,12 +499,16 @@ class ConfigGenerator(
         val tempExcluded = endpointMemory.recentlyFailedEndpoints.cleanEndpointSet()
         val newEndpoint = if (settings.customEndpoint.isNotBlank()) {
             val host = parseCustomEndpoint(settings.customEndpoint).formattedHost
-            val verifiedMatch = endpointMemory.verifiedEndpoints.firstOrNull {
-                extractHost(it).equals(host, ignoreCase = true) &&
-                    it !in hardExcluded &&
-                    it !in tempExcluded
-            } ?: endpointMemory.verifiedEndpoints.firstOrNull {
-                extractHost(it).equals(host, ignoreCase = true) && it !in hardExcluded
+            val verifiedMatch = if (preferFreshEndpoint) {
+                null
+            } else {
+                endpointMemory.verifiedEndpoints.firstOrNull {
+                    extractHost(it).equals(host, ignoreCase = true) &&
+                        it !in hardExcluded &&
+                        it !in tempExcluded
+                } ?: endpointMemory.verifiedEndpoints.firstOrNull {
+                    extractHost(it).equals(host, ignoreCase = true) && it !in hardExcluded
+                }
             }
             if (verifiedMatch != null) {
                 verifiedMatch
@@ -483,8 +525,12 @@ class ConfigGenerator(
                 "$host:${candidatePorts.random(random)}"
             }
         } else {
-            generateEndpoint(settings, endpointMemory, effectiveExclusions)
-                ?: throw IllegalStateException("Не удалось подобрать допустимый Endpoint: все кандидаты исключены")
+            generateEndpoint(
+                settings = settings,
+                endpointMemory = endpointMemory,
+                excludeEndpoints = effectiveExclusions,
+                preferFreshEndpoint = preferFreshEndpoint
+            ) ?: throw IllegalStateException("Не удалось подобрать допустимый Endpoint: все кандидаты исключены")
         }
 
         return replaceEndpoint(config, newEndpoint)
@@ -535,12 +581,15 @@ class ConfigGenerator(
                 preferRuDomains = true
             )
             ?: throw IllegalStateException("Нет допустимого SNI-домена: все кандидаты заблокированы")
-        val newI1Line = QuicMaskGenerator.generateI1Line(newSni)
-        val contentWithoutSipI2 = removeExactLine(config.content, AWG_V3_I2)
-        val updatedContent = if (I1_LINE_REGEX.containsMatchIn(contentWithoutSipI2)) {
-            I1_LINE_REGEX.replaceFirst(contentWithoutSipI2, Regex.escapeReplacement(newI1Line))
+        val newI1Line = QuicMaskGenerator.generateI1Line(
+            newSni,
+            padTo = QuicMaskGenerator.safePadToForConfig(config.content)
+        )
+        val contentWithoutLegacySipI2 = removeExactLine(config.content, LEGACY_SIP_I2)
+        val updatedContent = if (I1_LINE_REGEX.containsMatchIn(contentWithoutLegacySipI2)) {
+            I1_LINE_REGEX.replaceFirst(contentWithoutLegacySipI2, Regex.escapeReplacement(newI1Line))
         } else {
-            insertLineInInterface(contentWithoutSipI2, newI1Line)
+            insertLineInInterface(contentWithoutLegacySipI2, newI1Line)
         }
         val endpoint = config.extractEndpoint()
         val summary = buildString {
@@ -650,12 +699,14 @@ class ConfigGenerator(
         settings: GeneratorSettings,
         count: Int = 6,
         currentEndpoint: String? = null,
-        endpointMemory: EndpointMemorySnapshot = EndpointMemorySnapshot()
+        endpointMemory: EndpointMemorySnapshot = EndpointMemorySnapshot(),
+        excludeEndpoints: Set<String> = emptySet()
     ): List<String> {
         if (count <= 0) return emptyList()
         val excluded = buildSet {
             currentEndpoint?.trim()?.takeIf { it.isNotBlank() }?.let(::add)
             addAll(endpointMemory.recentlyFailedEndpoints)
+            addAll(excludeEndpoints)
         }
         val candidates = LinkedHashSet<String>()
 
@@ -683,32 +734,22 @@ class ConfigGenerator(
             .take(2)
             .forEach { if (candidates.size < count) candidates.add(it) }
 
-        if (settings.server == ServerOption.DEFAULT) {
-            val shuffledPrefixes = prefixes.shuffled(random)
-            val shuffledPorts = ports.shuffled(random)
-            var prefixIndex = 0
-            var portIndex = 0
-            var attempts = 0
-            val maxAttempts = maxOf(count * 8, prefixes.size * 2)
-            while (candidates.size < count && attempts < maxAttempts) {
-                val prefix = shuffledPrefixes[prefixIndex % shuffledPrefixes.size]
-                val port = shuffledPorts[portIndex % shuffledPorts.size]
-                val candidate = formatEndpointForPrefix(prefix, port)
-                prefixIndex++
-                portIndex++
-                attempts++
-                if (candidate !in excluded) {
-                    candidates.add(candidate)
-                }
-            }
-        } else {
-            val host = settings.server.host ?: "pl.llimonix.pw"
-            for (port in ports.shuffled(random)) {
-                if (candidates.size >= count) break
-                val candidate = "$host:$port"
-                if (candidate !in excluded) {
-                    candidates.add(candidate)
-                }
+        val shuffledPrefixes = resilientLtePrefixes.shuffled(random) +
+            prefixes.filter { it !in resilientLtePrefixes }.shuffled(random)
+        val shuffledPorts = ports.shuffled(random)
+        var prefixIndex = 0
+        var portIndex = 0
+        var attempts = 0
+        val maxAttempts = maxOf(count * 8, prefixes.size * 2)
+        while (candidates.size < count && attempts < maxAttempts) {
+            val prefix = shuffledPrefixes[prefixIndex % shuffledPrefixes.size]
+            val port = shuffledPorts[portIndex % shuffledPorts.size]
+            val candidate = formatEndpointForPrefix(prefix, port)
+            prefixIndex++
+            portIndex++
+            attempts++
+            if (candidate !in excluded) {
+                candidates.add(candidate)
             }
         }
 
@@ -759,7 +800,8 @@ class ConfigGenerator(
     fun generateEndpoint(
         settings: GeneratorSettings,
         endpointMemory: EndpointMemorySnapshot = EndpointMemorySnapshot(),
-        excludeEndpoints: Set<String> = emptySet()
+        excludeEndpoints: Set<String> = emptySet(),
+        preferFreshEndpoint: Boolean = false
     ): String? {
         val hardExcluded = excludeEndpoints.cleanEndpointSet()
         val tempExcluded = endpointMemory.recentlyFailedEndpoints.cleanEndpointSet()
@@ -772,15 +814,19 @@ class ConfigGenerator(
                     ?: fixed.takeIf { it !in hardExcluded }
             }
 
-            val verifiedCustom = endpointMemory.verifiedEndpoints.firstOrNull {
-                val candidate = it.trim()
-                extractHost(candidate).equals(parsed.formattedHost, ignoreCase = true) &&
-                    candidate !in hardExcluded &&
-                    candidate !in tempExcluded
-            } ?: endpointMemory.verifiedEndpoints.firstOrNull {
-                val candidate = it.trim()
-                extractHost(candidate).equals(parsed.formattedHost, ignoreCase = true) &&
-                    candidate !in hardExcluded
+            val verifiedCustom = if (preferFreshEndpoint) {
+                null
+            } else {
+                endpointMemory.verifiedEndpoints.firstOrNull {
+                    val candidate = it.trim()
+                    extractHost(candidate).equals(parsed.formattedHost, ignoreCase = true) &&
+                        candidate !in hardExcluded &&
+                        candidate !in tempExcluded
+                } ?: endpointMemory.verifiedEndpoints.firstOrNull {
+                    val candidate = it.trim()
+                    extractHost(candidate).equals(parsed.formattedHost, ignoreCase = true) &&
+                        candidate !in hardExcluded
+                }
             }
             if (verifiedCustom != null) return verifiedCustom.trim()
 
@@ -794,16 +840,24 @@ class ConfigGenerator(
             return "${parsed.formattedHost}:${availablePorts.random(random)}"
         }
 
-        val verified = endpointMemory.verifiedEndpoints.firstOrNull {
-            val candidate = it.trim()
-            endpointMatchesServer(candidate, settings.server) &&
-                candidate !in hardExcluded &&
-                candidate !in tempExcluded
-        } ?: endpointMemory.verifiedEndpoints.firstOrNull {
-            val candidate = it.trim()
-            endpointMatchesServer(candidate, settings.server) && candidate !in hardExcluded
+        val verified = if (preferFreshEndpoint) {
+            null
+        } else {
+            endpointMemory.verifiedEndpoints.firstOrNull {
+                val candidate = it.trim()
+                endpointMatchesServer(candidate, settings.server) &&
+                    candidate !in hardExcluded &&
+                    candidate !in tempExcluded
+            } ?: endpointMemory.verifiedEndpoints.firstOrNull {
+                val candidate = it.trim()
+                endpointMatchesServer(candidate, settings.server) && candidate !in hardExcluded
+            }
         }
         if (verified != null) return verified.trim()
+
+        if (preferFreshEndpoint) {
+            pickFreshEndpoint(settings, hardExcluded, tempExcluded)?.let { return it }
+        }
 
         var tempCandidate: String? = null
         repeat(48) {
@@ -814,13 +868,77 @@ class ConfigGenerator(
         }
         if (tempCandidate != null) return tempCandidate
 
-        if (settings.server != ServerOption.DEFAULT) {
-            val host = settings.server.host ?: "pl.llimonix.pw"
-            val cleanPorts = ports.filter { port -> "$host:$port" !in hardExcluded }
-            if (cleanPorts.isNotEmpty()) return "$host:${cleanPorts.random(random)}"
-            return null
+        if (preferFreshEndpoint) {
+            val fallbackVerified = endpointMemory.verifiedEndpoints.firstOrNull {
+                val candidate = it.trim()
+                endpointMatchesServer(candidate, settings.server) &&
+                    candidate !in hardExcluded &&
+                    candidate !in tempExcluded
+            }
+            if (fallbackVerified != null) return fallbackVerified.trim()
         }
+
         return null
+    }
+
+    /**
+     * Picks a random endpoint for fresh configs, preferring WARP prefixes whose subnet is not
+     * represented in the already excluded/known endpoints, and resilient LTE/WARP ports first.
+     */
+    private fun pickFreshEndpoint(
+        settings: GeneratorSettings,
+        hardExcluded: Set<String>,
+        tempExcluded: Set<String>
+    ): String? {
+        val host = settings.server.host
+        if (settings.server != ServerOption.DEFAULT && host != null) {
+            val orderedPorts = ports.shuffled(random)
+            return orderedPorts.firstOrNull { port ->
+                val candidate = "$host:$port"
+                candidate !in hardExcluded && candidate !in tempExcluded
+            }?.let { "$host:$it" } ?: orderedPorts.firstOrNull { port ->
+                "$host:$port" !in hardExcluded
+            }?.let { "$host:$it" }
+        }
+
+        val excludedPrefixes = hardExcluded.mapNotNull { endpointPrefixOf(it) }.toSet()
+        val freshPrefixes = if (excludedPrefixes.isNotEmpty()) {
+            prefixes.filter { it !in excludedPrefixes }.ifEmpty { prefixes }
+        } else {
+            prefixes
+        }
+        val shuffledPrefixes = freshPrefixes.shuffled(random)
+        val orderedPorts = (
+            resilientLtePorts.shuffled(random) +
+                ports.filter { it !in resilientLtePorts }.shuffled(random)
+            )
+        val maxAttempts = maxOf(shuffledPrefixes.size * 4, 64)
+        var tempCandidate: String? = null
+        for (attempt in 0 until maxAttempts) {
+            val prefix = shuffledPrefixes[attempt % shuffledPrefixes.size]
+            val port = orderedPorts[(attempt / shuffledPrefixes.size + attempt) % orderedPorts.size]
+            val candidate = formatEndpointForPrefix(prefix, port)
+            if (candidate in hardExcluded) continue
+            if (candidate !in tempExcluded) return candidate
+            if (tempCandidate == null) tempCandidate = candidate
+        }
+        return tempCandidate
+    }
+
+    private fun endpointPrefixOf(endpoint: String): String? {
+        val host = extractHost(endpoint).trim('[', ']').lowercase(Locale.US)
+        if (host.isBlank()) return null
+        val matched = prefixes.firstOrNull { prefix ->
+            val clean = prefix.lowercase(Locale.US)
+            if (clean.endsWith(".")) {
+                host.startsWith(clean)
+            } else {
+                host == clean || host.startsWith("$clean.")
+            }
+        }
+        if (matched != null) return matched
+        val parts = host.split('.')
+        return if (parts.size == 4) "${parts[0]}.${parts[1]}." else host
     }
 
     /**
@@ -883,7 +1001,8 @@ class ConfigGenerator(
         }
         val hardExcluded = excludeEndpoints.cleanEndpointSet()
         val tempExcluded = endpointMemory.recentlyFailedEndpoints.cleanEndpointSet()
-        val shuffledPrefixes = prefixes.shuffled(random)
+        val shuffledPrefixes = resilientLtePrefixes.shuffled(random) +
+            prefixes.filter { it !in resilientLtePrefixes }.shuffled(random)
         val prioritizedPorts = resilientLtePorts.shuffled(random) +
             ports.filter { it !in resilientLtePorts }.shuffled(random)
 
@@ -1059,17 +1178,25 @@ class ConfigGenerator(
 
     internal fun generateRandomEndpoint(server: ServerOption): String {
         val port = ports.random(random)
-        if (server == ServerOption.DEFAULT) {
+        val host = server.host
+        if (server == ServerOption.DEFAULT || host == null) {
             val prefix = prefixes.random(random)
             return formatEndpointForPrefix(prefix, port)
         }
-        val host = server.host ?: "pl.llimonix.pw"
         return "$host:$port"
     }
 
     private fun resolveMtu(mtu: String): String = mtu.trim().ifEmpty { "1280" }
 
-    private fun resolveDns(dns: DnsOption, ipv6Enabled: Boolean): String {
+    fun resolveEffectiveDns(settings: GeneratorSettings): String =
+        resolveDns(settings.dns, settings.ipv6Enabled, settings.customDns)
+
+    private fun resolveDns(dns: DnsOption, ipv6Enabled: Boolean, customDns: String = ""): String {
+        if (dns == DnsOption.CUSTOM) {
+            val sanitized = GeneratorSettings.sanitizeCustomDns(customDns, ipv6Enabled)
+            if (!sanitized.isNullOrBlank()) return sanitized
+            return resolveDns(DnsOption.CLOUDFLARE, ipv6Enabled)
+        }
         return if (ipv6Enabled) {
             dns.servers
         } else {
@@ -1262,13 +1389,25 @@ class ConfigGenerator(
         )
 
         val resilientLtePorts = listOf(
-            500, 4500, 1701, 2408, 854, 894, 7156, 859, 908, 1180
+            2408, 500, 4500, 1701, 854, 894, 7156, 859, 908, 1180
+        )
+
+        val resilientLtePrefixes = listOf(
+            "188.114.96.",
+            "188.114.97.",
+            "188.114.98.",
+            "188.114.99.",
+            "162.159.192.",
+            "162.159.193.",
+            "162.159.195.",
+            "162.159.204."
         )
 
         val prefixes = listOf(
             "162.159.192.",
             "162.159.193.",
             "162.159.195.",
+            "162.159.204.",
             "engage.cloudflareclient.com",
             "8.39.125.125",
             "8.6.112.112",
@@ -1292,15 +1431,25 @@ class ConfigGenerator(
         private const val AWG_V1_TAG = "<b 0x$AWG_V1_HEX>"
         const val AWG_V1_I1 = "I1 = $AWG_V1_TAG"
 
-        private const val AWG_V3_I1_TAG =
-            "<b 0x494e56495445207369703a626f624062696c6f78692e636f6d205349502f322e300d0a5669613a205349502f322e302f55445020706333332e61746c616e74612e636f6d3b6272616e63683d7a39684734624b3737366173646864730d0a4d61782d466f7277617264733a2037300d0a546f3a20426f62203c7369703a626f624062696c6f78692e636f6d3e0d0a46726f6d3a20416c696365203c7369703a616c6963654061746c616e74612e636f6d3e3b7461673d313932383330313737340d0a43616c6c2d49443a20613834623463373665363637313040706333332e61746c616e74612e636f6d0d0a435365713a2033313431353920494e564954450d0a436f6e746163743a203c7369703a616c69636540706333332e61746c616e74612e636f6d3e0d0a436f6e74656e742d547970653a206170706c69636174696f6e2f7364700d0a436f6e74656e742d4c656e6774683a20300d0a0d0a>"
-        private const val AWG_V3_I2_TAG =
-            "<b 0x5349502f322e302031303020547279696e670d0a5669613a205349502f322e302f55445020706333332e61746c616e74612e636f6d3b6272616e63683d7a39684734624b3737366173646864730d0a546f3a20426f62203c7369703a626f624062696c6f78692e636f6d3e0d0a46726f6d3a20416c696365203c7369703a616c6963654061746c616e74612e636f6d3e3b7461673d313932383330313737340d0a43616c6c2d49443a20613834623463373665363637313040706333332e61746c616e74612e636f6d0d0a435365713a2033313431353920494e564954450d0a436f6e74656e742d4c656e6774683a20300d0a0d0a>"
+        // Kept solely so rerollSni cleans up legacy static SIP I2 lines in older saved configs.
+        private const val LEGACY_SIP_I2 =
+            "I2 = <b 0x5349502f322e302031303020547279696e670d0a5669613a205349502f322e302f55445020706333332e61746c616e74612e636f6d3b6272616e63683d7a39684734624b3737366173646864730d0a546f3a20426f62203c7369703a626f624062696c6f78692e636f6d3e0d0a46726f6d3a20416c696365203c7369703a616c6963654061746c616e74612e636f6d3e3b7461673d313932383330313737340d0a43616c6c2d49443a20613834623463373665363637313040706333332e61746c616e74612e636f6d0d0a435365713a2033313431353920494e564954450d0a436f6e746163742d547970653a206170706c69636174696f6e2f7364700d0a436f6e74656e742d4c656e6774683a20300d0a0d0a>"
 
-        const val AWG_V3_I1 = "I1 = $AWG_V3_I1_TAG"
-        const val AWG_V3_I2 = "I2 = $AWG_V3_I2_TAG"
+        private val secureRandom = SecureRandom()
 
-        const val AWG_V4_I2 = "I2 = <b 0xc00000000108><r 24>"
-        const val AWG_V4_I3 = "I3 = <r 53>"
+        internal const val AWG_V4_I2_RAND_MIN = 16
+        internal const val AWG_V4_I2_RAND_MAX = 48
+        internal const val AWG_V4_I3_RAND_MIN = 32
+        internal const val AWG_V4_I3_RAND_MAX = 96
+
+        internal fun generateVariant4I2Line(random: SecureRandom = secureRandom): String {
+            val len = AWG_V4_I2_RAND_MIN + random.nextInt(AWG_V4_I2_RAND_MAX - AWG_V4_I2_RAND_MIN + 1)
+            return "I2 = <b 0xc00000000108><r $len>"
+        }
+
+        internal fun generateVariant4I3Line(random: SecureRandom = secureRandom): String {
+            val len = AWG_V4_I3_RAND_MIN + random.nextInt(AWG_V4_I3_RAND_MAX - AWG_V4_I3_RAND_MIN + 1)
+            return "I3 = <r $len>"
+        }
     }
 }

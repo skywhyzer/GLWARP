@@ -2,6 +2,7 @@ package com.glwarp.app
 
 import android.Manifest
 import android.app.Activity
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -21,6 +22,7 @@ import com.glwarp.app.data.ConfigExporter
 import com.glwarp.app.ui.GlwarpApp
 import com.glwarp.app.ui.theme.GlwarpTheme
 import com.glwarp.app.viewmodel.GlwarpViewModel
+import com.glwarp.app.vpn.GlwarpTileService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -45,6 +47,16 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.RequestPermission()
     ) { _ ->
         // VPN connection proceeds regardless of notification permission outcome.
+    }
+
+    private val installPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { _ ->
+        val vm = ViewModelProvider(
+            this,
+            GlwarpViewModel.Factory(application)
+        )[GlwarpViewModel::class.java]
+        vm.onInstallPermissionResult()
     }
 
     private val importConfigLauncher = registerForActivityResult(
@@ -130,9 +142,32 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun handleTileConnectIntent(intent: Intent?) {
+        if (intent?.getBooleanExtra(GlwarpTileService.EXTRA_QUICK_TOGGLE_CONNECT, false) == true) {
+            intent.removeExtra(GlwarpTileService.EXTRA_QUICK_TOGGLE_CONNECT)
+            val vm = ViewModelProvider(
+                this,
+                GlwarpViewModel.Factory(application)
+            )[GlwarpViewModel::class.java]
+            if (vm.uiState.value.vpnStatus.state == com.glwarp.app.model.VpnConnectionState.DISCONNECTED ||
+                vm.uiState.value.vpnStatus.state == com.glwarp.app.model.VpnConnectionState.ERROR
+            ) {
+                ensureNotificationPermission()
+                vm.onToggleQuickConnect()
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleTileConnectIntent(intent)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        handleTileConnectIntent(intent)
 
         setContent {
             val viewModel: GlwarpViewModel = viewModel(
@@ -209,6 +244,15 @@ class MainActivity : ComponentActivity() {
                     },
                     onRequestVpnPermission = { intent ->
                         vpnPermissionLauncher.launch(intent)
+                    },
+                    onRequestInstallPermission = { intent ->
+                        runCatching { installPermissionLauncher.launch(intent) }
+                            .onFailure {
+                                viewModel.notifyMessage(
+                                    "Не удалось открыть настройки разрешения установки",
+                                    isError = true
+                                )
+                            }
                     },
                     onEnsureNotificationPermission = {
                         ensureNotificationPermission()

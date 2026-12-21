@@ -70,108 +70,129 @@ class SettingsRepository(context: Context) {
         prefs.edit().putString(KEY_SETTINGS, toJson(value).toString()).apply()
     }
 
-    private fun toJson(s: GeneratorSettings): JSONObject = JSONObject().apply {
-        put("dns", s.dns.id)
-        put("server", s.server.id)
-        put("excludeLan", s.excludeLan)
-        put("selectedSites", JSONArray().apply {
-            s.selectedSites.forEach { put(it.id) }
-        })
-        put("mtu", s.mtu)
-        put("ipv6Enabled", s.ipv6Enabled)
-        put("keepaliveEnabled", s.keepaliveEnabled)
-        put("keepaliveSeconds", s.keepaliveSeconds)
-        put("customI1Enabled", s.customI1Enabled)
-        put("customI1Domain", s.customI1Domain)
-        put("junkPreset", s.junkPreset.id)
-        put("customJc", s.customJc)
-        put("customJmin", s.customJmin)
-        put("customJmax", s.customJmax)
-        put("awg3Mode", s.awg3Mode.id)
-        put("customContentPadding", s.customContentPadding)
-        put("customRekeyAfterTime", s.customRekeyAfterTime)
-        put("customDisableCookies", s.customDisableCookies)
-        put("customEndpoint", s.customEndpoint)
-        put("quickConnectVariant", s.quickConnectVariant)
-        put("themeMode", s.themeMode.name)
-        put("dynamicColor", s.dynamicColor)
-        put("selectedConfigId", s.selectedConfigId ?: JSONObject.NULL)
-        put("appSplitMode", s.appSplitMode.id)
-        put("splitAppPackages", JSONArray().apply {
-            s.splitAppPackages.sorted().forEach { put(it) }
-        })
-        put("provider", s.provider.id)
-        put(
-            "protonPort",
-            s.protonPort.takeIf { it in ProtonDefaults.PORTS } ?: ProtonDefaults.DEFAULT_PORT
-        )
-        put("protonVariant", s.protonVariant.coerceIn(1, 4))
-        put("autoFailoverEnabled", s.autoFailoverEnabled)
-    }
-
-    private fun fromJson(obj: JSONObject): GeneratorSettings {
-        val defaults = GeneratorSettings()
-        val sitesArray = obj.optJSONArray("selectedSites")
-        val sites = buildSet {
-            if (sitesArray != null) {
-                for (i in 0 until sitesArray.length()) {
-                    SplitTunnelSite.fromId(sitesArray.optString(i))?.let(::add)
-                }
-            }
-        }
-        val splitAppsArray = obj.optJSONArray("splitAppPackages")
-        val splitApps = buildSet {
-            if (splitAppsArray != null) {
-                for (i in 0 until splitAppsArray.length()) {
-                    val pkg = splitAppsArray.optString(i).trim()
-                    if (pkg.isNotBlank()) add(pkg)
-                }
-            }
-        }
-        return GeneratorSettings(
-            dns = DnsOption.fromId(obj.optStringOrDefault("dns", defaults.dns.id)),
-            server = ServerOption.fromId(obj.optStringOrDefault("server", defaults.server.id)),
-            excludeLan = obj.optBoolean("excludeLan", defaults.excludeLan),
-            selectedSites = sites,
-            mtu = obj.optStringOrDefault("mtu", defaults.mtu),
-            ipv6Enabled = obj.optBoolean("ipv6Enabled", defaults.ipv6Enabled),
-            keepaliveEnabled = obj.optBoolean("keepaliveEnabled", defaults.keepaliveEnabled),
-            keepaliveSeconds = obj.optStringOrDefault("keepaliveSeconds", defaults.keepaliveSeconds),
-            customI1Enabled = obj.optBoolean("customI1Enabled", defaults.customI1Enabled),
-            customI1Domain = obj.optStringOrDefault("customI1Domain", defaults.customI1Domain),
-            junkPreset = JunkPreset.fromId(obj.optStringOrDefault("junkPreset", defaults.junkPreset.id)),
-            customJc = obj.optStringOrDefault("customJc", defaults.customJc),
-            customJmin = obj.optStringOrDefault("customJmin", defaults.customJmin),
-            customJmax = obj.optStringOrDefault("customJmax", defaults.customJmax),
-            awg3Mode = Awg3Mode.fromId(obj.optStringOrDefault("awg3Mode", defaults.awg3Mode.id)),
-            customContentPadding = obj.optStringOrDefault("customContentPadding", defaults.customContentPadding),
-            customRekeyAfterTime = obj.optStringOrDefault("customRekeyAfterTime", defaults.customRekeyAfterTime),
-            customDisableCookies = obj.optBoolean("customDisableCookies", defaults.customDisableCookies),
-            customEndpoint = obj.optStringOrDefault("customEndpoint", defaults.customEndpoint),
-            quickConnectVariant = obj.optInt("quickConnectVariant", defaults.quickConnectVariant).coerceIn(1, 4),
-            themeMode = AppThemeMode.fromName(obj.optStringOrDefault("themeMode", defaults.themeMode.name)),
-            dynamicColor = obj.optBoolean("dynamicColor", defaults.dynamicColor),
-            selectedConfigId = if (obj.has("selectedConfigId") && !obj.isNull("selectedConfigId")) {
-                obj.optString("selectedConfigId").takeIf { it.isNotBlank() && it != "null" }
-            } else {
-                null
-            },
-            appSplitMode = AppSplitMode.fromId(obj.optStringOrDefault("appSplitMode", defaults.appSplitMode.id)),
-            splitAppPackages = splitApps,
-            provider = VpnProvider.fromId(obj.optStringOrDefault("provider", defaults.provider.id)),
-            protonPort = obj.optInt("protonPort", defaults.protonPort)
-                .takeIf { it in ProtonDefaults.PORTS }
-                ?: ProtonDefaults.DEFAULT_PORT,
-            protonVariant = obj.optInt("protonVariant", defaults.protonVariant).coerceIn(1, 4),
-            autoFailoverEnabled = obj.optBoolean("autoFailoverEnabled", defaults.autoFailoverEnabled)
-        )
-    }
-
-    private fun JSONObject.optStringOrDefault(key: String, default: String): String =
-        if (has(key) && !isNull(key)) getString(key) else default
-
     companion object {
         private const val PREFS_NAME = "glwarp_prefs"
         private const val KEY_SETTINGS = "generator_settings_json"
+        private const val KEY_WAS_VPN_CONNECTED = "was_vpn_connected"
+        internal const val LEGACY_IPV6_ENABLED_DEFAULT = true
+
+        internal fun toJson(s: GeneratorSettings): JSONObject = JSONObject().apply {
+            put("dns", s.dns.id)
+            put("customDns", s.customDns)
+            put("server", s.server.id)
+            put("excludeLan", s.excludeLan)
+            put("selectedSites", JSONArray().apply {
+                s.selectedSites.forEach { put(it.id) }
+            })
+            put("mtu", s.mtu)
+            put("ipv6Enabled", s.ipv6Enabled)
+            put("keepaliveEnabled", s.keepaliveEnabled)
+            put("keepaliveSeconds", s.keepaliveSeconds)
+            put("customI1Enabled", s.customI1Enabled)
+            put("customI1Domain", s.customI1Domain)
+            put("junkPreset", s.junkPreset.id)
+            put("customJc", s.customJc)
+            put("customJmin", s.customJmin)
+            put("customJmax", s.customJmax)
+            put("awg3Mode", s.awg3Mode.id)
+            put("customContentPadding", s.customContentPadding)
+            put("customRekeyAfterTime", s.customRekeyAfterTime)
+            put("customDisableCookies", s.customDisableCookies)
+            put("customEndpoint", s.customEndpoint)
+            put("quickConnectVariant", s.quickConnectVariant)
+            put("themeMode", s.themeMode.name)
+            put("dynamicColor", s.dynamicColor)
+            put("selectedConfigId", s.selectedConfigId ?: JSONObject.NULL)
+            put("appSplitMode", s.appSplitMode.id)
+            put("splitAppPackages", JSONArray().apply {
+                s.splitAppPackages.sorted().forEach { put(it) }
+            })
+            put("provider", s.provider.id)
+            put(
+                "protonPort",
+                s.protonPort.takeIf { it in ProtonDefaults.PORTS } ?: ProtonDefaults.DEFAULT_PORT
+            )
+            put("protonVariant", s.protonVariant.coerceIn(1, 6))
+            put("autoFailoverEnabled", s.autoFailoverEnabled)
+            put("autoStartOnBoot", s.autoStartOnBoot)
+            put("activeProfileCollapsed", s.activeProfileCollapsed)
+        }
+
+        internal fun fromJson(obj: JSONObject): GeneratorSettings {
+            val defaults = GeneratorSettings()
+            val sitesArray = obj.optJSONArray("selectedSites")
+            val sites = buildSet {
+                if (sitesArray != null) {
+                    for (i in 0 until sitesArray.length()) {
+                        SplitTunnelSite.fromId(sitesArray.optString(i))?.let(::add)
+                    }
+                }
+            }
+            val splitAppsArray = obj.optJSONArray("splitAppPackages")
+            val splitApps = buildSet {
+                if (splitAppsArray != null) {
+                    for (i in 0 until splitAppsArray.length()) {
+                        val pkg = splitAppsArray.optString(i).trim()
+                        if (pkg.isNotBlank()) add(pkg)
+                    }
+                }
+            }
+            return GeneratorSettings(
+                dns = DnsOption.fromId(obj.optStringOrDefault("dns", defaults.dns.id)),
+                customDns = obj.optStringOrDefault("customDns", defaults.customDns),
+                server = ServerOption.fromId(obj.optStringOrDefault("server", defaults.server.id)),
+                excludeLan = obj.optBoolean("excludeLan", defaults.excludeLan),
+                selectedSites = sites,
+                mtu = obj.optStringOrDefault("mtu", defaults.mtu),
+                ipv6Enabled = obj.optBoolean("ipv6Enabled", LEGACY_IPV6_ENABLED_DEFAULT),
+                keepaliveEnabled = obj.optBoolean("keepaliveEnabled", defaults.keepaliveEnabled),
+                keepaliveSeconds = obj.optStringOrDefault("keepaliveSeconds", defaults.keepaliveSeconds),
+                customI1Enabled = obj.optBoolean("customI1Enabled", defaults.customI1Enabled),
+                customI1Domain = obj.optStringOrDefault("customI1Domain", defaults.customI1Domain),
+                junkPreset = JunkPreset.fromId(obj.optStringOrDefault("junkPreset", defaults.junkPreset.id)),
+                customJc = obj.optStringOrDefault("customJc", defaults.customJc),
+                customJmin = obj.optStringOrDefault("customJmin", defaults.customJmin),
+                customJmax = obj.optStringOrDefault("customJmax", defaults.customJmax),
+                awg3Mode = Awg3Mode.fromId(obj.optStringOrDefault("awg3Mode", defaults.awg3Mode.id)),
+                customContentPadding = obj.optStringOrDefault("customContentPadding", defaults.customContentPadding),
+                customRekeyAfterTime = obj.optStringOrDefault("customRekeyAfterTime", defaults.customRekeyAfterTime),
+                customDisableCookies = obj.optBoolean("customDisableCookies", defaults.customDisableCookies),
+                customEndpoint = obj.optStringOrDefault("customEndpoint", defaults.customEndpoint),
+                quickConnectVariant = obj.optInt("quickConnectVariant", defaults.quickConnectVariant).coerceIn(1, 6),
+                themeMode = AppThemeMode.fromName(obj.optStringOrDefault("themeMode", defaults.themeMode.name)),
+                dynamicColor = obj.optBoolean("dynamicColor", defaults.dynamicColor),
+                selectedConfigId = if (obj.has("selectedConfigId") && !obj.isNull("selectedConfigId")) {
+                    obj.optString("selectedConfigId").takeIf { it.isNotBlank() && it != "null" }
+                } else {
+                    null
+                },
+                appSplitMode = AppSplitMode.fromId(obj.optStringOrDefault("appSplitMode", defaults.appSplitMode.id)),
+                splitAppPackages = splitApps,
+                provider = VpnProvider.fromId(obj.optStringOrDefault("provider", defaults.provider.id)),
+                protonPort = obj.optInt("protonPort", defaults.protonPort)
+                    .takeIf { it in ProtonDefaults.PORTS }
+                    ?: ProtonDefaults.DEFAULT_PORT,
+                protonVariant = obj.optInt("protonVariant", defaults.protonVariant).coerceIn(1, 6),
+                autoFailoverEnabled = obj.optBoolean("autoFailoverEnabled", defaults.autoFailoverEnabled),
+                autoStartOnBoot = obj.optBoolean("autoStartOnBoot", defaults.autoStartOnBoot),
+                activeProfileCollapsed = obj.optBoolean("activeProfileCollapsed", defaults.activeProfileCollapsed)
+            )
+        }
+
+        private fun JSONObject.optStringOrDefault(key: String, default: String): String =
+            if (has(key) && !isNull(key)) getString(key) else default
+
+        fun setWasVpnConnected(context: Context, connected: Boolean) {
+            context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_WAS_VPN_CONNECTED, connected)
+                .apply()
+        }
+
+        fun wasVpnConnected(context: Context): Boolean =
+            context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getBoolean(KEY_WAS_VPN_CONNECTED, false)
     }
 }

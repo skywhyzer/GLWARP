@@ -50,7 +50,14 @@ class ConfigGeneratorTest {
 
     @Test
     fun `generateAmneziaWg variant 1 uses static I1 and valid WireGuard sections`() {
-        val result = generator.generateAmneziaWg(1, GeneratorSettings(), warpCreds)
+        assertFalse(GeneratorSettings().ipv6Enabled)
+
+        val ipv4Default = generator.generateAmneziaWg(1, GeneratorSettings(), warpCreds)
+        assertTrue(ipv4Default.content.contains("Address = ${warpCreds.clientIpv4}\n"))
+        assertTrue(ipv4Default.content.contains("AllowedIPs = 0.0.0.0/0\n"))
+        assertFalse(ipv4Default.content.contains("::/0"))
+
+        val result = generator.generateAmneziaWg(1, GeneratorSettings(ipv6Enabled = true), warpCreds)
 
         assertEquals(GeneratorTarget.AWG_V1, result.target)
         assertTrue(result.fileName.matches(Regex("^WARPv1_\\d{2}\\.conf$")))
@@ -76,13 +83,34 @@ class ConfigGeneratorTest {
     }
 
     @Test
-    fun `generateAmneziaWg variant 3 includes SIP I1 and I2 headers`() {
-        val result = generator.generateAmneziaWg(3, GeneratorSettings(), warpCreds)
+    fun `generateAmneziaWg variant 3 generates dynamic SIP OPTIONS I1 without static bob@biloxi`() {
+        val first = generator.generateAmneziaWg(3, GeneratorSettings(), warpCreds)
+        val second = generator.generateAmneziaWg(3, GeneratorSettings(), warpCreds)
 
-        assertEquals(GeneratorTarget.AWG_V3, result.target)
-        assertTrue(result.fileName.matches(Regex("^WARPv3_\\d{2}\\.conf$")))
-        assertTrue(result.content.contains(ConfigGenerator.AWG_V3_I1))
-        assertTrue(result.content.contains(ConfigGenerator.AWG_V3_I2))
+        assertEquals(GeneratorTarget.AWG_V3, first.target)
+        assertTrue(first.fileName.matches(Regex("^WARPv3_\\d{2}\\.conf$")))
+        val i1First = first.content.lines().first { it.startsWith("I1 = ") }
+        val i1Second = second.content.lines().first { it.startsWith("I1 = ") }
+        assertTrue(i1First.matches(Regex("^I1 = <b 0x[0-9a-f]+>$")))
+        assertNotEquals(i1First, i1Second)
+        assertFalse(first.content.contains("I2 = "))
+    }
+
+    @Test
+    fun `generateAmneziaWg variant 5 generates STUN I1 and variant 6 generates DNS I1`() {
+        val stun = generator.generateAmneziaWg(5, GeneratorSettings(), warpCreds)
+        assertEquals(GeneratorTarget.AWG_V5, stun.target)
+        assertTrue(stun.fileName.matches(Regex("^WARPv5_\\d{2}\\.conf$")))
+        val stunI1 = stun.content.lines().first { it.startsWith("I1 = ") }
+        assertTrue(stunI1.matches(Regex("^I1 = <b 0x[0-9a-f]+>$")))
+
+        val dns = generator.generateAmneziaWg(6, GeneratorSettings(), warpCreds)
+        assertEquals(GeneratorTarget.AWG_V6, dns.target)
+        assertTrue(dns.fileName.matches(Regex("^WARPv6_\\d{2}\\.conf$")))
+        val dnsI1 = dns.content.lines().first { it.startsWith("I1 = ") }
+        assertTrue(dnsI1.matches(Regex("^I1 = <b 0x[0-9a-f]+>$")))
+        assertNotNull(dns.usedSniDomain)
+        assertTrue(dns.usedSniDomain in ConfigGenerator.neutralRuDomains)
     }
 
     @Test
@@ -111,10 +139,10 @@ class ConfigGeneratorTest {
     }
 
     @Test
-    fun `generateAmneziaWg handles IPv6 disabled, keepalive, custom MTU, and server endpoint`() {
+    fun `generateAmneziaWg handles IPv6 disabled, keepalive, custom MTU, and custom endpoint`() {
         val settings = GeneratorSettings(
             dns = DnsOption.CLOUDFLARE,
-            server = ServerOption.FI,
+            customEndpoint = "relay.example.com:2408",
             ipv6Enabled = false,
             mtu = "1420",
             keepaliveEnabled = true,
@@ -122,13 +150,13 @@ class ConfigGeneratorTest {
         )
         val result = generator.generateAmneziaWg(1, settings, warpCreds)
 
-        assertTrue(result.fileName.startsWith("flWARPv1_"))
+        assertTrue(result.fileName.startsWith("WARPv1_"))
         assertTrue(result.content.contains("Address = ${warpCreds.clientIpv4}\n"))
         assertTrue(result.content.contains("DNS = 1.1.1.1, 1.0.0.1\n"))
         assertFalse(result.content.contains("2606:4700"))
         assertTrue(result.content.contains("MTU = 1420"))
         assertTrue(result.content.contains("AllowedIPs = 0.0.0.0/0\n"))
-        assertTrue(result.content.contains("Endpoint = fi.llimonix.pw:"))
+        assertTrue(result.content.contains("Endpoint = relay.example.com:2408"))
         assertTrue(result.content.endsWith("\nPersistentKeepalive = 15"))
     }
 
@@ -143,6 +171,7 @@ class ConfigGeneratorTest {
     fun `generateAmneziaWg split tunneling prioritizes excludeLan and joins selected sites`() {
         val excludeLanSettings = GeneratorSettings(
             excludeLan = true,
+            ipv6Enabled = true,
             selectedSites = setOf(SplitTunnelSite.YOUTUBE)
         )
         val excludeResult = generator.generateAmneziaWg(1, excludeLanSettings, warpCreds)
@@ -165,15 +194,14 @@ class ConfigGeneratorTest {
         assertEquals("", generator.buildConfigPrefix(GeneratorSettings(DnsOption.CLOUDFLARE, ServerOption.DEFAULT)))
         assertEquals("", generator.buildConfigPrefix(GeneratorSettings(DnsOption.GOOGLE, ServerOption.DEFAULT)))
         assertEquals("mlw", generator.buildConfigPrefix(GeneratorSettings(DnsOption.MALW, ServerOption.DEFAULT)))
-        assertEquals("pl", generator.buildConfigPrefix(GeneratorSettings(DnsOption.CLOUDFLARE, ServerOption.PL)))
-        assertEquals("LTEfgdm", generator.buildConfigPrefix(GeneratorSettings(DnsOption.GEODEMA, ServerOption.LTE_FI)))
+        assertEquals("gdm", generator.buildConfigPrefix(GeneratorSettings(DnsOption.GEODEMA, ServerOption.DEFAULT)))
 
         assertEquals(
-            "LTEfgdmWARPv2_55.conf",
+            "gdmWARPv2_55.conf",
             generator.buildConfigFilename(
                 "WARPv2",
                 55,
-                GeneratorSettings(DnsOption.GEODEMA, ServerOption.LTE_FI)
+                GeneratorSettings(DnsOption.GEODEMA, ServerOption.DEFAULT)
             )
         )
     }
@@ -353,7 +381,7 @@ class ConfigGeneratorTest {
                 "162.159.192.5:2408",
                 "188.114.96.2:854",
                 "162.159.195.3:500",
-                "fi.llimonix.pw:2408"
+                "relay.example.com:2408"
             ),
             recentlyFailedEndpoints = setOf("188.114.96.2:854")
         )
@@ -369,7 +397,7 @@ class ConfigGeneratorTest {
         assertEquals("162.159.192.5:2408", candidates.first())
         assertFalse("188.114.96.2:854" in candidates)
         assertFalse("162.159.195.3:500" in candidates)
-        assertFalse("fi.llimonix.pw:2408" in candidates)
+        assertFalse("relay.example.com:2408" in candidates)
         val distinctHosts = candidates.map { it.substringBeforeLast(":") }.distinct()
         assertTrue(distinctHosts.size >= 5)
     }
@@ -394,8 +422,14 @@ class ConfigGeneratorTest {
         assertEquals(GeneratorTarget.AWG_V4, result.target)
         assertEquals("osu.ppy.sh", result.usedSniDomain)
         assertTrue(result.fileName.matches(Regex("^WARPv4_\\d{2}\\.conf$")))
-        assertTrue(result.content.contains(ConfigGenerator.AWG_V4_I2))
-        assertTrue(result.content.contains("I3 = <r 53>"))
+        val i2Line = result.content.lines().first { it.startsWith("I2 = ") }
+        val i3Line = result.content.lines().first { it.startsWith("I3 = ") }
+        val i2Match = Regex("^I2 = <b 0xc00000000108><r (\\d+)>$").matchEntire(i2Line)
+        val i3Match = Regex("^I3 = <r (\\d+)>$").matchEntire(i3Line)
+        assertNotNull("Unexpected I2 line: $i2Line", i2Match)
+        assertNotNull("Unexpected I3 line: $i3Line", i3Match)
+        assertTrue(i2Match!!.groupValues[1].toInt() in 16..48)
+        assertTrue(i3Match!!.groupValues[1].toInt() in 32..96)
 
         val parsed = Config.parse(BufferedReader(StringReader(result.content)))
         assertEquals(1, parsed.peers.size)
@@ -600,6 +634,19 @@ class ConfigGeneratorTest {
         assertTrue(customConfig.content.contains("RekeyAfterTime = 100"))
         assertTrue(customConfig.content.contains("DisableCookies = 1"))
         Config.parse(BufferedReader(StringReader(customConfig.content)))
+
+        val autoConfig = generator.generateAmneziaWg(
+            variant = 2,
+            settings = GeneratorSettings(awg3Mode = Awg3Mode.AUTO),
+            creds = realCreds
+        )
+        assertTrue(autoConfig.content.contains("ContentPaddingAddition = 16-64"))
+        assertTrue(autoConfig.content.contains("RekeyAfterTime = 110-140"))
+        assertTrue(autoConfig.content.contains("KeepaliveTimeout = 8-14"))
+        assertFalse(autoConfig.content.contains("DisableCookies"))
+        assertFalse(autoConfig.content.contains("HeaderProtectionKey"))
+        assertFalse(autoConfig.content.contains("RandomTrailers"))
+        Config.parse(BufferedReader(StringReader(autoConfig.content)))
     }
 
     @Test
@@ -683,13 +730,13 @@ class ConfigGeneratorTest {
             ),
             creds = realCreds
         )
-        assertTrue(v3.content.contains(ConfigGenerator.AWG_V3_I2))
+        assertFalse(v3.content.contains("I2 = "))
 
         val rerolled = generator.rerollSni(v3)
         assertEquals(v3.id, rerolled.id)
         assertEquals(v3.createdAtMillis, rerolled.createdAtMillis)
         assertNotEquals(v3.content, rerolled.content)
-        assertFalse(rerolled.content.contains(ConfigGenerator.AWG_V3_I2))
+        assertFalse(rerolled.content.contains("I2 = "))
         assertTrue(rerolled.usedSniDomain in ConfigGenerator.neutralRuDomains)
         assertEquals(rerolled.usedSniDomain, QuicMaskGenerator.extractSniFromConfig(rerolled.content))
         assertTrue(rerolled.content.contains("Endpoint = 188.114.97.8:1180"))
@@ -703,11 +750,42 @@ class ConfigGeneratorTest {
             creds = realCreds,
             endpointMemory = EndpointMemorySnapshot(preferredSni = "cdnjs.cloudflare.com")
         )
+        val v4I2Line = v4.content.lines().first { it.startsWith("I2 = ") }
+        val v4I3Line = v4.content.lines().first { it.startsWith("I3 = ") }
         val rerolledV4 = generator.rerollSni(v4)
         assertNotEquals("cdnjs.cloudflare.com", rerolledV4.usedSniDomain)
         assertTrue(rerolledV4.usedSniDomain in ConfigGenerator.neutralRuDomains)
-        assertTrue(rerolledV4.content.contains(ConfigGenerator.AWG_V4_I2))
-        assertTrue(rerolledV4.content.contains(ConfigGenerator.AWG_V4_I3))
+        assertTrue(rerolledV4.content.lines().contains(v4I2Line))
+        assertTrue(rerolledV4.content.lines().contains(v4I3Line))
+        val i2Len = Regex("^I2 = <b 0xc00000000108><r (\\d+)>$").matchEntire(v4I2Line)!!.groupValues[1].toInt()
+        val i3Len = Regex("^I3 = <r (\\d+)>$").matchEntire(v4I3Line)!!.groupValues[1].toInt()
+        assertTrue(i2Len in 16..48)
+        assertTrue(i3Len in 32..96)
+    }
+
+    @Test
+    fun `generateAmneziaWg variant 4 randomizes I2 and I3 lengths within safe bounds`() {
+        val i2Regex = Regex("^I2 = <b 0xc00000000108><r (\\d+)>$")
+        val i3Regex = Regex("^I3 = <r (\\d+)>$")
+        val i2Lengths = mutableSetOf<Int>()
+        val i3Lengths = mutableSetOf<Int>()
+
+        repeat(25) {
+            val cfg = generator.generateAmneziaWg(4, GeneratorSettings(), warpCreds)
+            val i2Line = cfg.content.lines().first { it.startsWith("I2 = ") }
+            val i3Line = cfg.content.lines().first { it.startsWith("I3 = ") }
+            val i2Len = i2Regex.matchEntire(i2Line)?.groupValues?.get(1)?.toInt()
+            val i3Len = i3Regex.matchEntire(i3Line)?.groupValues?.get(1)?.toInt()
+            assertNotNull("Unexpected I2 line: $i2Line", i2Len)
+            assertNotNull("Unexpected I3 line: $i3Line", i3Len)
+            assertTrue("I2 length out of range: $i2Len", i2Len!! in 16..48)
+            assertTrue("I3 length out of range: $i3Len", i3Len!! in 32..96)
+            i2Lengths += i2Len
+            i3Lengths += i3Len
+        }
+
+        assertTrue("Expected varying I2 lengths, got $i2Lengths", i2Lengths.size > 1)
+        assertTrue("Expected varying I3 lengths, got $i3Lengths", i3Lengths.size > 1)
     }
 
     @Test
@@ -887,6 +965,78 @@ class ConfigGeneratorTest {
             endpointMemory = EndpointMemorySnapshot(recentlyFailedEndpoints = allEndpoints)
         )
         assertNull(afterHard)
+    }
+
+    @Test
+    fun `generateAmneziaWg fresh endpoint avoids excluded endpoints and verified seeds`() {
+        val verified = "162.159.192.9:2408"
+        val failed = "188.114.96.4:854"
+        val memory = EndpointMemorySnapshot(
+            verifiedEndpoints = listOf(verified),
+            recentlyFailedEndpoints = setOf(failed)
+        )
+        val config = generator.generateAmneziaWg(
+            variant = 2,
+            settings = GeneratorSettings(),
+            creds = warpCreds,
+            endpointMemory = memory,
+            excludeEndpoints = setOf(verified, failed),
+            preferFreshEndpoint = true
+        )
+
+        val endpoint = config.content.lines()
+            .first { it.startsWith("Endpoint = ") }
+            .substringAfter("Endpoint = ")
+            .trim()
+        assertNotEquals(verified, endpoint)
+        assertNotEquals(failed, endpoint)
+        assertFalse(endpoint.startsWith("162.159.192."))
+        assertFalse(endpoint.startsWith("188.114.96."))
+        assertTrue(config.content.contains("Endpoint = $endpoint"))
+    }
+
+    @Test
+    fun `rerollEndpoint preferFreshEndpoint rotates away from current subnet`() {
+        val memory = EndpointMemorySnapshot(
+            verifiedEndpoints = listOf("162.159.192.9:2408")
+        )
+        val settings = GeneratorSettings()
+        val base = generator.generateAmneziaWg(2, settings, warpCreds, endpointMemory = memory)
+        assertTrue(base.content.contains("Endpoint = 162.159.192.9:2408"))
+
+        val rerolled = generator.rerollEndpoint(
+            config = base,
+            settings = settings,
+            endpointMemory = memory,
+            excludeEndpoints = setOf("162.159.192.9:2408"),
+            preferFreshEndpoint = true
+        )
+        val endpoint = rerolled.content.lines()
+            .first { it.startsWith("Endpoint = ") }
+            .substringAfter("Endpoint = ")
+            .trim()
+        assertNotEquals("162.159.192.9:2408", endpoint)
+        assertFalse(endpoint.startsWith("162.159.192."))
+        assertEquals(base.usedSniDomain, rerolled.usedSniDomain)
+    }
+
+    @Test
+    fun `generateCandidateEndpoints respects hard excludeEndpoints`() {
+        val memory = EndpointMemorySnapshot(
+            verifiedEndpoints = listOf("162.159.192.5:2408")
+        )
+        val exclude = (ConfigGenerator.ports.take(3)).map { "162.159.192.5:$it" }.toSet() +
+            setOf("188.114.96.2:854")
+        val candidates = generator.generateCandidateEndpoints(
+            settings = GeneratorSettings(),
+            count = 6,
+            currentEndpoint = "162.159.195.3:500",
+            endpointMemory = memory,
+            excludeEndpoints = exclude
+        )
+        assertEquals(6, candidates.size)
+        assertTrue(candidates.none { it in exclude })
+        assertTrue(candidates.none { it == "162.159.195.3:500" })
     }
 
     @Test

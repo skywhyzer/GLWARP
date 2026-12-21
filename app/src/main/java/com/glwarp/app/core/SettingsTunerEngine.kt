@@ -22,6 +22,7 @@ import com.glwarp.app.model.TunerStepStatus
 import com.glwarp.app.model.TunerUiState
 import com.glwarp.app.model.TunerWinner
 import com.glwarp.app.model.WarpCredentials
+import com.glwarp.app.model.WarpScanResult
 import com.glwarp.app.model.extractEndpoint
 import com.glwarp.app.model.resolveSniDomain
 import com.glwarp.app.vpn.AwgConfigSanitizer
@@ -56,6 +57,13 @@ class SettingsTunerEngine(
         suspend fun saveConfigToHistory(config: GeneratedConfig)
         fun selectConfigId(configId: String)
         fun saveNetworkRecipe(recipe: SavedNetworkRecipe)
+        val supportsEndpointPreflightScan: Boolean
+            get() = false
+        suspend fun runEndpointPreflightScan(
+            credentials: WarpCredentials,
+            baseSettings: GeneratorSettings,
+            bucket: NetworkBucket
+        ): List<WarpScanResult> = emptyList()
     }
 
     suspend fun run(
@@ -68,13 +76,11 @@ class SettingsTunerEngine(
         existingCredentials: WarpCredentials?,
         ignoreWhitelist: Boolean,
         currentConfig: GeneratedConfig? = null,
-        allowLteRelays: Boolean = true,
         onState: (TunerUiState) -> Unit
     ): TunerUiState {
         val ladder = buildStrategyLadder(
             identity = identity,
-            savedRecipe = savedRecipe,
-            allowLteRelays = allowLteRelays
+            savedRecipe = savedRecipe
         )
         val initialLogs = buildList {
             if (currentConfig != null) {
@@ -105,7 +111,6 @@ class SettingsTunerEngine(
             networkIdentity = identity,
             selectedGoal = goal,
             selectedMode = mode,
-            allowLteRelays = allowLteRelays,
             savedRecipeForNetwork = savedRecipe,
             currentStepIndex = 0,
             totalPlannedSteps = totalSteps,
@@ -348,6 +353,59 @@ class SettingsTunerEngine(
         }
 
         val credentials = existingCredentials ?: env.fetchCredentials()
+
+        if (env.supportsEndpointPreflightScan && baseSettings.customEndpoint.isBlank()) {
+            val preflightStepId = WARP_PREFLIGHT_SCAN_STEP_ID
+            val preflightLog = TunerStepLog(
+                id = preflightStepId,
+                title = "Быстрый скан WARP-узлов",
+                subtitle = "Поиск живых IP:Port для ускорения подбора",
+                status = TunerStepStatus.RUNNING,
+                detail = "UDP-проверка эндпоинтов…"
+            )
+            if (currentConfig != null) {
+                insertAfterStep(CURRENT_PROFILE_STEP_ID, preflightLog)
+            } else {
+                initialLogs.add(0, preflightLog)
+                emitState(state.copy(steps = initialLogs.toList()))
+            }
+            emitState(
+                state.copy(
+                    statusMessage = "Быстрый скан WARP-узлов…"
+                )
+            )
+            env.disconnectVpn()
+            val scannedHits = runCatching {
+                env.runEndpointPreflightScan(
+                    credentials = credentials,
+                    baseSettings = baseSettings,
+                    bucket = identity.bucket
+                )
+            }.getOrDefault(emptyList())
+
+            if (scannedHits.isNotEmpty()) {
+                val topHits = scannedHits.take(PREFLIGHT_MAX_RECORDED_ENDPOINTS)
+                // Record in reverse order so the fastest endpoint gets the freshest timestamp.
+                topHits.asReversed().forEach { hit ->
+                    env.recordEndpointSuccess(hit.endpoint, hit.avgRttMs, identity.bucket)
+                }
+                val best = topHits.first()
+                updateStep(preflightStepId) {
+                    it.copy(
+                        status = TunerStepStatus.SUCCESS,
+                        latencyMs = best.avgRttMs,
+                        detail = "Найдено ${topHits.size} живых IP • лучший ${best.endpoint} (${best.avgRttMs} мс)"
+                    )
+                }
+            } else {
+                updateStep(preflightStepId) {
+                    it.copy(
+                        status = TunerStepStatus.SKIPPED,
+                        detail = "Живые IP не ответили за префлайт — пробуем стандартный пул"
+                    )
+                }
+            }
+        }
 
         fun shouldStopSearch(): Boolean =
             (mode == TunerMode.FAST && winners.any { !it.isCurrentProfile }) ||
@@ -777,7 +835,9 @@ class SettingsTunerEngine(
             GeneratorTarget.AWG_V2 -> 2
             GeneratorTarget.AWG_V3 -> 3
             GeneratorTarget.AWG_V4 -> 4
-            GeneratorTarget.IMPORTED -> baseSettings.quickConnectVariant.coerceIn(1, 4)
+            GeneratorTarget.AWG_V5 -> 5
+            GeneratorTarget.AWG_V6 -> 6
+            GeneratorTarget.IMPORTED -> baseSettings.quickConnectVariant.coerceIn(1, 6)
         }
         val endpoint = config.extractEndpoint().orEmpty()
         val host = endpoint.substringBeforeLast(':').trim('[', ']')
@@ -841,6 +901,8 @@ class SettingsTunerEngine(
 
     companion object {
         internal const val CURRENT_PROFILE_STEP_ID = "current_profile"
+        internal const val WARP_PREFLIGHT_SCAN_STEP_ID = "warp_preflight_scan"
+        private const val PREFLIGHT_MAX_RECORDED_ENDPOINTS = 5
         internal const val HANDSHAKE_TIMEOUT_MS = 4500L
         internal const val PORT_RETRY_HANDSHAKE_TIMEOUT_MS = 4000L
         internal const val DEEP_MODE_MAX_WINNERS = 4
@@ -854,6 +916,7 @@ class SettingsTunerEngine(
         fun formatRecipeSubtitle(recipe: TunerRecipe): String {
             val awgLabel = when (recipe.awg3Mode) {
                 Awg3Mode.OFF -> "AWG 2.0"
+                Awg3Mode.AUTO -> "Авто 3.1"
                 Awg3Mode.STANDARD -> "AWG 3.1"
                 Awg3Mode.ENHANCED -> "AWG 3.1+"
                 Awg3Mode.CUSTOM -> "AWG 3.1*"
@@ -879,13 +942,12 @@ class SettingsTunerEngine(
         }
 
         /**
-         * Builds the quality-first strategy ladder for [identity], optionally excluding LTE relays
-         * when [allowLteRelays] is false.
+         * Builds the quality-first strategy ladder for [identity], using direct Cloudflare WARP
+         * with QUIC, STUN, DNS, and dynamic SIP masks.
          */
         fun buildStrategyLadder(
             identity: NetworkIdentity,
-            savedRecipe: SavedNetworkRecipe?,
-            allowLteRelays: Boolean = true
+            savedRecipe: SavedNetworkRecipe?
         ): List<TunerRecipe> {
             val isWifiLike = identity.bucket != NetworkBucket.MOBILE
 
@@ -960,6 +1022,32 @@ class SettingsTunerEngine(
                 server = ServerOption.DEFAULT,
                 allowPortRetry = true
             )
+            val stunBypass = TunerRecipe(
+                id = "stun_bypass",
+                name = "STUN-маскировка (обход блока QUIC)",
+                shortNote = "Маска под WebRTC/STUN Binding Request, лёгкий мусор",
+                variant = 5,
+                junkPreset = JunkPreset.LIGHT,
+                awg3Mode = Awg3Mode.STANDARD,
+                mtu = "1280",
+                ipv6Enabled = false,
+                keepaliveEnabled = true,
+                keepaliveSeconds = "20",
+                server = ServerOption.DEFAULT
+            )
+            val dnsBypass = TunerRecipe(
+                id = "dns_bypass",
+                name = "DNS-маскировка (обход блока QUIC)",
+                shortNote = "Маска под DNS-запрос (EDNS0) с чистым RU-доменом",
+                variant = 6,
+                junkPreset = JunkPreset.LIGHT,
+                awg3Mode = Awg3Mode.STANDARD,
+                mtu = "1280",
+                ipv6Enabled = false,
+                keepaliveEnabled = true,
+                keepaliveSeconds = "20",
+                server = ServerOption.DEFAULT
+            )
             val alt188Minimal = TunerRecipe(
                 id = "alt_188_minimal",
                 name = "Подсети 188.114.* + мин. мусор",
@@ -977,7 +1065,7 @@ class SettingsTunerEngine(
             val sipBypass = TunerRecipe(
                 id = "sip_bypass",
                 name = "SIP-маскировка (обход блока QUIC)",
-                shortNote = "Маска под VoIP/SIP вместо QUIC, лёгкий мусор",
+                shortNote = "Динамическая маска под VoIP/SIP OPTIONS, лёгкий мусор",
                 variant = 3,
                 junkPreset = JunkPreset.LIGHT,
                 awg3Mode = Awg3Mode.STANDARD,
@@ -1013,34 +1101,6 @@ class SettingsTunerEngine(
                 keepaliveSeconds = "25",
                 server = ServerOption.DEFAULT
             )
-            val lteRelayFi = TunerRecipe(
-                id = "lte_relay_fi",
-                name = "LTE-релей Финляндия",
-                shortNote = "Альтернативный вход tel.fi.llimonix.pw",
-                variant = 2,
-                junkPreset = JunkPreset.LIGHT,
-                awg3Mode = Awg3Mode.STANDARD,
-                mtu = "1200",
-                ipv6Enabled = false,
-                keepaliveEnabled = true,
-                keepaliveSeconds = "20",
-                server = ServerOption.LTE_FI
-            )
-            val lteRelayDe = TunerRecipe(
-                id = "lte_relay_de",
-                name = "LTE-релей Германия",
-                shortNote = "Альтернативный вход tel.de.llimonix.pw + Комби I1–I3",
-                variant = 4,
-                junkPreset = JunkPreset.LIGHT,
-                awg3Mode = Awg3Mode.STANDARD,
-                mtu = "1200",
-                ipv6Enabled = false,
-                keepaliveEnabled = true,
-                keepaliveSeconds = "20",
-                server = ServerOption.LTE_DE
-            )
-
-            val relays = if (allowLteRelays) listOf(lteRelayFi, lteRelayDe) else emptyList()
 
             val ordered = when {
                 identity.carrierHint == CarrierHint.MTS -> listOf(
@@ -1049,39 +1109,43 @@ class SettingsTunerEngine(
                     comboEnhanced,
                     direct8x,
                     noJunkQuic,
+                    stunBypass,
+                    dnsBypass,
                     alt188Minimal,
                     sipBypass,
                     awg2Classic,
                     staticHeavy
-                ) + relays
+                )
                 identity.bucket == NetworkBucket.MOBILE -> listOf(
                     lteBalanced,
                     mtsLight,
                     comboEnhanced,
                     direct8x,
                     noJunkQuic,
+                    stunBypass,
+                    dnsBypass,
                     alt188Minimal,
                     sipBypass,
                     awg2Classic,
                     staticHeavy
-                ) + relays
+                )
                 else -> listOf(
                     lteBalanced,
                     comboEnhanced,
                     mtsLight,
                     direct8x,
                     noJunkQuic,
+                    stunBypass,
+                    dnsBypass,
                     awg2Classic,
                     sipBypass,
                     alt188Minimal,
                     staticHeavy
-                ) + relays
+                )
             }
 
-            val canUseSaved = savedRecipe != null &&
-                (allowLteRelays || ServerOption.fromId(savedRecipe.serverId) == ServerOption.DEFAULT)
-            return if (canUseSaved) {
-                listOf(savedRecipe!!.toTunerRecipe()) + ordered
+            return if (savedRecipe != null) {
+                listOf(savedRecipe.toTunerRecipe()) + ordered
             } else {
                 ordered
             }

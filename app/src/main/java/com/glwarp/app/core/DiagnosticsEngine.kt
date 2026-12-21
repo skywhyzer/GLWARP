@@ -155,6 +155,8 @@ class DiagnosticsEngine(
         val latencyMs: Long = 0L,
         val exitColo: String? = null,
         val exitCountryCode: String? = null,
+        val exitIp: String? = null,
+        val warpState: String? = null,
         val speedKbps: Int = 0
     ) {
         val isFullyWorking: Boolean get() = httpsOk && telegramOk
@@ -192,7 +194,7 @@ class DiagnosticsEngine(
 
     /**
      * Runs a fast concurrent liveness check through the active tunnel: HTTPS Cloudflare trace
-     * (`1.1.1.1/cdn-cgi/trace`) and TCP reachability to Telegram DC2/DC5 on port 443.
+     * (`1.1.1.1/cdn-cgi/trace`) and TCP reachability to Telegram DC2/DC4/DC5 on port 443.
      */
     suspend fun verifyTunnelTraffic(): TunnelTrafficCheckResult = withContext(Dispatchers.IO) {
         val client = clientFactory().newBuilder()
@@ -216,7 +218,9 @@ class DiagnosticsEngine(
                     dnsOk = dnsOk,
                     latencyMs = trace.latencyMs,
                     exitColo = trace.exitColo,
-                    exitCountryCode = trace.exitCountryCode
+                    exitCountryCode = trace.exitCountryCode,
+                    exitIp = trace.exitIp,
+                    warpState = trace.warpState
                 )
             }
         } finally {
@@ -226,14 +230,17 @@ class DiagnosticsEngine(
 
     /**
      * Neutral liveness probe for live tunnel verification in RU mobile networks: checks lightweight
-     * `generate_204` endpoints concurrently (3 s per probe, at most ~3 s total), without using
-     * Telegram as a hard kill trigger. Returns `httpsOk = true` when at least one neutral HTTPS
-     * endpoint responds through the tunnel.
+     * `generate_204` endpoints concurrently (3 s per probe, at most ~3 s total). When
+     * [requireTelegram] is true, also probes Telegram IPv4 DC2/DC4 reachability in parallel so a
+     * tunnel that passes browsers but blocks Telegram MTProto is reported as
+     * [TunnelTrafficCheckResult.httpsOk] = true, [TunnelTrafficCheckResult.telegramOk] = false.
      */
-    suspend fun verifyTunnelConnectivity(): TunnelTrafficCheckResult = withContext(Dispatchers.IO) {
+    suspend fun verifyTunnelConnectivity(
+        requireTelegram: Boolean = false
+    ): TunnelTrafficCheckResult = withContext(Dispatchers.IO) {
         val probes = NEUTRAL_CONNECTIVITY_PROBES
-        val results = coroutineScope {
-            probes.map { (url, timeoutSec) ->
+        coroutineScope {
+            val resultsDeferred = probes.map { (url, timeoutSec) ->
                 async {
                     val client = clientFactory().newBuilder()
                         .connectTimeout(timeoutSec, TimeUnit.SECONDS)
@@ -247,27 +254,53 @@ class DiagnosticsEngine(
                         runCatching { client.connectionPool.evictAll() }
                     }
                 }
-            }.awaitAll()
-        }
-        val successfulLatency = results.firstOrNull { it.first }?.second
-        if (successfulLatency != null) {
-            TunnelTrafficCheckResult(
-                httpsOk = true,
-                telegramOk = false,
-                warpActive = false,
-                latencyMs = successfulLatency,
-                exitColo = null,
-                exitCountryCode = null
-            )
-        } else {
-            TunnelTrafficCheckResult(
-                httpsOk = false,
-                telegramOk = false,
-                warpActive = false,
-                latencyMs = 0L,
-                exitColo = null,
-                exitCountryCode = null
-            )
+            }
+            val telegramDeferred = if (requireTelegram) {
+                async { probeTelegramReachability() }
+            } else {
+                null
+            }
+            val traceDeferred = async {
+                val traceClient = clientFactory().newBuilder()
+                    .connectTimeout(2, TimeUnit.SECONDS)
+                    .readTimeout(2, TimeUnit.SECONDS)
+                    .callTimeout(3, TimeUnit.SECONDS)
+                    .retryOnConnectionFailure(false)
+                    .build()
+                try {
+                    probeCloudflareHttpsDetailed(traceClient)
+                } finally {
+                    runCatching { traceClient.connectionPool.evictAll() }
+                }
+            }
+            val results = resultsDeferred.awaitAll()
+            val telegramOk = telegramDeferred?.await() == true
+            val trace = traceDeferred.await()
+            val successfulLatency = results.firstOrNull { it.first }?.second
+                ?: trace.takeIf { it.httpsOk }?.latencyMs
+            if (successfulLatency != null) {
+                TunnelTrafficCheckResult(
+                    httpsOk = true,
+                    telegramOk = telegramOk,
+                    warpActive = trace.warpActive,
+                    latencyMs = successfulLatency,
+                    exitColo = trace.exitColo,
+                    exitCountryCode = trace.exitCountryCode,
+                    exitIp = trace.exitIp,
+                    warpState = trace.warpState
+                )
+            } else {
+                TunnelTrafficCheckResult(
+                    httpsOk = false,
+                    telegramOk = false,
+                    warpActive = false,
+                    latencyMs = 0L,
+                    exitColo = null,
+                    exitCountryCode = null,
+                    exitIp = null,
+                    warpState = null
+                )
+            }
         }
     }
 
@@ -308,7 +341,7 @@ class DiagnosticsEngine(
                     val payloadDeferred = async { probePayload48k(client) }
                     val dnsDeferred = async { probeDnsResolution(DNS_CHECK_HOST, dnsResolver) }
                     val tgDcDeferred = if (requireTelegram) {
-                        async { probeTelegramReachability() }
+                        async { probeTelegramDcs() }
                     } else {
                         null
                     }
@@ -322,7 +355,7 @@ class DiagnosticsEngine(
                     val payload = payloadDeferred.await()
                     val dnsOk = dnsDeferred.await()
                     val telegramOk = if (requireTelegram) {
-                        val dcOk = tgDcDeferred?.await() == true
+                        val dcOk = tgDcDeferred?.await()?.let { isTelegramReachable(it) } == true
                         val tgHttpsOk = tgHttpsDeferred?.await() == true
                         dcOk && tgHttpsOk
                     } else {
@@ -376,7 +409,9 @@ class DiagnosticsEngine(
         val warpActive: Boolean,
         val latencyMs: Long,
         val exitColo: String?,
-        val exitCountryCode: String?
+        val exitCountryCode: String?,
+        val exitIp: String? = null,
+        val warpState: String? = null
     )
 
     private fun probeCloudflareHttpsDetailed(client: OkHttpClient): DetailedTraceProbe {
@@ -397,6 +432,7 @@ class DiagnosticsEngine(
                 var warpLine: String? = null
                 var colo: String? = null
                 var loc: String? = null
+                var ip: String? = null
                 for (line in body.lineSequence()) {
                     val idx = line.indexOf('=')
                     if (idx <= 0) continue
@@ -406,6 +442,7 @@ class DiagnosticsEngine(
                         "warp" -> warpLine = value.lowercase(Locale.US)
                         "colo" -> colo = value.takeIf { it.isNotBlank() }
                         "loc" -> loc = value.uppercase(Locale.US).takeIf { it.isNotBlank() }
+                        "ip" -> ip = value.takeIf { it.isNotBlank() }
                     }
                 }
                 DetailedTraceProbe(
@@ -413,7 +450,9 @@ class DiagnosticsEngine(
                     warpActive = warpLine == "on" || warpLine == "plus",
                     latencyMs = latency,
                     exitColo = colo,
-                    exitCountryCode = loc
+                    exitCountryCode = loc,
+                    exitIp = ip,
+                    warpState = warpLine
                 )
             }
         }.getOrDefault(DetailedTraceProbe(false, false, 0L, null, null))
@@ -468,32 +507,44 @@ class DiagnosticsEngine(
         }
     }.getOrDefault(false)
 
-    private suspend fun probeTelegramReachability(): Boolean = coroutineScope {
+    internal data class TelegramDcProbeResult(
+        val dc2Ok: Boolean = false,
+        val dc4Ok: Boolean = false,
+        val dc5Ok: Boolean = false
+    )
+
+    private suspend fun probeTelegramDcs(): TelegramDcProbeResult = coroutineScope {
         val dc2 = async { tcpProbe(TELEGRAM_DC2_HOST, TELEGRAM_PORT, TELEGRAM_PROBE_TIMEOUT_MS) }
         val dc4 = async { tcpProbe(TELEGRAM_DC4_HOST, TELEGRAM_PORT, TELEGRAM_PROBE_TIMEOUT_MS) }
         val dc5 = async { tcpProbe(TELEGRAM_DC5_HOST, TELEGRAM_PORT, TELEGRAM_PROBE_TIMEOUT_MS) }
-        dc2.await() || dc4.await() || dc5.await()
+        TelegramDcProbeResult(
+            dc2Ok = dc2.await(),
+            dc4Ok = dc4.await(),
+            dc5Ok = dc5.await()
+        )
     }
 
+    private suspend fun probeTelegramReachability(): Boolean =
+        isTelegramReachable(probeTelegramDcs())
+
     private suspend fun checkTelegramServers(): Pair<DiagnosticCheckStatus, String> = coroutineScope {
-        val (dc2Ok, dc4Ok, dc5Ok) = withContext(Dispatchers.IO) {
-            val dc2 = async { tcpProbe(TELEGRAM_DC2_HOST, TELEGRAM_PORT, TELEGRAM_PROBE_TIMEOUT_MS) }
-            val dc4 = async { tcpProbe(TELEGRAM_DC4_HOST, TELEGRAM_PORT, TELEGRAM_PROBE_TIMEOUT_MS) }
-            val dc5 = async { tcpProbe(TELEGRAM_DC5_HOST, TELEGRAM_PORT, TELEGRAM_PROBE_TIMEOUT_MS) }
-            Triple(dc2.await(), dc4.await(), dc5.await())
-        }
+        val dcs = withContext(Dispatchers.IO) { probeTelegramDcs() }
         val reachableLabels = buildList {
-            if (dc2Ok) add("DC2")
-            if (dc4Ok) add("DC4")
-            if (dc5Ok) add("DC5")
+            if (dcs.dc2Ok) add("DC2")
+            if (dcs.dc4Ok) add("DC4")
+            if (dcs.dc5Ok) add("DC5")
         }
         when {
+            !isTelegramReachable(dcs) && dcs.dc5Ok ->
+                DiagnosticCheckStatus.ERROR to
+                    "DC5 отвечает, но IPv4 DC2/DC4 недоступны — Telegram-клиенты могут не работать. Смените порт (endpoint) или SNI"
+            !isTelegramReachable(dcs) ->
+                DiagnosticCheckStatus.ERROR to
+                    "Серверы Telegram не отвечают — попробуйте «Сменить порт» или «Сменить SNI»"
             reachableLabels.size == 3 ->
                 DiagnosticCheckStatus.OK to "Серверы Telegram доступны (DC2, DC4 и DC5 отвечают)"
-            reachableLabels.isNotEmpty() ->
-                DiagnosticCheckStatus.OK to "Telegram доступен (отвечают: ${reachableLabels.joinToString(", ")})"
             else ->
-                DiagnosticCheckStatus.ERROR to "Серверы Telegram не отвечают — попробуйте «Сменить SNI»"
+                DiagnosticCheckStatus.OK to "Telegram доступен (отвечают: ${reachableLabels.joinToString(", ")})"
         }
     }
 
@@ -600,6 +651,8 @@ class DiagnosticsEngine(
                 DiagnosticCheckStatus.ERROR to (vpnStatus.errorMessage ?: "Ошибка запуска туннеля")
             VpnConnectionState.CONNECTING ->
                 DiagnosticCheckStatus.WARNING to "Идёт подключение…"
+            VpnConnectionState.RECOVERING ->
+                DiagnosticCheckStatus.WARNING to "Идёт автопочинка туннеля…"
             VpnConnectionState.DISCONNECTING ->
                 DiagnosticCheckStatus.WARNING to "Идёт отключение…"
             VpnConnectionState.DISCONNECTED ->
@@ -903,6 +956,13 @@ class DiagnosticsEngine(
             }
             return classifyWhitelistProbes(probes)
         }
+
+        /**
+         * Telegram clients depend on IPv4 home DCs (DC2/DC4). DC5 alone can answer while Telegram
+         * apps still time out on their primary DC, so DC5 must not mask a DC2/DC4 failure.
+         */
+        internal fun isTelegramReachable(result: TelegramDcProbeResult): Boolean =
+            result.dc2Ok || result.dc4Ok
 
         internal fun probeDnsResolution(
             host: String,

@@ -60,7 +60,6 @@ import com.glwarp.app.core.SettingsTunerEngine
 import com.glwarp.app.model.Awg3Mode
 import com.glwarp.app.model.NetworkBucket
 import com.glwarp.app.model.SavedNetworkRecipe
-import com.glwarp.app.model.ServerOption
 import com.glwarp.app.model.TunerGoal
 import com.glwarp.app.model.TunerMode
 import com.glwarp.app.model.TunerPhase
@@ -80,7 +79,6 @@ fun SettingsTunerScreen(
     onRefreshNetwork: () -> Unit,
     onGoalSelected: (TunerGoal) -> Unit,
     onModeSelected: (TunerMode) -> Unit,
-    onAllowLteRelaysChanged: (Boolean) -> Unit = {},
     onStartTuning: (ignoreWhitelist: Boolean) -> Unit,
     onSearchFasterDeep: () -> Unit = {},
     onSelectCandidate: (TunerWinner) -> Unit = {},
@@ -129,11 +127,9 @@ fun SettingsTunerScreen(
             TunerOptionsCard(
                 selectedGoal = state.selectedGoal,
                 selectedMode = state.selectedMode,
-                allowLteRelays = state.allowLteRelays,
                 enabled = !state.isRunning,
                 onGoalSelected = onGoalSelected,
-                onModeSelected = onModeSelected,
-                onAllowLteRelaysChanged = onAllowLteRelaysChanged
+                onModeSelected = onModeSelected
             )
         }
 
@@ -367,11 +363,9 @@ private fun SavedRecipeCard(
 private fun TunerOptionsCard(
     selectedGoal: TunerGoal,
     selectedMode: TunerMode,
-    allowLteRelays: Boolean,
     enabled: Boolean,
     onGoalSelected: (TunerGoal) -> Unit,
-    onModeSelected: (TunerMode) -> Unit,
-    onAllowLteRelaysChanged: (Boolean) -> Unit
+    onModeSelected: (TunerMode) -> Unit
 ) {
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -453,35 +447,6 @@ private fun TunerOptionsCard(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
-
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(2.dp)
-                ) {
-                    Text(
-                        text = "Разрешить LTE-релеи (llimonix)",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.Medium
-                    )
-                    Text(
-                        text = "Использовать как резерв, если прямой Cloudflare WARP полностью заблокирован оператором",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                Switch(
-                    checked = allowLteRelays,
-                    onCheckedChange = onAllowLteRelaysChanged,
-                    enabled = enabled
-                )
-            }
         }
     }
 }
@@ -683,6 +648,7 @@ private fun TunerResultCard(
     val recipe = winner.recipe
     val awgLabel = when (recipe.awg3Mode) {
         Awg3Mode.OFF -> "AWG 2.0"
+        Awg3Mode.AUTO -> "Авто 3.1"
         Awg3Mode.STANDARD -> "AWG 3.1"
         Awg3Mode.ENHANCED -> "AWG 3.1 усил."
         Awg3Mode.CUSTOM -> "AWG 3.1 свой"
@@ -736,9 +702,7 @@ private fun TunerResultCard(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                TunerParamChip(
-                    if (recipe.server == ServerOption.DEFAULT) "Прямой WARP" else recipe.server.label
-                )
+                TunerParamChip("Прямой WARP")
                 TunerParamChip("Вариант ${recipe.variant}")
                 TunerParamChip(recipe.junkPreset.label)
                 TunerParamChip(awgLabel)
@@ -840,7 +804,6 @@ private fun TunerCandidatesComparisonCard(
 
             candidates.forEachIndexed { index, candidate ->
                 val isSelected = candidate.config.id == activeConfigId
-                val isRelay = candidate.recipe.server != ServerOption.DEFAULT
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(14.dp),
@@ -880,7 +843,7 @@ private fun TunerCandidatesComparisonCard(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
-                            TunerParamChip(if (isRelay) "LTE-релей" else "Прямой WARP")
+                            TunerParamChip("Прямой WARP")
                             TunerParamChip("MTU ${candidate.recipe.mtu.ifBlank { "1280" }}")
                             if (candidate.latencyMs > 0L) {
                                 TunerParamChip("${candidate.latencyMs} мс")

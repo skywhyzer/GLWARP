@@ -11,3 +11,8 @@ local.properties
 captures/
 .DS_Store
 AGENTS.md
+
+keystore.properties
+keystore/
+*.jks
+*.keystore

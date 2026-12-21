@@ -23,6 +23,7 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Language
+import androidx.compose.material.icons.rounded.Radar
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.SwapHoriz
@@ -76,6 +77,7 @@ fun DiagnosticsScreen(
     onAutoPickPort: () -> Unit = {},
     onCancelAutoPickPort: () -> Unit = {},
     onOpenSettingsTuner: () -> Unit = {},
+    onOpenWarpScanner: () -> Unit = {},
     onShowHelp: (HelpTopic) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -179,6 +181,27 @@ fun DiagnosticsScreen(
                 AutoPortPickerProgressCard(
                     state = autoPortPickerState,
                     onCancel = onCancelAutoPickPort
+                )
+            }
+        }
+
+        item(key = "warp_scanner_shortcut") {
+            OutlinedButton(
+                onClick = onOpenWarpScanner,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Radar,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = "Сканер WARP (поиск IP:Port)",
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
         }

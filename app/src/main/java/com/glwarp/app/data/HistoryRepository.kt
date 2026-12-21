@@ -208,6 +208,7 @@ class HistoryRepository internal constructor(
         put("serverName", config.serverName ?: JSONObject.NULL)
         put("countryCode", config.countryCode ?: JSONObject.NULL)
         put("city", config.city ?: JSONObject.NULL)
+        put("customTitle", config.customTitle ?: JSONObject.NULL)
     }
 
     private fun fromJson(obj: JSONObject): GeneratedConfig? {
@@ -241,6 +242,11 @@ class HistoryRepository internal constructor(
         } else {
             null
         }
+        val customTitle = if (obj.has("customTitle") && !obj.isNull("customTitle")) {
+            obj.optString("customTitle").takeIf { it.isNotBlank() && it != "null" }
+        } else {
+            null
+        }
         return GeneratedConfig(
             id = id,
             fileName = fileName,
@@ -252,7 +258,8 @@ class HistoryRepository internal constructor(
             provider = VpnProvider.fromId(providerRaw),
             serverName = serverName,
             countryCode = countryCode,
-            city = city
+            city = city,
+            customTitle = customTitle
         )
     }
 

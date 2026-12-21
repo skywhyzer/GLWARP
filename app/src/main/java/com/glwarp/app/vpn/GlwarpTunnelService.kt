@@ -12,6 +12,7 @@ import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import com.glwarp.app.MainActivity
+import com.glwarp.app.R
 
 class GlwarpTunnelService : Service() {
 
@@ -130,7 +131,7 @@ class GlwarpTunnelService : Service() {
             )
 
             return NotificationCompat.Builder(context, CHANNEL_ID)
-                .setSmallIcon(android.R.drawable.ic_lock_lock)
+                .setSmallIcon(R.drawable.ic_stat_glwarp)
                 .setContentTitle(title)
                 .setContentText(subtitle)
                 .setOngoing(true)

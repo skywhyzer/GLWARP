@@ -1,6 +1,7 @@
 package com.glwarp.app.core
 
 import com.glwarp.app.model.GeneratorTarget
+import com.glwarp.app.model.VpnProvider
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -231,5 +232,116 @@ class ConfigImporterTest {
         assertTrue(config.summary.contains("AWG 3.1"))
         assertTrue(config.content.contains("HeaderProtectionKey = "))
         assertTrue(config.content.contains("RandomTrailers = 1"))
+    }
+
+    @Test
+    fun `detects SELF_HOSTED for external VPS endpoints`() {
+        val ipVps = """
+            [Interface]
+            PrivateKey = cGFzc3dvcmQxMjM0NTY3ODkwMTIzNDU2Nzg5MDEyMzQ=
+            Address = 10.66.66.2/32
+            DNS = 1.1.1.1
+
+            [Peer]
+            PublicKey = bm90YXJlYWxrZXkxMjM0NTY3ODkwMTIzNDU2Nzg5MDEyMzQ=
+            AllowedIPs = 0.0.0.0/0
+            Endpoint = 203.0.113.10:443
+        """.trimIndent()
+        val ipConfig = ConfigImporter.importFromRaw(ipVps).getOrThrow()
+        assertEquals(VpnProvider.SELF_HOSTED, ipConfig.provider)
+
+        val domainVps = ipVps.replace("203.0.113.10:443", "vpn.example.com:51820")
+        val domainConfig = ConfigImporter.importFromRaw(domainVps).getOrThrow()
+        assertEquals(VpnProvider.SELF_HOSTED, domainConfig.provider)
+    }
+
+    @Test
+    fun `detects SELF_HOSTED when server-side AWG 3_1 keys are present`() {
+        val baseWarpEndpoint = """
+            [Interface]
+            PrivateKey = cGFzc3dvcmQxMjM0NTY3ODkwMTIzNDU2Nzg5MDEyMzQ=
+            Address = 172.16.0.2/32
+            DNS = 1.1.1.1
+            %EXTRA%
+
+            [Peer]
+            PublicKey = bm90YXJlYWxrZXkxMjM0NTY3ODkwMTIzNDU2Nzg5MDEyMzQ=
+            AllowedIPs = 0.0.0.0/0
+            Endpoint = 162.159.192.1:2408
+        """.trimIndent()
+
+        val withHpk = baseWarpEndpoint.replace(
+            "%EXTRA%",
+            "HeaderProtectionKey = bm90YXJlYWxrZXkxMjM0NTY3ODkwMTIzNDU2Nzg5MDEyMzQ="
+        )
+        assertEquals(VpnProvider.SELF_HOSTED, ConfigImporter.importFromRaw(withHpk).getOrThrow().provider)
+
+        val withRandomTrailers = baseWarpEndpoint.replace("%EXTRA%", "RandomTrailers = 1")
+        assertEquals(VpnProvider.SELF_HOSTED, ConfigImporter.importFromRaw(withRandomTrailers).getOrThrow().provider)
+
+        val withNonZeroS = baseWarpEndpoint.replace("%EXTRA%", "S1 = 24\nS2 = 42\nS3 = 18\nS4 = 16")
+        assertEquals(VpnProvider.SELF_HOSTED, ConfigImporter.importFromRaw(withNonZeroS).getOrThrow().provider)
+
+        val withCustomH = baseWarpEndpoint.replace(
+            "%EXTRA%",
+            "H1 = 123456789\nH2 = 623456789\nH3 = 1123456789\nH4 = 1623456789"
+        )
+        assertEquals(VpnProvider.SELF_HOSTED, ConfigImporter.importFromRaw(withCustomH).getOrThrow().provider)
+    }
+
+    @Test
+    fun `detects CLOUDFLARE_WARP for standard WARP config`() {
+        val warpConf = """
+            [Interface]
+            PrivateKey = cGFzc3dvcmQxMjM0NTY3ODkwMTIzNDU2Nzg5MDEyMzQ=
+            Address = 172.16.0.2/32
+            DNS = 1.1.1.1
+            S1 = 0
+            S2 = 0
+            S3 = 0
+            S4 = 0
+            H1 = 1
+            H2 = 2
+            H3 = 3
+            H4 = 4
+            Jc = 6
+            Jmin = 10
+            Jmax = 50
+
+            [Peer]
+            PublicKey = bm90YXJlYWxrZXkxMjM0NTY3ODkwMTIzNDU2Nzg5MDEyMzQ=
+            AllowedIPs = 0.0.0.0/0
+            Endpoint = 162.159.192.1:2408
+        """.trimIndent()
+
+        val config = ConfigImporter.importFromRaw(warpConf).getOrThrow()
+        assertEquals(VpnProvider.CLOUDFLARE_WARP, config.provider)
+    }
+
+    @Test
+    fun `detects PROTON_VPN for standard Proton config`() {
+        val protonConf = """
+            [Interface]
+            PrivateKey = cGFzc3dvcmQxMjM0NTY3ODkwMTIzNDU2Nzg5MDEyMzQ=
+            Address = 10.2.0.2/32
+            DNS = 10.2.0.1
+            S1 = 0
+            S2 = 0
+            S3 = 0
+            S4 = 0
+            H1 = 1
+            H2 = 2
+            H3 = 3
+            H4 = 4
+
+            [Peer]
+            # Server: NL-FREE#1
+            PublicKey = bm90YXJlYWxrZXkxMjM0NTY3ODkwMTIzNDU2Nzg5MDEyMzQ=
+            AllowedIPs = 0.0.0.0/0
+            Endpoint = 185.107.56.28:51820
+        """.trimIndent()
+
+        val config = ConfigImporter.importFromRaw(protonConf).getOrThrow()
+        assertEquals(VpnProvider.PROTON_VPN, config.provider)
     }
 }

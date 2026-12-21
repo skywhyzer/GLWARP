@@ -3,6 +3,7 @@ package com.glwarp.app.viewmodel
 import android.app.Application
 import android.content.Context
 import android.content.Intent
+import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
@@ -10,14 +11,21 @@ import com.glwarp.app.core.AssetSplitTunnelRepository
 import com.glwarp.app.core.AwgConfigValidator
 import com.glwarp.app.core.ConfigGenerator
 import com.glwarp.app.core.ConfigImporter
+import com.glwarp.app.BuildConfig
 import com.glwarp.app.core.DiagnosticsEngine
+import com.glwarp.app.core.GitHubUpdateClient
 import com.glwarp.app.core.NetworkBucketResolver
 import com.glwarp.app.core.ProtonApiClient
 import com.glwarp.app.core.ProtonSessionExpiredException
 import com.glwarp.app.core.QuicMaskGenerator
 import com.glwarp.app.core.RussianAppsCatalog
 import com.glwarp.app.core.SettingsTunerEngine
+import com.glwarp.app.core.UpdateApkInstaller
+import com.glwarp.app.core.UpdateCheckResult
+import com.glwarp.app.core.VpsDeployEngine
 import com.glwarp.app.core.WarpApiClient
+import com.glwarp.app.core.WarpEndpointScanner
+import com.glwarp.app.core.WireGuardHandshakeBuilder
 import com.glwarp.app.data.EndpointStatsRepository
 import com.glwarp.app.data.HistoryRepository
 import com.glwarp.app.data.ProtonSessionRepository
@@ -36,6 +44,7 @@ import com.glwarp.app.model.DnsOption
 import com.glwarp.app.model.EndpointMemorySnapshot
 import com.glwarp.app.model.GeneratedConfig
 import com.glwarp.app.model.GeneratorSettings
+import com.glwarp.app.model.GitHubRelease
 import com.glwarp.app.model.GeneratorTarget
 import com.glwarp.app.model.InstalledAppInfo
 import com.glwarp.app.model.JunkPreset
@@ -52,11 +61,19 @@ import com.glwarp.app.model.TunerMode
 import com.glwarp.app.model.TunerPhase
 import com.glwarp.app.model.TunerUiState
 import com.glwarp.app.model.TunerWinner
+import com.glwarp.app.model.WarpScanMode
+import com.glwarp.app.model.WarpScanPhase
+import com.glwarp.app.model.WarpScanResult
+import com.glwarp.app.model.WarpScannerUiState
 import com.glwarp.app.model.TunnelVerificationState
+import com.glwarp.app.model.UpdateCheckState
+import com.glwarp.app.model.UpdateInstallState
 import com.glwarp.app.model.VpnConnectionState
 import com.glwarp.app.model.VpnProvider
 import com.glwarp.app.model.VpnStatus
 import com.glwarp.app.model.VpnTrafficStats
+import com.glwarp.app.model.VpsDeployRequest
+import com.glwarp.app.model.VpsDeployUiState
 import com.glwarp.app.model.WarpCredentials
 import com.glwarp.app.model.WarpKeySource
 import com.glwarp.app.model.activeTunnelHealthStatus
@@ -70,6 +87,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -86,6 +105,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.io.File
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -98,7 +118,6 @@ data class GlwarpUiState(
     val loadingTarget: GeneratorTarget? = null,
     val generationStatusText: String = "",
     val activeResult: GeneratedConfig? = null,
-    val pendingWarningTarget: GeneratorTarget? = null,
     val customI1Preview: String = "",
     val customI1PreviewDomain: String = "",
     val hasCachedKeys: Boolean = false,
@@ -121,8 +140,8 @@ data class GlwarpUiState(
 
     val activeBottomTab: AppRoute
         get() = when (currentRoute) {
-            AppRoute.CONNECT, AppRoute.DIAGNOSTICS, AppRoute.SETTINGS_TUNER -> AppRoute.CONNECT
-            AppRoute.CONFIGS, AppRoute.GENERATOR -> AppRoute.CONFIGS
+            AppRoute.CONNECT, AppRoute.DIAGNOSTICS, AppRoute.SETTINGS_TUNER, AppRoute.WARP_SCANNER -> AppRoute.CONNECT
+            AppRoute.CONFIGS, AppRoute.GENERATOR, AppRoute.VPS_DEPLOY -> AppRoute.CONFIGS
             AppRoute.SETTINGS, AppRoute.APP_SPLIT_TUNNEL -> AppRoute.SETTINGS
         }
 
@@ -135,6 +154,7 @@ data class GlwarpUiState(
 sealed interface UiEvent {
     data class ShowSnackbar(val message: String, val isError: Boolean = false) : UiEvent
     data class RequestVpnPermission(val intent: Intent) : UiEvent
+    data class RequestInstallPermission(val intent: Intent) : UiEvent
 }
 
 /**
@@ -149,7 +169,10 @@ class GlwarpViewModel(
     private val apiClient: WarpApiClient,
     private val configGenerator: ConfigGenerator,
     private val vpnManager: GlwarpVpnManager,
-    private val protonApiClient: ProtonApiClient
+    private val protonApiClient: ProtonApiClient,
+    private val githubUpdateClient: GitHubUpdateClient = GitHubUpdateClient(
+        currentVersionName = BuildConfig.VERSION_NAME
+    )
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(
@@ -170,6 +193,18 @@ class GlwarpViewModel(
 
     val vpnTrafficStats: StateFlow<VpnTrafficStats> = vpnManager.vpnTrafficStats
 
+    val vpnLogs: StateFlow<List<com.glwarp.app.vpn.VpnLogEntry>> = vpnManager.vpnLogs
+
+    @Volatile
+    private var forceFreshWarpKeysOnNextGeneration: Boolean = false
+
+    fun onClearVpnLogs() = vpnManager.clearLogs()
+
+    fun formatVpnLogsForExport(): String {
+        val provider = (_uiState.value.selectedAwgConfig?.provider ?: _uiState.value.settings.provider).label
+        return vpnManager.formatLogsForExport(providerLabel = provider)
+    }
+
     val themeSettings: StateFlow<Pair<AppThemeMode, Boolean>> = settingsRepo.settings
         .map { it.themeMode to it.dynamicColor }
         .distinctUntilChanged()
@@ -184,6 +219,9 @@ class GlwarpViewModel(
 
     private val diagnosticsEngine = DiagnosticsEngine(appContext)
     private val settingsTunerEngine = SettingsTunerEngine(configGenerator)
+    private val warpEndpointScanner = WarpEndpointScanner()
+    private val vpsDeployEngine = VpsDeployEngine(appContext)
+    val vpsDeployState: StateFlow<VpsDeployUiState> = vpsDeployEngine.state
     private val _diagnosticReport = MutableStateFlow(DiagnosticReport())
     val diagnosticReport: StateFlow<DiagnosticReport> = _diagnosticReport.asStateFlow()
 
@@ -199,11 +237,20 @@ class GlwarpViewModel(
     private val _tunerState = MutableStateFlow(TunerUiState())
     val tunerState: StateFlow<TunerUiState> = _tunerState.asStateFlow()
 
+    private val _warpScannerState = MutableStateFlow(WarpScannerUiState())
+    val warpScannerState: StateFlow<WarpScannerUiState> = _warpScannerState.asStateFlow()
+
     private val _configHealth = MutableStateFlow<Map<String, ConfigHealthStatus>>(emptyMap())
     val configHealth: StateFlow<Map<String, ConfigHealthStatus>> = _configHealth.asStateFlow()
 
     private val _configHealthProgress = MutableStateFlow(ConfigHealthCheckProgress())
     val configHealthProgress: StateFlow<ConfigHealthCheckProgress> = _configHealthProgress.asStateFlow()
+
+    private val _updateCheckState = MutableStateFlow<UpdateCheckState>(UpdateCheckState.Idle)
+    val updateCheckState: StateFlow<UpdateCheckState> = _updateCheckState.asStateFlow()
+
+    private val _updateInstallState = MutableStateFlow<UpdateInstallState>(UpdateInstallState.Idle)
+    val updateInstallState: StateFlow<UpdateInstallState> = _updateInstallState.asStateFlow()
 
     private data class HealthRestoreState(
         val checkedConfigId: String,
@@ -218,21 +265,32 @@ class GlwarpViewModel(
     private var cancellingPickerJob: Job? = null
     private var tunerJob: Job? = null
     private var cancellingTunerJob: Job? = null
+    private var warpScannerJob: Job? = null
     private var diagnosticsJob: Job? = null
     private var loadAppsJob: Job? = null
     private var protonJob: Job? = null
+    private var updateCheckJob: Job? = null
+    private var updateDownloadJob: Job? = null
+    private var pendingInstallApkFile: File? = null
+    private var pendingInstallVersion: String? = null
     private var configHealthJob: Job? = null
     private val configHealthQueue = ArrayDeque<GeneratedConfig>()
     private var configHealthRestore: HealthRestoreState? = null
     private val configHealthStatusBeforeCheck = mutableMapOf<String, ConfigHealthStatus>()
     private var pendingQuickConnect: Boolean = false
     private var pendingForceGenerateNew: Boolean = false
+    private var pendingQuickConnectSuccessMessage: String? = null
     private var pendingConnectConfig: GeneratedConfig? = null
     private var pendingAutoPortPicker: Boolean = false
+    private var pendingGenerateWarpAndAutoPickTarget: GeneratorTarget? = null
     private var pendingStartTuner: Boolean = false
     private var pendingTunerIgnoreWhitelist: Boolean = false
     private var pendingConnectSavedRecipe: Boolean = false
-    private var lastPersistedProtonKey: String? = null
+    private var lastPersistedVerifiedConfigKey: String? = null
+    private var lastWarpConfigId: String? = null
+    private var lastProtonConfigId: String? = null
+    private var lastSelfHostedConfigId: String? = null
+    private var vpsDeployJob: Job? = null
 
     init {
         viewModelScope.launch {
@@ -263,17 +321,30 @@ class GlwarpViewModel(
                 }
                 if (status.state == VpnConnectionState.CONNECTED &&
                     status.verificationState == TunnelVerificationState.VERIFIED &&
-                    active != null &&
-                    active.provider == VpnProvider.PROTON_VPN
+                    active != null
                 ) {
-                    val key = "${active.id}:${active.usedSniDomain}:${active.content.hashCode()}"
-                    if (key != lastPersistedProtonKey) {
-                        lastPersistedProtonKey = key
+                    // Persist the verified working profile (Proton SNI/local port or WARP
+                    // endpoint/SNI rotated during auto-recovery) so the next connect reuses it.
+                    // The full content keeps the key collision-safe (hashCode is only 32-bit).
+                    val key = "${active.id}:${active.usedSniDomain}:${active.content}"
+                    if (key != lastPersistedVerifiedConfigKey) {
+                        lastPersistedVerifiedConfigKey = key
                         viewModelScope.launch(Dispatchers.IO) {
                             historyRepo.awaitLoaded()
                             val stored = historyRepo.history.value.firstOrNull { it.id == active.id }
-                            if (stored != null && stored.content != active.content) {
-                                historyRepo.add(active)
+                            // A deleted profile must not be recreated from a stale status event.
+                            if (stored != null) {
+                                val cleanActive = cleanVerifiedConfigForPersistence(active)
+                                val currentStored = historyRepo.history.value
+                                    .firstOrNull { it.id == active.id }
+                                if (currentStored != null && currentStored.content != cleanActive.content) {
+                                    historyRepo.update(cleanActive)
+                                }
+                                if (settingsRepo.settings.value.selectedConfigId != active.id &&
+                                    historyRepo.history.value.any { it.id == active.id }
+                                ) {
+                                    settingsRepo.update { it.copy(selectedConfigId = active.id) }
+                                }
                             }
                         }
                     }
@@ -308,6 +379,295 @@ class GlwarpViewModel(
         }
     }
 
+    fun onOpenWarpScanner() {
+        val bucket = NetworkBucketResolver.currentBucket(appContext)
+        _warpScannerState.update { it.copy(networkLabel = bucket.label) }
+        navigateTo(AppRoute.WARP_SCANNER)
+    }
+
+    fun onWarpScanModeSelected(mode: WarpScanMode) {
+        if (_warpScannerState.value.isRunning) return
+        _warpScannerState.update { it.copy(mode = mode) }
+    }
+
+    fun onWarpScanAwgMaskToggled(enabled: Boolean) {
+        if (_warpScannerState.value.isRunning) return
+        _warpScannerState.update { it.copy(useAwgMask = enabled) }
+    }
+
+    fun onStartWarpScan() {
+        if (_warpScannerState.value.isRunning) return
+        warpScannerJob?.cancel()
+        val currentState = _warpScannerState.value
+        val mode = currentState.mode
+        val useAwgMask = currentState.useAwgMask
+        val bucket = NetworkBucketResolver.currentBucket(appContext)
+        val settingsSnapshot = settingsRepo.settings.value
+
+        _warpScannerState.value = currentState.copy(
+            phase = WarpScanPhase.PREPARING,
+            statusMessage = "Подготовка ключей WARP…",
+            errorMessage = null,
+            scannedCount = 0,
+            totalCandidates = mode.candidateCount,
+            foundCount = 0,
+            elapsedMs = 0L,
+            results = emptyList(),
+            savedTopToMemory = false,
+            appliedEndpoint = null,
+            networkLabel = bucket.label
+        )
+
+        warpScannerJob = viewModelScope.launch {
+            val startedAt = System.currentTimeMillis()
+            try {
+                endpointStatsRepo.awaitLoaded()
+                val memory = endpointStatsRepo.snapshot(bucket)
+                val (privKey, peerPub) = resolveWarpKeysForScanner()
+
+                val sniDomain = if (useAwgMask) {
+                    val customSni = if (settingsSnapshot.customI1Enabled) {
+                        settingsSnapshot.customI1Domain.trim().takeIf { it.isNotBlank() }
+                    } else null
+                    customSni
+                        ?: memory.preferredSni?.takeIf { it.isNotBlank() }
+                        ?: ConfigGenerator.priorityCloudflareDomains.first()
+                } else null
+
+                val i1Bytes = if (useAwgMask && sniDomain != null) {
+                    withContext(Dispatchers.Default) {
+                        WarpEndpointScanner.hexToBytes(QuicMaskGenerator.generateRawHex(sniDomain))
+                    }
+                } else null
+
+                val (jc, jmin, jmax) = resolveScanJunkParams(settingsSnapshot)
+
+                val seedEndpoints = buildList {
+                    val activeWarp = vpnManager.vpnStatus.value.activeConfig
+                        ?.takeIf { it.provider == VpnProvider.CLOUDFLARE_WARP }
+                        ?: _uiState.value.selectedAwgConfig?.takeIf { it.provider == VpnProvider.CLOUDFLARE_WARP }
+                    activeWarp?.extractEndpoint()?.let { add(it) }
+                    addAll(memory.verifiedEndpoints)
+                }.distinct()
+
+                val candidates = warpEndpointScanner.buildCandidates(
+                    mode = mode,
+                    seedEndpoints = seedEndpoints
+                )
+
+                val probeConfig = WarpEndpointScanner.ProbeConfig(
+                    staticPrivateKeyBase64 = privKey,
+                    peerPublicKeyBase64 = peerPub,
+                    probesPerEndpoint = mode.probesPerEndpoint,
+                    useAwgMask = useAwgMask,
+                    i1PacketBytes = i1Bytes,
+                    junkCount = if (useAwgMask) jc else 0,
+                    junkMinSize = jmin,
+                    junkMaxSize = jmax
+                )
+
+                _warpScannerState.update {
+                    it.copy(
+                        phase = WarpScanPhase.SCANNING,
+                        totalCandidates = candidates.size,
+                        usedSniDomain = sniDomain,
+                        statusMessage = if (useAwgMask) {
+                            "Сканирование ${candidates.size} адресов с AWG-маской ($sniDomain)…"
+                        } else {
+                            "Сканирование ${candidates.size} адресов (чистый WireGuard)…"
+                        }
+                    )
+                }
+
+                val results = warpEndpointScanner.scan(
+                    candidates = candidates,
+                    config = probeConfig,
+                    onProgress = { progress ->
+                        _warpScannerState.update { state ->
+                            state.copy(
+                                scannedCount = progress.scannedCount,
+                                totalCandidates = progress.totalCount,
+                                foundCount = progress.results.size,
+                                elapsedMs = System.currentTimeMillis() - startedAt,
+                                results = progress.results
+                            )
+                        }
+                    }
+                )
+
+                val elapsed = System.currentTimeMillis() - startedAt
+                val summaryMsg = if (results.isEmpty()) {
+                    "Отвечающих WARP-адресов не найдено. Попробуйте переключить AWG-маску или режим «Глубокий»."
+                } else {
+                    val best = results.first()
+                    "Найдено ${results.size} из ${candidates.size} • лучший: ${best.endpoint} (${best.avgRttMs} мс)"
+                }
+
+                _warpScannerState.update {
+                    it.copy(
+                        phase = WarpScanPhase.COMPLETED,
+                        scannedCount = candidates.size,
+                        totalCandidates = candidates.size,
+                        foundCount = results.size,
+                        elapsedMs = elapsed,
+                        results = results,
+                        statusMessage = summaryMsg
+                    )
+                }
+            } catch (_: CancellationException) {
+                _warpScannerState.update {
+                    it.copy(
+                        phase = WarpScanPhase.CANCELLED,
+                        elapsedMs = System.currentTimeMillis() - startedAt,
+                        statusMessage = "Сканирование остановлено (проверено ${it.scannedCount} из ${it.totalCandidates})"
+                    )
+                }
+            } catch (e: Exception) {
+                val msg = e.localizedMessage ?: "Не удалось выполнить сканирование"
+                _warpScannerState.update {
+                    it.copy(
+                        phase = WarpScanPhase.ERROR,
+                        elapsedMs = System.currentTimeMillis() - startedAt,
+                        errorMessage = msg,
+                        statusMessage = "Ошибка сканирования"
+                    )
+                }
+            } finally {
+                warpScannerJob = null
+            }
+        }
+    }
+
+    fun onCancelWarpScan() {
+        warpScannerJob?.cancel()
+        warpScannerJob = null
+    }
+
+    fun onApplyScannedEndpoint(result: WarpScanResult, connectNow: Boolean = true) {
+        cancelAutoPortPickerInternal(disconnectIfNoHandshake = false)
+        cancelSettingsTunerInternal(disconnectIfNoHandshake = false)
+
+        val bucket = NetworkBucketResolver.currentBucket(appContext)
+        endpointStatsRepo.recordSuccess(
+            endpoint = result.endpoint,
+            handshakeLatencyMs = result.avgRttMs,
+            bucket = bucket
+        )
+
+        val statusSnapshot = vpnManager.vpnStatus.value
+        val targetConfig = statusSnapshot.activeConfig
+            ?.takeIf { it.provider == VpnProvider.CLOUDFLARE_WARP && it.target.supportsBuiltInVpn }
+            ?: _uiState.value.selectedAwgConfig
+                ?.takeIf { it.provider == VpnProvider.CLOUDFLARE_WARP && it.target.supportsBuiltInVpn }
+            ?: historyRepo.history.value
+                .firstOrNull { it.provider == VpnProvider.CLOUDFLARE_WARP && it.target.supportsBuiltInVpn }
+
+        if (targetConfig == null) {
+            settingsRepo.update { it.copy(customEndpoint = result.endpoint) }
+            _warpScannerState.update { it.copy(appliedEndpoint = result.endpoint) }
+            notifyMessage("Endpoint сохранён для новых профилей: ${result.endpoint}")
+            return
+        }
+
+        val updatedConfig = configGenerator.replaceEndpoint(targetConfig, result.endpoint)
+        historyRepo.update(updatedConfig)
+        settingsRepo.update { it.copy(selectedConfigId = updatedConfig.id) }
+        _warpScannerState.update { it.copy(appliedEndpoint = result.endpoint) }
+
+        val shouldConnect = connectNow ||
+            statusSnapshot.state == VpnConnectionState.CONNECTED ||
+            statusSnapshot.state == VpnConnectionState.CONNECTING ||
+            statusSnapshot.state == VpnConnectionState.RECOVERING
+
+        if (shouldConnect) {
+            if (!checkSplitTunnelReady()) return
+            val permIntent = vpnManager.prepareVpnIntent(appContext)
+            if (permIntent != null) {
+                pendingConnectConfig = updatedConfig
+                pendingQuickConnect = false
+                pendingForceGenerateNew = false
+                pendingQuickConnectSuccessMessage = null
+                pendingAutoPortPicker = false
+                _events.tryEmit(UiEvent.RequestVpnPermission(permIntent))
+                return
+            }
+            connectConfigInternal(
+                config = updatedConfig,
+                dismissActiveResult = false,
+                addToHistory = false,
+                customSuccessMessage = "Endpoint применён: ${result.endpoint} (${result.avgRttMs} мс)",
+                applyProtonPreflight = false
+            )
+        } else {
+            notifyMessage("Endpoint обновлён в профиле: ${result.endpoint}")
+        }
+    }
+
+    fun onSaveScannedEndpointsToMemory() {
+        val results = _warpScannerState.value.results
+        if (results.isEmpty()) return
+        val bucket = NetworkBucketResolver.currentBucket(appContext)
+        val topToSave = results.take(8)
+        topToSave.forEach { item ->
+            endpointStatsRepo.recordSuccess(
+                endpoint = item.endpoint,
+                handshakeLatencyMs = item.avgRttMs,
+                bucket = bucket
+            )
+        }
+        _warpScannerState.update { it.copy(savedTopToMemory = true) }
+        notifyMessage("Сохранено в базу (${bucket.label}): ${topToSave.size} адресов")
+    }
+
+    private suspend fun resolveWarpKeysForScanner(): Pair<String, String> {
+        val candidateConfigs = buildList {
+            vpnManager.vpnStatus.value.activeConfig?.let { add(it) }
+            _uiState.value.selectedAwgConfig?.let { add(it) }
+            addAll(historyRepo.history.value)
+        }.filter { it.provider == VpnProvider.CLOUDFLARE_WARP && it.target.supportsBuiltInVpn }
+
+        for (cfg in candidateConfigs) {
+            val priv = extractConfigValue(cfg.content, "PrivateKey")
+            val peerPub = extractConfigValue(cfg.content, "PublicKey")
+            if (!priv.isNullOrBlank() &&
+                peerPub == WireGuardHandshakeBuilder.CLOUDFLARE_WARP_PUBLIC_KEY
+            ) {
+                return priv to peerPub
+            }
+        }
+
+        val creds = apiClient.fetchWarpConfig(forceRefresh = false)
+        return creds.privKey to creds.peerPub.ifBlank {
+            WireGuardHandshakeBuilder.CLOUDFLARE_WARP_PUBLIC_KEY
+        }
+    }
+
+    private fun extractConfigValue(rawConfig: String, keyName: String): String? {
+        for (line in rawConfig.lineSequence()) {
+            val trimmed = line.trim()
+            val eqIdx = trimmed.indexOf('=')
+            if (eqIdx > 0 && trimmed.substring(0, eqIdx).trim().equals(keyName, ignoreCase = true)) {
+                return trimmed.substring(eqIdx + 1).trim().takeIf { it.isNotBlank() }
+            }
+        }
+        return null
+    }
+
+    private fun resolveScanJunkParams(settings: GeneratorSettings): Triple<Int, Int, Int> {
+        val preset = settings.junkPreset
+        return if (preset == JunkPreset.CUSTOM) {
+            val jc = (settings.customJc.toIntOrNull() ?: 6).coerceIn(0, WarpEndpointScanner.MAX_SCAN_JUNK_PACKETS)
+            val jmin = (settings.customJmin.toIntOrNull() ?: 10).coerceIn(8, 200)
+            val jmax = (settings.customJmax.toIntOrNull() ?: 50).coerceIn(jmin, 240)
+            Triple(jc, jmin, jmax)
+        } else {
+            val jc = preset.jc.coerceIn(0, WarpEndpointScanner.MAX_SCAN_JUNK_PACKETS)
+            val jmin = preset.jmin.coerceIn(8, 200)
+            val jmax = preset.jmax.coerceIn(jmin, 240)
+            Triple(jc, jmin, jmax)
+        }
+    }
+
     fun onSelectSettingsSection(section: SettingsSection) {
         _uiState.update { it.copy(selectedSettingsSection = section) }
     }
@@ -322,19 +682,32 @@ class GlwarpViewModel(
     }
 
     fun onSelectConfig(config: GeneratedConfig) {
-        settingsRepo.update { it.copy(selectedConfigId = config.id) }
+        when (config.provider) {
+            VpnProvider.PROTON_VPN -> lastProtonConfigId = config.id
+            VpnProvider.SELF_HOSTED -> lastSelfHostedConfigId = config.id
+            VpnProvider.CLOUDFLARE_WARP -> lastWarpConfigId = config.id
+        }
+        settingsRepo.update {
+            it.copy(
+                selectedConfigId = config.id,
+                provider = config.provider
+            )
+        }
         notifyMessage("Выбран профиль: ${config.displayTitle()}")
     }
 
     fun onQuickConnectVariantSelected(variant: Int) {
-        settingsRepo.update { it.copy(quickConnectVariant = variant.coerceIn(1, 4)) }
+        settingsRepo.update { it.copy(quickConnectVariant = variant.coerceIn(1, 6)) }
     }
 
     fun onToggleQuickConnect() {
         cancelAutoPortPickerInternal(disconnectIfNoHandshake = false)
         cancelSettingsTunerInternal(disconnectIfNoHandshake = false)
         val currentState = _uiState.value.vpnStatus.state
-        if (currentState == VpnConnectionState.CONNECTED || currentState == VpnConnectionState.CONNECTING) {
+        if (currentState == VpnConnectionState.CONNECTED ||
+            currentState == VpnConnectionState.CONNECTING ||
+            currentState == VpnConnectionState.RECOVERING
+        ) {
             onDisconnectVpn()
             return
         }
@@ -343,6 +716,7 @@ class GlwarpViewModel(
         if (permIntent != null) {
             pendingQuickConnect = true
             pendingForceGenerateNew = false
+            pendingQuickConnectSuccessMessage = null
             pendingConnectConfig = null
             pendingAutoPortPicker = false
             pendingStartTuner = false
@@ -351,6 +725,27 @@ class GlwarpViewModel(
             return
         }
         executeQuickConnect(customSuccessMessage = null, forceGenerateNew = false)
+    }
+
+    /** Creates a fresh WARP profile with a new endpoint/subnet and connects immediately. */
+    fun onQuickConnectWithNewConfig() {
+        cancelAutoPortPickerInternal(disconnectIfNoHandshake = false)
+        cancelSettingsTunerInternal(disconnectIfNoHandshake = false)
+        if (!checkSplitTunnelReady()) return
+        val permIntent = vpnManager.prepareVpnIntent(appContext)
+        if (permIntent != null) {
+            pendingQuickConnect = true
+            pendingForceGenerateNew = true
+            pendingQuickConnectSuccessMessage = "Создан новый конфиг WARP"
+            pendingConnectConfig = null
+            pendingAutoPortPicker = false
+            pendingStartTuner = false
+            pendingTunerIgnoreWhitelist = false
+            pendingConnectSavedRecipe = false
+            _events.tryEmit(UiEvent.RequestVpnPermission(permIntent))
+            return
+        }
+        executeQuickConnect(customSuccessMessage = "Создан новый конфиг WARP", forceGenerateNew = true)
     }
 
     fun onConnectConfig(config: GeneratedConfig) {
@@ -367,12 +762,14 @@ class GlwarpViewModel(
         }
         if (!checkSplitTunnelReady()) return
         val isOurVpnActive = status.state == VpnConnectionState.CONNECTED ||
-            status.state == VpnConnectionState.CONNECTING
+            status.state == VpnConnectionState.CONNECTING ||
+            status.state == VpnConnectionState.RECOVERING
         val permIntent = if (isOurVpnActive) null else vpnManager.prepareVpnIntent(appContext)
         if (permIntent != null) {
             pendingConnectConfig = config
             pendingQuickConnect = false
             pendingForceGenerateNew = false
+            pendingQuickConnectSuccessMessage = null
             pendingAutoPortPicker = false
             pendingStartTuner = false
             pendingConnectSavedRecipe = false
@@ -390,15 +787,19 @@ class GlwarpViewModel(
     fun onVpnPermissionResult(granted: Boolean) {
         val shouldQuickConnect = pendingQuickConnect
         val forceGenerateNew = pendingForceGenerateNew
+        val quickConnectSuccessMessage = pendingQuickConnectSuccessMessage
         val configToConnect = pendingConnectConfig
         val shouldAutoPickPort = pendingAutoPortPicker
+        val warpAutoPickTarget = pendingGenerateWarpAndAutoPickTarget
         val shouldStartTuner = pendingStartTuner
         val tunerIgnoreWhitelist = pendingTunerIgnoreWhitelist
         val shouldConnectSavedRecipe = pendingConnectSavedRecipe
         pendingQuickConnect = false
         pendingForceGenerateNew = false
+        pendingQuickConnectSuccessMessage = null
         pendingConnectConfig = null
         pendingAutoPortPicker = false
+        pendingGenerateWarpAndAutoPickTarget = null
         pendingStartTuner = false
         pendingTunerIgnoreWhitelist = false
         pendingConnectSavedRecipe = false
@@ -410,9 +811,10 @@ class GlwarpViewModel(
         when {
             shouldStartTuner -> onStartSettingsTuner(ignoreWhitelist = tunerIgnoreWhitelist)
             shouldConnectSavedRecipe -> onConnectSavedNetworkRecipe()
+            warpAutoPickTarget != null -> startGenerateWarpAndAutoPick(warpAutoPickTarget)
             shouldAutoPickPort -> onStartAutoPortPicker()
             shouldQuickConnect -> executeQuickConnect(
-                customSuccessMessage = null,
+                customSuccessMessage = quickConnectSuccessMessage,
                 forceGenerateNew = forceGenerateNew
             )
             configToConnect != null -> onConnectConfig(configToConnect)
@@ -465,6 +867,8 @@ class GlwarpViewModel(
         if (!checkSplitTunnelReady()) return
         val bucket = NetworkBucketResolver.currentBucket(appContext)
         val isProton = targetConfig.provider == VpnProvider.PROTON_VPN
+        val isSelfHosted = targetConfig.provider == VpnProvider.SELF_HOSTED
+        val isFixedEndpoint = isProton || isSelfHosted
         val statsSnapshot = vpnManager.vpnTrafficStats.value
         if (statusSnapshot.state != VpnConnectionState.DISCONNECTED &&
             (statsSnapshot.lastHandshakeMillis == 0L || statsSnapshot.rxBytes < VERIFIED_RX_BYTES_THRESHOLD)
@@ -473,7 +877,7 @@ class GlwarpViewModel(
                 targetConfig.resolveSniDomain()?.takeIf { it.isNotBlank() }?.let { sni ->
                     endpointStatsRepo.recordFailedSni(sni, bucket)
                 }
-            } else {
+            } else if (!isSelfHosted) {
                 val failedEndpoint = statusSnapshot.endpoint.ifBlank {
                     targetConfig.extractEndpoint().orEmpty()
                 }
@@ -483,19 +887,22 @@ class GlwarpViewModel(
             }
         }
         val settingsSnapshot = settingsRepo.settings.value
-        val rerolled = if (isProton) {
-            // Proton: never replace the Proton entry IP/port with WARP candidates. Rotate the
-            // local UDP socket (ListenPort) and I1/SNI while keeping the remote endpoint intact.
+        val rerolled = if (isFixedEndpoint) {
+            // Proton / Self-hosted: never replace the server IP/port with WARP candidates.
+            // Rotate the local UDP socket (ListenPort) and I1/SNI while keeping server keys intact.
             rerollProtonSocketAndSni(
                 config = targetConfig,
                 endpointMemory = endpointStatsRepo.snapshot(bucket)
             )
         } else {
             runCatching {
+                val memory = endpointStatsRepo.snapshot(bucket)
                 configGenerator.rerollEndpoint(
                     config = targetConfig,
                     settings = settingsSnapshot,
-                    endpointMemory = endpointStatsRepo.snapshot(bucket)
+                    endpointMemory = memory,
+                    excludeEndpoints = collectKnownWarpEndpoints(historyRepo.history.value, memory),
+                    preferFreshEndpoint = true
                 )
             }.getOrElse { err ->
                 notifyMessage(err.localizedMessage ?: "Некорректный формат Endpoint", isError = true)
@@ -507,6 +914,7 @@ class GlwarpViewModel(
             pendingConnectConfig = rerolled
             pendingQuickConnect = false
             pendingForceGenerateNew = false
+            pendingQuickConnectSuccessMessage = null
             pendingAutoPortPicker = false
             _events.tryEmit(UiEvent.RequestVpnPermission(permIntent))
             return
@@ -514,7 +922,15 @@ class GlwarpViewModel(
         historyRepo.update(rerolled)
         settingsRepo.update { it.copy(selectedConfigId = rerolled.id) }
         val endpoint = rerolled.extractEndpoint()
-        val successMsg = if (isProton) {
+        val successMsg = if (isSelfHosted) {
+            val sniLabel = rerolled.usedSniDomain?.takeIf { it.isNotBlank() }
+            val localPort = AwgConfigSanitizer.extractListenPort(rerolled.content)
+            if (sniLabel != null) {
+                "Локальный порт обновлён: $localPort • SNI $sniLabel"
+            } else {
+                "Локальный порт обновлён: $localPort"
+            }
+        } else if (isProton) {
             val sniLabel = rerolled.usedSniDomain ?: endpoint.orEmpty()
             val localPort = AwgConfigSanitizer.extractListenPort(rerolled.content)
             "SNI обновлён: $sniLabel • локальный порт $localPort"
@@ -547,7 +963,7 @@ class GlwarpViewModel(
         if (!currentSni.isNullOrBlank()) {
             endpointStatsRepo.recordFailedSni(currentSni, bucket)
         }
-        val rerolled = if (targetConfig.provider == VpnProvider.PROTON_VPN) {
+        val rerolled = if (targetConfig.provider != VpnProvider.CLOUDFLARE_WARP) {
             rerollProtonSocketAndSni(
                 config = targetConfig,
                 endpointMemory = endpointStatsRepo.snapshot(bucket)
@@ -564,6 +980,7 @@ class GlwarpViewModel(
             pendingConnectConfig = rerolled
             pendingQuickConnect = false
             pendingForceGenerateNew = false
+            pendingQuickConnectSuccessMessage = null
             pendingAutoPortPicker = false
             _events.tryEmit(UiEvent.RequestVpnPermission(permIntent))
             return
@@ -621,6 +1038,7 @@ class GlwarpViewModel(
             pendingConnectConfig = updatedConfig
             pendingQuickConnect = false
             pendingForceGenerateNew = false
+            pendingQuickConnectSuccessMessage = null
             pendingAutoPortPicker = false
             pendingStartTuner = false
             pendingConnectSavedRecipe = false
@@ -638,6 +1056,321 @@ class GlwarpViewModel(
         )
     }
 
+    fun onApplyQuickJunk(
+        preset: JunkPreset,
+        customJc: String,
+        customJmin: String,
+        customJmax: String
+    ) {
+        cancelAutoPortPickerInternal(disconnectIfNoHandshake = false)
+        cancelSettingsTunerInternal(disconnectIfNoHandshake = false)
+        val cleanJc = customJc.filter(Char::isDigit).take(3)
+        val cleanJmin = customJmin.filter(Char::isDigit).take(4)
+        val cleanJmax = customJmax.filter(Char::isDigit).take(4)
+        val previewSettings = settingsRepo.settings.value.copy(
+            junkPreset = preset,
+            customJc = cleanJc,
+            customJmin = cleanJmin,
+            customJmax = cleanJmax
+        )
+        val jc = previewSettings.effectiveJc
+        val jmin = previewSettings.effectiveJmin
+        val jmax = previewSettings.effectiveJmax
+        val label = if (preset == JunkPreset.CUSTOM) {
+            "Свой ($jc/$jmin/$jmax)"
+        } else {
+            preset.label
+        }
+
+        val statusSnapshot = vpnManager.vpnStatus.value
+        val targetConfig = statusSnapshot.activeConfig ?: _uiState.value.selectedAwgConfig
+        if (targetConfig == null || !targetConfig.target.supportsBuiltInVpn) {
+            settingsRepo.update {
+                it.copy(
+                    junkPreset = preset,
+                    customJc = cleanJc,
+                    customJmin = cleanJmin,
+                    customJmax = cleanJmax
+                )
+            }
+            notifyMessage("Мусор для новых профилей: $label")
+            return
+        }
+
+        val updatedContent = AwgConfigSanitizer.applyJunkParameters(
+            rawConfig = targetConfig.content,
+            jc = jc,
+            jmin = jmin,
+            jmax = jmax
+        )
+        runCatching {
+            AwgConfigValidator.validateOrThrow(updatedContent)
+        }.getOrElse { err ->
+            notifyMessage(
+                err.localizedMessage ?: "Параметры мусора несовместимы с текущим MTU",
+                isError = true
+            )
+            return
+        }
+        val updatedConfig = targetConfig.copy(content = updatedContent)
+        settingsRepo.update {
+            it.copy(
+                junkPreset = preset,
+                customJc = cleanJc,
+                customJmin = cleanJmin,
+                customJmax = cleanJmax,
+                selectedConfigId = updatedConfig.id
+            )
+        }
+        historyRepo.update(updatedConfig)
+
+        val isActive = statusSnapshot.state == VpnConnectionState.CONNECTED ||
+            statusSnapshot.state == VpnConnectionState.CONNECTING ||
+            statusSnapshot.state == VpnConnectionState.RECOVERING
+        if (isActive) {
+            if (!checkSplitTunnelReady()) return
+            connectConfigInternal(
+                config = updatedConfig,
+                dismissActiveResult = false,
+                addToHistory = false,
+                customSuccessMessage = "Мусор обновлён: $label",
+                applyProtonPreflight = false
+            )
+        } else {
+            notifyMessage("Мусор обновлён: $label")
+        }
+    }
+
+    fun onApplyQuickPort(portOrEndpointInput: String) {
+        cancelAutoPortPickerInternal(disconnectIfNoHandshake = false)
+        cancelSettingsTunerInternal(disconnectIfNoHandshake = false)
+        val clean = portOrEndpointInput.trim()
+        if (clean.isBlank()) {
+            notifyMessage("Введите порт или адрес IP:порт", isError = true)
+            return
+        }
+        val statusSnapshot = vpnManager.vpnStatus.value
+        val targetConfig = statusSnapshot.activeConfig ?: _uiState.value.selectedAwgConfig
+        val isProton = targetConfig?.provider == VpnProvider.PROTON_VPN ||
+            (targetConfig == null && settingsRepo.settings.value.provider == VpnProvider.PROTON_VPN)
+        val isSelfHosted = targetConfig?.provider == VpnProvider.SELF_HOSTED ||
+            (targetConfig == null && settingsRepo.settings.value.provider == VpnProvider.SELF_HOSTED)
+
+        if (isSelfHosted) {
+            if (targetConfig == null || !targetConfig.target.supportsBuiltInVpn) {
+                notifyMessage("Сначала разверните или импортируйте свой VPS-профиль", isError = true)
+                return
+            }
+            val portOnly = clean.toIntOrNull()
+            val resolvedEndpoint = if (portOnly != null) {
+                if (portOnly !in 1..65535) {
+                    notifyMessage("Укажите корректный порт (1–65535)", isError = true)
+                    return
+                }
+                val currentHost = targetConfig.extractEndpoint()
+                    ?.substringBeforeLast(':')
+                    ?.trim()
+                    .orEmpty()
+                if (currentHost.isBlank()) {
+                    notifyMessage("Не удалось определить адрес VPS", isError = true)
+                    return
+                }
+                "$currentHost:$portOnly"
+            } else {
+                val portPart = clean.substringAfterLast(':', "").toIntOrNull()
+                val hostPart = clean.substringBeforeLast(':', "").trim()
+                if (hostPart.isBlank() || portPart == null || portPart !in 1..65535) {
+                    notifyMessage("Некорректный формат. Пример: 443 или 203.0.113.10:443", isError = true)
+                    return
+                }
+                "$hostPart:$portPart"
+            }
+            val withEndpoint = configGenerator.replaceEndpoint(targetConfig, resolvedEndpoint)
+            val localPort = AwgConfigSanitizer.randomLocalListenPort(
+                exclude = AwgConfigSanitizer.extractListenPort(withEndpoint.content)
+            )
+            val updatedConfig = withEndpoint.copy(
+                content = AwgConfigSanitizer.replaceOrAddListenPort(withEndpoint.content, localPort)
+            )
+            historyRepo.update(updatedConfig)
+            settingsRepo.update { it.copy(selectedConfigId = updatedConfig.id) }
+            val isActive = statusSnapshot.state == VpnConnectionState.CONNECTED ||
+                statusSnapshot.state == VpnConnectionState.CONNECTING ||
+                statusSnapshot.state == VpnConnectionState.RECOVERING
+            if (isActive) {
+                if (!checkSplitTunnelReady()) return
+                connectConfigInternal(
+                    config = updatedConfig,
+                    dismissActiveResult = false,
+                    addToHistory = false,
+                    customSuccessMessage = "Порт VPS обновлён: $resolvedEndpoint",
+                    applyProtonPreflight = false
+                )
+            } else {
+                notifyMessage("Порт VPS обновлён: $resolvedEndpoint")
+            }
+            return
+        }
+
+        if (isProton) {
+            val port = clean.toIntOrNull()
+            if (port == null || port !in 1..65535) {
+                notifyMessage("Укажите корректный порт (1–65535)", isError = true)
+                return
+            }
+            if (port in ProtonDefaults.PORTS) {
+                settingsRepo.update { it.copy(protonPort = port) }
+            }
+            if (targetConfig == null || !targetConfig.target.supportsBuiltInVpn) {
+                notifyMessage("Порт Proton: $port")
+                return
+            }
+            val currentEndpoint = targetConfig.extractEndpoint().orEmpty()
+            val host = currentEndpoint.substringBeforeLast(':').trim()
+            if (host.isBlank()) {
+                notifyMessage("Не удалось определить адрес сервера Proton", isError = true)
+                return
+            }
+            val newEndpoint = "$host:$port"
+            val withEndpoint = configGenerator.replaceEndpoint(targetConfig, newEndpoint)
+            val localPort = AwgConfigSanitizer.randomLocalListenPort(
+                exclude = AwgConfigSanitizer.extractListenPort(withEndpoint.content)
+            )
+            val updatedConfig = withEndpoint.copy(
+                content = AwgConfigSanitizer.replaceOrAddListenPort(withEndpoint.content, localPort)
+            )
+            historyRepo.update(updatedConfig)
+            settingsRepo.update { it.copy(selectedConfigId = updatedConfig.id) }
+            val isActive = statusSnapshot.state == VpnConnectionState.CONNECTED ||
+                statusSnapshot.state == VpnConnectionState.CONNECTING ||
+                statusSnapshot.state == VpnConnectionState.RECOVERING
+            if (isActive) {
+                if (!checkSplitTunnelReady()) return
+                connectConfigInternal(
+                    config = updatedConfig,
+                    dismissActiveResult = false,
+                    addToHistory = false,
+                    customSuccessMessage = "Порт Proton обновлён: $port",
+                    applyProtonPreflight = false
+                )
+            } else {
+                notifyMessage("Порт Proton обновлён: $port")
+            }
+            return
+        }
+
+        // Cloudflare WARP: accept either a bare port (keeps current host) or full host:port
+        val portOnly = clean.toIntOrNull()
+        val resolvedEndpoint = if (portOnly != null) {
+            if (portOnly !in 1..65535) {
+                notifyMessage("Укажите корректный порт (1–65535)", isError = true)
+                return
+            }
+            val currentHost = targetConfig?.extractEndpoint()
+                ?.substringBeforeLast(':')
+                ?.trim()
+                ?.takeIf { it.isNotBlank() }
+                ?: "162.159.192.1"
+            "$currentHost:$portOnly"
+        } else {
+            val portPart = clean.substringAfterLast(':', "").toIntOrNull()
+            val hostPart = clean.substringBeforeLast(':', "").trim()
+            if (hostPart.isBlank() || portPart == null || portPart !in 1..65535) {
+                notifyMessage("Некорректный формат. Пример: 2408 или 162.159.192.1:2408", isError = true)
+                return
+            }
+            "$hostPart:$portPart"
+        }
+
+        if (targetConfig == null || !targetConfig.target.supportsBuiltInVpn) {
+            settingsRepo.update { it.copy(customEndpoint = resolvedEndpoint) }
+            notifyMessage("Эндпоинт для новых профилей: $resolvedEndpoint")
+            return
+        }
+
+        val updatedConfig = configGenerator.replaceEndpoint(targetConfig, resolvedEndpoint)
+        historyRepo.update(updatedConfig)
+        settingsRepo.update { it.copy(selectedConfigId = updatedConfig.id) }
+        val isActive = statusSnapshot.state == VpnConnectionState.CONNECTED ||
+            statusSnapshot.state == VpnConnectionState.CONNECTING ||
+            statusSnapshot.state == VpnConnectionState.RECOVERING
+        if (isActive) {
+            if (!checkSplitTunnelReady()) return
+            connectConfigInternal(
+                config = updatedConfig,
+                dismissActiveResult = false,
+                addToHistory = false,
+                customSuccessMessage = "Порт обновлён: $resolvedEndpoint",
+                applyProtonPreflight = false
+            )
+        } else {
+            notifyMessage("Порт обновлён: $resolvedEndpoint")
+        }
+    }
+
+    fun onApplyQuickSni(domainInput: String) {
+        cancelAutoPortPickerInternal(disconnectIfNoHandshake = false)
+        cancelSettingsTunerInternal(disconnectIfNoHandshake = false)
+        val cleanDomain = domainInput.trim()
+            .removePrefix("https://")
+            .removePrefix("http://")
+            .substringBefore('/')
+            .substringBefore(':')
+            .trim()
+            .lowercase(Locale.US)
+        if (cleanDomain.isBlank() || !cleanDomain.contains('.') || cleanDomain.any { it.isWhitespace() }) {
+            notifyMessage("Укажите корректный домен SNI (например, dnevnik.ru)", isError = true)
+            return
+        }
+
+        val statusSnapshot = vpnManager.vpnStatus.value
+        val targetConfig = statusSnapshot.activeConfig ?: _uiState.value.selectedAwgConfig
+        if (targetConfig == null || !targetConfig.target.supportsBuiltInVpn) {
+            settingsRepo.update {
+                it.copy(
+                    customI1Enabled = true,
+                    customI1Domain = cleanDomain
+                )
+            }
+            refreshCustomI1Preview(enabled = true, domain = cleanDomain)
+            notifyMessage("SNI для новых профилей: $cleanDomain")
+            return
+        }
+
+        val bucket = NetworkBucketResolver.currentBucket(appContext)
+        val memory = endpointStatsRepo.snapshot(bucket)
+        val updatedConfig = if (targetConfig.provider != VpnProvider.CLOUDFLARE_WARP) {
+            rerollProtonSocketAndSni(
+                config = targetConfig,
+                endpointMemory = memory,
+                explicitDomain = cleanDomain
+            )
+        } else {
+            configGenerator.rerollSni(
+                config = targetConfig,
+                endpointMemory = memory,
+                explicitDomain = cleanDomain
+            )
+        }
+        historyRepo.update(updatedConfig)
+        settingsRepo.update { it.copy(selectedConfigId = updatedConfig.id) }
+        val isActive = statusSnapshot.state == VpnConnectionState.CONNECTED ||
+            statusSnapshot.state == VpnConnectionState.CONNECTING ||
+            statusSnapshot.state == VpnConnectionState.RECOVERING
+        if (isActive) {
+            if (!checkSplitTunnelReady()) return
+            connectConfigInternal(
+                config = updatedConfig,
+                dismissActiveResult = false,
+                addToHistory = false,
+                customSuccessMessage = "SNI обновлён: $cleanDomain",
+                applyProtonPreflight = false
+            )
+        } else {
+            notifyMessage("SNI обновлён: $cleanDomain")
+        }
+    }
+
     private fun currentJunkPresetFor(config: GeneratedConfig): JunkPreset {
         val jc = config.content.lineSequence()
             .map { it.trim() }
@@ -652,14 +1385,20 @@ class GlwarpViewModel(
     }
 
     fun onStartAutoPortPicker() {
+        startAutoPortPickerInternal(explicitBaseConfig = null)
+    }
+
+    private fun startAutoPortPickerInternal(explicitBaseConfig: GeneratedConfig?) {
         if (_autoPortPickerState.value.isRunning) return
         cancelSettingsTunerInternal(disconnectIfNoHandshake = false)
         if (!checkSplitTunnelReady()) return
         val permIntent = vpnManager.prepareVpnIntent(appContext)
         if (permIntent != null) {
             pendingAutoPortPicker = true
+            pendingGenerateWarpAndAutoPickTarget = null
             pendingQuickConnect = false
             pendingForceGenerateNew = false
+            pendingQuickConnectSuccessMessage = null
             pendingConnectConfig = null
             pendingStartTuner = false
             pendingConnectSavedRecipe = false
@@ -709,7 +1448,8 @@ class GlwarpViewModel(
                     historyRepo.awaitLoaded()
                     endpointStatsRepo.awaitLoaded()
                     val endpointMemory = endpointStatsRepo.snapshot(bucket)
-                    val existing = vpnManager.vpnStatus.value.activeConfig
+                    val existing = explicitBaseConfig
+                        ?: vpnManager.vpnStatus.value.activeConfig
                         ?: _uiState.value.selectedAwgConfig
                         ?: historyRepo.history.value.firstOrNull { it.target.supportsBuiltInVpn }
 
@@ -729,7 +1469,12 @@ class GlwarpViewModel(
                             creds = creds,
                             customI1Override = customI1Override,
                             endpointMemory = endpointMemory,
-                            preferFreshSni = true
+                            preferFreshSni = true,
+                            excludeEndpoints = collectKnownWarpEndpoints(
+                                historyRepo.history.value,
+                                endpointMemory
+                            ),
+                            preferFreshEndpoint = true
                         )
                         historyRepo.add(generated)
                         settingsRepo.update { it.copy(selectedConfigId = generated.id) }
@@ -737,20 +1482,26 @@ class GlwarpViewModel(
                     }
 
                     val isProton = resolvedBase.provider == VpnProvider.PROTON_VPN
+                    val isFixedEndpoint = resolvedBase.provider != VpnProvider.CLOUDFLARE_WARP
                     val currentEndpoint = resolvedBase.extractEndpoint()
-                    val endpoints = if (isProton) {
+                    val endpoints = if (isFixedEndpoint) {
                         listOfNotNull(currentEndpoint)
                     } else {
                         configGenerator.generateCandidateEndpoints(
                             settings = settingsSnapshot,
                             count = AUTO_PICK_CANDIDATE_COUNT,
                             currentEndpoint = currentEndpoint,
-                            endpointMemory = endpointMemory
+                            endpointMemory = endpointMemory,
+                            excludeEndpoints = collectKnownWarpEndpoints(
+                                historyRepo.history.value,
+                                endpointMemory
+                            )
                         )
                     }
-                    val supportsQuicSni = isProton ||
+                    val supportsQuicSni = isFixedEndpoint ||
                         resolvedBase.target == GeneratorTarget.AWG_V2 ||
                         resolvedBase.target == GeneratorTarget.AWG_V4 ||
+                        resolvedBase.target == GeneratorTarget.AWG_V6 ||
                         resolvedBase.resolveSniDomain() != null
                     val sniMemory = if (isProton) {
                         val rememberedRuSni = endpointMemory.preferredSni
@@ -771,7 +1522,7 @@ class GlwarpViewModel(
                         emptyList()
                     }
 
-                    val pairs = if (isProton) {
+                    val pairs = if (isFixedEndpoint) {
                         if (currentEndpoint == null) {
                             emptyList()
                         } else if (snis.isNotEmpty()) {
@@ -794,6 +1545,7 @@ class GlwarpViewModel(
                     resolvedBase to pairs
                 }
                 val isProtonPicker = baseConfig.provider == VpnProvider.PROTON_VPN
+                val isFixedEndpointPicker = baseConfig.provider != VpnProvider.CLOUDFLARE_WARP
 
                 if (candidatePairs.isEmpty()) {
                     _autoPortPickerState.value = AutoPortPickerState()
@@ -816,37 +1568,36 @@ class GlwarpViewModel(
                         currentStep = index + 1,
                         totalSteps = candidatePairs.size,
                         currentEndpoint = candidateEndpoint,
-                        statusText = if (isProtonPicker) "Проверка SNI $label…" else "Проверка UDP $label…"
+                        statusText = if (isFixedEndpointPicker) "Проверка SNI $label…" else "Проверка UDP $label…"
                     )
 
                     val udpReady = withContext(Dispatchers.IO) { probeUdpReachability(candidateEndpoint) }
                     if (!udpReady) {
-                        if (!isProtonPicker) {
+                        if (!isFixedEndpointPicker) {
                             endpointStatsRepo.recordFailure(candidateEndpoint, bucket)
                         }
                         continue
                     }
 
-                    val candidateConfig = if (isProtonPicker) {
-                        var protonCandidate = baseConfig
+                    val candidateConfig = if (isFixedEndpointPicker) {
+                        var fixedCandidate = baseConfig
                         if (!candidateSni.isNullOrBlank()) {
-                            protonCandidate = configGenerator.rerollSni(
-                                config = protonCandidate,
+                            fixedCandidate = configGenerator.rerollSni(
+                                config = fixedCandidate,
                                 endpointMemory = endpointStatsRepo.snapshot(bucket),
                                 explicitDomain = candidateSni
                             )
                         }
                         val localPort = AwgConfigSanitizer.randomLocalListenPort(
-                            exclude = AwgConfigSanitizer.extractListenPort(protonCandidate.content)
+                            exclude = AwgConfigSanitizer.extractListenPort(fixedCandidate.content)
                         )
-                        syncProtonPrivateKey(
-                            protonCandidate.copy(
-                                content = AwgConfigSanitizer.replaceOrAddListenPort(
-                                    protonCandidate.content,
-                                    localPort
-                                )
+                        val rotated = fixedCandidate.copy(
+                            content = AwgConfigSanitizer.replaceOrAddListenPort(
+                                fixedCandidate.content,
+                                localPort
                             )
                         )
+                        if (isProtonPicker) syncProtonPrivateKey(rotated) else rotated
                     } else {
                         var warpCandidate = configGenerator.replaceEndpoint(baseConfig, candidateEndpoint)
                         if (!candidateSni.isNullOrBlank()) {
@@ -868,12 +1619,23 @@ class GlwarpViewModel(
                         statusText = "Подключение к $label, ожидание Handshake…"
                     )
 
+                    val probeSplitMode = if (settingsSnapshot.appSplitMode == AppSplitMode.INCLUDE) {
+                        AppSplitMode.ALL
+                    } else {
+                        settingsSnapshot.appSplitMode
+                    }
+                    val probeSplitPackages = if (settingsSnapshot.appSplitMode == AppSplitMode.INCLUDE) {
+                        emptySet()
+                    } else {
+                        settingsSnapshot.splitAppPackages
+                    }
+
                     val preSessionId = vpnManager.vpnTrafficStats.value.sessionId
                     val connectResult = withContext(Dispatchers.IO) {
                         vpnManager.connect(
                             config = candidateConfig,
-                            appSplitMode = settingsSnapshot.appSplitMode,
-                            splitAppPackages = settingsSnapshot.splitAppPackages,
+                            appSplitMode = probeSplitMode,
+                            splitAppPackages = probeSplitPackages,
                             enableAutoRecovery = false,
                             verifyAfterConnect = false
                         )
@@ -893,7 +1655,7 @@ class GlwarpViewModel(
                         }
                     }
                     if (handshakeStats == null) {
-                        if (!isProtonPicker) {
+                        if (!isFixedEndpointPicker) {
                             endpointStatsRepo.recordFailure(candidateEndpoint, bucket)
                         }
                         if (!candidateSni.isNullOrBlank()) {
@@ -907,20 +1669,20 @@ class GlwarpViewModel(
                         currentStep = index + 1,
                         totalSteps = candidatePairs.size,
                         currentEndpoint = candidateEndpoint,
-                        statusText = if (isProtonPicker) {
+                        statusText = if (isFixedEndpointPicker) {
                             "Handshake есть — проверка нейтрального HTTPS…"
                         } else {
                             "Handshake есть — проверка интернета и Telegram…"
                         }
                     )
 
-                    val traffic = if (isProtonPicker) {
+                    val traffic = if (isFixedEndpointPicker) {
                         diagnosticsEngine.verifyTunnelConnectivity()
                     } else {
                         diagnosticsEngine.verifyTunnelTraffic()
                     }
                     val liveStats = vpnManager.vpnTrafficStats.value
-                    val pickerSuccess = if (isProtonPicker) {
+                    val pickerSuccess = if (isFixedEndpointPicker) {
                         traffic.httpsOk || GlwarpVpnManager.shouldTrustTunnelTraffic(
                             liveStats.lastHandshakeMillis,
                             liveStats.rxBytes
@@ -929,21 +1691,56 @@ class GlwarpViewModel(
                         traffic.isFullyWorking
                     }
                     if (pickerSuccess) {
-                        endpointStatsRepo.recordSuccess(candidateEndpoint, null, bucket)
+                        endpointStatsRepo.recordSuccess(
+                            candidateEndpoint,
+                            traffic.latencyMs.takeIf { it > 0L },
+                            bucket
+                        )
                         if (!candidateSni.isNullOrBlank()) {
                             endpointStatsRepo.recordSuccessfulSni(candidateSni, bucket)
                         }
-                        withContext(Dispatchers.IO) {
-                            historyRepo.add(candidateConfig)
+                        if (settingsSnapshot.appSplitMode == AppSplitMode.INCLUDE) {
+                            withContext(Dispatchers.IO) {
+                                vpnManager.connect(
+                                    config = candidateConfig,
+                                    appSplitMode = settingsSnapshot.appSplitMode,
+                                    splitAppPackages = settingsSnapshot.splitAppPackages,
+                                    enableAutoRecovery = false,
+                                    verifyAfterConnect = false
+                                )
+                            }
                         }
+                        vpnManager.markActiveSessionVerified(
+                            state = TunnelVerificationState.VERIFIED,
+                            latencyMs = traffic.latencyMs.takeIf { it > 0L },
+                            exitIp = traffic.exitIp,
+                            exitCountryCode = traffic.exitCountryCode,
+                            exitColo = traffic.exitColo,
+                            warpState = traffic.warpState
+                        )
                         if (settingsSnapshot.autoFailoverEnabled) {
-                            vpnManager.enableAutoRecoveryForActiveSession()
+                            vpnManager.enableAutoRecoveryForActiveSession(runVerification = false)
+                        }
+                        _diagnosticReport.update { prev ->
+                            prev.copy(
+                                isRunning = false,
+                                exitIp = traffic.exitIp ?: prev.exitIp,
+                                exitCountryCode = traffic.exitCountryCode ?: prev.exitCountryCode,
+                                exitColo = traffic.exitColo ?: prev.exitColo,
+                                warpState = traffic.warpState ?: prev.warpState,
+                                summaryTitle = "Рабочая связка найдена",
+                                summaryAdvice = "Подключено через $label."
+                            )
+                        }
+                        withContext(Dispatchers.IO) {
+                            historyRepo.update(candidateConfig)
                         }
                         settingsRepo.update { it.copy(selectedConfigId = candidateConfig.id) }
+                        SettingsRepository.setWasVpnConnected(appContext, true)
                         _autoPortPickerState.value = AutoPortPickerState(foundEndpoint = candidateEndpoint)
                         notifyMessage("Рабочая связка: $label")
                         return@launch
-                    } else if (!isProtonPicker && traffic.httpsOk) {
+                    } else if (!isFixedEndpointPicker && traffic.httpsOk) {
                         if (partialFallbackConfig == null) {
                             partialFallbackConfig = candidateConfig
                         }
@@ -951,7 +1748,7 @@ class GlwarpViewModel(
                             endpointStatsRepo.recordFailedSni(candidateSni, bucket)
                         }
                     } else {
-                        if (!isProtonPicker) {
+                        if (!isFixedEndpointPicker) {
                             endpointStatsRepo.recordFailure(candidateEndpoint, bucket)
                         }
                         if (!candidateSni.isNullOrBlank()) {
@@ -961,7 +1758,8 @@ class GlwarpViewModel(
                 }
 
                 if (partialFallbackConfig != null) {
-                    if (lastTriedConfig?.id != partialFallbackConfig.id ||
+                    if (settingsSnapshot.appSplitMode == AppSplitMode.INCLUDE ||
+                        lastTriedConfig?.id != partialFallbackConfig.id ||
                         lastTriedConfig?.content != partialFallbackConfig.content
                     ) {
                         withContext(Dispatchers.IO) {
@@ -969,12 +1767,19 @@ class GlwarpViewModel(
                                 config = syncProtonPrivateKey(partialFallbackConfig),
                                 appSplitMode = settingsSnapshot.appSplitMode,
                                 splitAppPackages = settingsSnapshot.splitAppPackages,
-                                enableAutoRecovery = settingsSnapshot.autoFailoverEnabled
+                                enableAutoRecovery = false,
+                                verifyAfterConnect = false
                             )
                         }
                     }
+                    vpnManager.markActiveSessionVerified(
+                        state = TunnelVerificationState.TELEGRAM_UNREACHABLE
+                    )
+                    if (settingsSnapshot.autoFailoverEnabled) {
+                        vpnManager.enableAutoRecoveryForActiveSession(runVerification = false)
+                    }
                     withContext(Dispatchers.IO) {
-                        historyRepo.add(partialFallbackConfig)
+                        historyRepo.update(partialFallbackConfig)
                     }
                     settingsRepo.update { it.copy(selectedConfigId = partialFallbackConfig.id) }
                     _autoPortPickerState.value = AutoPortPickerState()
@@ -984,7 +1789,7 @@ class GlwarpViewModel(
                     )
                 } else {
                     withContext(Dispatchers.IO) {
-                        vpnManager.disconnect()
+                        vpnManager.disconnect(persistConnectionState = false)
                     }
                     _autoPortPickerState.value = AutoPortPickerState()
                     notifyMessage(
@@ -1030,7 +1835,7 @@ class GlwarpViewModel(
                     }
                     if (vpnManager.vpnTrafficStats.value.lastHandshakeMillis == 0L) {
                         withContext(Dispatchers.IO) {
-                            vpnManager.disconnect()
+                            vpnManager.disconnect(persistConnectionState = false)
                         }
                     }
                 }
@@ -1062,11 +1867,6 @@ class GlwarpViewModel(
     fun onTunerModeSelected(mode: TunerMode) {
         if (_tunerState.value.isRunning) return
         _tunerState.update { it.copy(selectedMode = mode) }
-    }
-
-    fun onTunerAllowLteRelaysChanged(allow: Boolean) {
-        if (_tunerState.value.isRunning) return
-        _tunerState.update { it.copy(allowLteRelays = allow) }
     }
 
     fun onStartDeepSearchFromCurrent() {
@@ -1160,6 +1960,7 @@ class GlwarpViewModel(
             pendingTunerIgnoreWhitelist = ignoreWhitelist
             pendingQuickConnect = false
             pendingForceGenerateNew = false
+            pendingQuickConnectSuccessMessage = null
             pendingConnectConfig = null
             pendingAutoPortPicker = false
             pendingConnectSavedRecipe = false
@@ -1170,7 +1971,6 @@ class GlwarpViewModel(
         val currentUi = _tunerState.value
         val goal = currentUi.selectedGoal
         val mode = currentUi.selectedMode
-        val allowLteRelays = currentUi.allowLteRelays
         val settingsSnapshot = settingsRepo.settings.value
 
         val prevAction = vpnActionJob
@@ -1247,7 +2047,7 @@ class GlwarpViewModel(
 
                     override suspend fun disconnectVpn() {
                         withContext(Dispatchers.IO) {
-                            vpnManager.disconnect()
+                            vpnManager.disconnect(persistConnectionState = false)
                         }
                     }
 
@@ -1294,6 +2094,53 @@ class GlwarpViewModel(
                         endpointStatsRepo.saveNetworkRecipe(recipe)
                         _tunerState.update { it.copy(savedRecipeForNetwork = recipe) }
                     }
+
+                    override val supportsEndpointPreflightScan: Boolean = true
+
+                    override suspend fun runEndpointPreflightScan(
+                        credentials: WarpCredentials,
+                        baseSettings: GeneratorSettings,
+                        bucket: NetworkBucket
+                    ): List<WarpScanResult> {
+                        val memory = endpointStatsRepo.snapshot(bucket)
+                        val sniDomain = if (baseSettings.customI1Enabled) {
+                            baseSettings.customI1Domain.trim().takeIf { it.isNotBlank() }
+                        } else {
+                            null
+                        } ?: memory.preferredSni?.takeIf { it.isNotBlank() }
+                            ?: ConfigGenerator.priorityCloudflareDomains.first()
+
+                        val i1Bytes = withContext(Dispatchers.Default) {
+                            WarpEndpointScanner.hexToBytes(QuicMaskGenerator.generateRawHex(sniDomain))
+                        }
+                        val (jc, jmin, jmax) = resolveScanJunkParams(baseSettings)
+                        val candidates = warpEndpointScanner.buildCandidates(
+                            mode = WarpScanMode.QUICK,
+                            seedEndpoints = memory.verifiedEndpoints
+                        ).take(28)
+
+                        val probeConfig = WarpEndpointScanner.ProbeConfig(
+                            staticPrivateKeyBase64 = credentials.privKey,
+                            peerPublicKeyBase64 = credentials.peerPub.ifBlank {
+                                WireGuardHandshakeBuilder.CLOUDFLARE_WARP_PUBLIC_KEY
+                            },
+                            probesPerEndpoint = 1,
+                            timeoutMs = 950,
+                            useAwgMask = true,
+                            i1PacketBytes = i1Bytes,
+                            junkCount = jc.coerceAtMost(6),
+                            junkMinSize = jmin,
+                            junkMaxSize = jmax
+                        )
+
+                        return kotlinx.coroutines.withTimeoutOrNull(4_500L) {
+                            warpEndpointScanner.scan(
+                                candidates = candidates,
+                                config = probeConfig,
+                                concurrency = 20
+                            )
+                        }.orEmpty().take(5)
+                    }
                 }
 
                 val finalState = settingsTunerEngine.run(
@@ -1306,7 +2153,6 @@ class GlwarpViewModel(
                     existingCredentials = existingCreds,
                     ignoreWhitelist = ignoreWhitelist,
                     currentConfig = currentConfigSnapshot,
-                    allowLteRelays = allowLteRelays,
                     onState = { updated -> _tunerState.value = updated }
                 )
 
@@ -1314,20 +2160,38 @@ class GlwarpViewModel(
                     finalState.phase == TunerPhase.WHITELIST_BLOCKED ->
                         notifyMessage("Обнаружен режим белых списков (БС)", isError = true)
                     finalState.currentProfileAlreadyWorking && finalState.workingCandidates.size <= 1 -> {
+                        val winner = finalState.winner
+                        vpnManager.markActiveSessionVerified(
+                            state = TunnelVerificationState.VERIFIED,
+                            latencyMs = winner?.latencyMs,
+                            exitColo = winner?.exitColo
+                        )
                         if (settingsSnapshot.autoFailoverEnabled) {
-                            vpnManager.enableAutoRecoveryForActiveSession()
+                            vpnManager.enableAutoRecoveryForActiveSession(runVerification = false)
                         }
                         notifyMessage("Текущий профиль уже работает — замена не требуется")
                     }
                     finalState.winner != null -> {
+                        val winner = finalState.winner
+                        vpnManager.markActiveSessionVerified(
+                            state = TunnelVerificationState.VERIFIED,
+                            latencyMs = winner.latencyMs,
+                            exitColo = winner.exitColo
+                        )
                         if (settingsSnapshot.autoFailoverEnabled) {
-                            vpnManager.enableAutoRecoveryForActiveSession()
+                            vpnManager.enableAutoRecoveryForActiveSession(runVerification = false)
                         }
-                        notifyMessage("Найдена рабочая связка: ${finalState.winner.recipe.name}")
+                        notifyMessage("Найдена рабочая связка: ${winner.recipe.name}")
                     }
                     finalState.partialFallback != null -> {
+                        val partial = finalState.partialFallback
+                        vpnManager.markActiveSessionVerified(
+                            state = TunnelVerificationState.TELEGRAM_UNREACHABLE,
+                            latencyMs = partial.latencyMs,
+                            exitColo = partial.exitColo
+                        )
                         if (settingsSnapshot.autoFailoverEnabled) {
-                            vpnManager.enableAutoRecoveryForActiveSession()
+                            vpnManager.enableAutoRecoveryForActiveSession(runVerification = false)
                         }
                         notifyMessage("Интернет работает, но Telegram не подтвердился", isError = true)
                     }
@@ -1383,7 +2247,7 @@ class GlwarpViewModel(
                     }
                     if (vpnManager.vpnTrafficStats.value.lastHandshakeMillis == 0L) {
                         withContext(Dispatchers.IO) {
-                            vpnManager.disconnect()
+                            vpnManager.disconnect(persistConnectionState = false)
                         }
                     }
                 }
@@ -1417,6 +2281,7 @@ class GlwarpViewModel(
         if (permIntent != null) {
             pendingQuickConnect = false
             pendingForceGenerateNew = false
+            pendingQuickConnectSuccessMessage = null
             pendingConnectConfig = null
             pendingAutoPortPicker = false
             pendingStartTuner = false
@@ -1520,10 +2385,12 @@ class GlwarpViewModel(
         if (apiClient.hasCachedKeys()) {
             return runCatching { apiClient.fetchWarpConfig() }.getOrNull()
         }
-        val activeOrSelected = vpnManager.vpnStatus.value.activeConfig
-            ?: _uiState.value.selectedAwgConfig
-            ?: historyRepo.history.value.firstOrNull { it.target.supportsBuiltInVpn }
-        return activeOrSelected?.let { configGenerator.extractWarpCredentials(it.content) }
+        return findLocalWarpCredentials(
+            history = historyRepo.history.value,
+            selectedConfigId = settingsRepo.settings.value.selectedConfigId,
+            activeConfig = vpnManager.vpnStatus.value.activeConfig,
+            extractCredentials = configGenerator::extractWarpCredentials
+        )
     }
 
     private fun checkSplitTunnelReady(): Boolean {
@@ -1563,12 +2430,16 @@ class GlwarpViewModel(
         }.getOrDefault(false)
     }
 
+    private data class QuickConnectPreparation(
+        val targetConfig: GeneratedConfig,
+        val fallbacks: List<GeneratedConfig>,
+        val freshConfigFallbackError: String?
+    )
+
     private fun executeQuickConnect(
         customSuccessMessage: String?,
         forceGenerateNew: Boolean = false
     ) {
-        val settingsSnapshot = settingsRepo.settings.value
-        val customI1Override = buildCustomI1Override(settingsSnapshot)
         val prevPicker = autoPortPickerJob ?: cancellingPickerJob
         val prevCancelling = cancellingPickerJob
         val prevAction = vpnActionJob
@@ -1584,51 +2455,96 @@ class GlwarpViewModel(
                     prevCancelling?.cancelAndJoin()
                 }
                 prevAction?.cancelAndJoin()
-                val (targetConfig, fallbacks) = withContext(Dispatchers.IO) {
+                val preparation = withContext(Dispatchers.IO) {
                     historyRepo.awaitLoaded()
                     endpointStatsRepo.awaitLoaded()
+                    // Re-read after loading so a concurrent settings/selection change wins.
+                    val settings = settingsRepo.settings.value
+                    val customI1Override = buildCustomI1Override(settings)
                     val bucket = NetworkBucketResolver.currentBucket(appContext)
                     val memory = endpointStatsRepo.snapshot(bucket)
                     val currentHistory = historyRepo.history.value
-                    val existing = if (!forceGenerateNew) {
-                        val selectedId = settingsSnapshot.selectedConfigId
-                        currentHistory.firstOrNull {
-                            it.id == selectedId && it.target.supportsBuiltInVpn
-                        } ?: currentHistory.firstOrNull { it.target.supportsBuiltInVpn }
-                    } else {
-                        null
-                    }
+                    val selectedExisting = currentHistory.firstOrNull {
+                        it.id == settings.selectedConfigId && it.target.supportsBuiltInVpn
+                    } ?: currentHistory.firstOrNull { it.target.supportsBuiltInVpn }
+                    val existing = if (!forceGenerateNew) selectedExisting else null
+                    val existingNeedsFreshWarp = needsFreshWarpConfig(
+                        existing = existing,
+                        forceGenerateNew = forceGenerateNew,
+                        memory = memory
+                    )
 
-                    val chosen = if (existing != null) {
-                        if (settingsSnapshot.selectedConfigId != existing.id) {
+                    var freshConfigFallbackError: String? = null
+                    val chosen = if (existing != null && !existingNeedsFreshWarp) {
+                        currentCoroutineContext().ensureActive()
+                        if (settings.selectedConfigId != existing.id) {
                             settingsRepo.update { it.copy(selectedConfigId = existing.id) }
                         }
                         syncProtonPrivateKey(existing)
                     } else {
-                        val creds = apiClient.fetchWarpConfig()
-                        val config = configGenerator.generateAmneziaWg(
-                            variant = settingsSnapshot.quickConnectVariant,
-                            settings = settingsSnapshot,
-                            creds = creds,
-                            customI1Override = customI1Override,
-                            endpointMemory = memory,
-                            preferFreshSni = true
-                        )
-                        historyRepo.add(config)
-                        settingsRepo.update { it.copy(selectedConfigId = config.id) }
-                        config
+                        try {
+                            // Saved WARP profiles already carry PrivateKey/Address/PublicKey, so
+                            // mobile data without a VPN does not have to wait for the API and
+                            // its mirrors to time out before a config can be built.
+                            val creds = findLocalWarpCredentials(
+                                history = currentHistory,
+                                selectedConfigId = settings.selectedConfigId,
+                                activeConfig = vpnManager.vpnStatus.value.activeConfig,
+                                extractCredentials = configGenerator::extractWarpCredentials
+                            ) ?: apiClient.fetchWarpConfig()
+                            currentCoroutineContext().ensureActive()
+                            val config = configGenerator.generateAmneziaWg(
+                                variant = settings.quickConnectVariant,
+                                settings = settings,
+                                creds = creds,
+                                customI1Override = customI1Override,
+                                endpointMemory = memory,
+                                preferFreshSni = true,
+                                excludeEndpoints = collectKnownWarpEndpoints(currentHistory, memory),
+                                preferFreshEndpoint = true
+                            )
+                            currentCoroutineContext().ensureActive()
+                            historyRepo.add(config)
+                            settingsRepo.update { it.copy(selectedConfigId = config.id) }
+                            config
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            currentCoroutineContext().ensureActive()
+                            // An explicit "new config" action must either create a fresh
+                            // profile or surface the error, never silently reuse an old one.
+                            if (forceGenerateNew) throw e
+                            // Cloudflare WARP API and its mirrors can be unreachable on mobile
+                            // data while the VPN is down. Fall back to a saved profile and
+                            // let the tunnel's auto-recovery rotate its endpoint instead.
+                            val fallback = selectedExisting ?: throw e
+                            Log.w(
+                                "GlwarpViewModel",
+                                "Fresh WARP config failed, using saved profile ${fallback.id}",
+                                e
+                            )
+                            freshConfigFallbackError = e.localizedMessage ?: e.javaClass.simpleName
+                            if (settings.selectedConfigId != fallback.id) {
+                                settingsRepo.update { it.copy(selectedConfigId = fallback.id) }
+                            }
+                            syncProtonPrivateKey(fallback)
+                        }
                     }
                     val preparedChosen = prepareProtonConfigForConnect(
                         config = chosen,
                         memory = memory,
-                        settings = settingsSnapshot
+                        settings = settings
                     )
                     val rankedFallbacks = buildFallbackConfigs(
                         primary = preparedChosen,
                         history = historyRepo.history.value,
                         memory = memory
                     ).map(::syncProtonPrivateKey)
-                    preparedChosen to rankedFallbacks
+                    QuickConnectPreparation(
+                        targetConfig = preparedChosen,
+                        fallbacks = rankedFallbacks,
+                        freshConfigFallbackError = freshConfigFallbackError
+                    )
                 }
                 _uiState.update {
                     it.copy(
@@ -1637,17 +2553,23 @@ class GlwarpViewModel(
                     )
                 }
 
+                // Read again right before connecting so a concurrent settings change is applied.
+                val connectSettings = settingsRepo.settings.value
                 val result = withContext(Dispatchers.IO) {
                     vpnManager.connect(
-                        config = targetConfig,
-                        appSplitMode = settingsSnapshot.appSplitMode,
-                        splitAppPackages = settingsSnapshot.splitAppPackages,
-                        enableAutoRecovery = settingsSnapshot.autoFailoverEnabled,
-                        fallbackConfigs = fallbacks
+                        config = preparation.targetConfig,
+                        appSplitMode = connectSettings.appSplitMode,
+                        splitAppPackages = connectSettings.splitAppPackages,
+                        enableAutoRecovery = connectSettings.autoFailoverEnabled,
+                        fallbackConfigs = preparation.fallbacks
                     )
                 }
                 result.onSuccess {
-                    if (!customSuccessMessage.isNullOrBlank()) {
+                    if (preparation.freshConfigFallbackError != null) {
+                        notifyMessage(
+                            "Не удалось создать новый конфиг WARP — подключено с сохранённым профилем"
+                        )
+                    } else if (!customSuccessMessage.isNullOrBlank()) {
                         notifyMessage(customSuccessMessage)
                     }
                 }.onFailure { err ->
@@ -1776,24 +2698,7 @@ class GlwarpViewModel(
 
     fun onGenerateClick(target: GeneratorTarget) {
         if (_uiState.value.loadingTarget != null) return
-        val currentSettings = settingsRepo.settings.value
-        if (target in SERVER_WARNING_TARGETS && currentSettings.server != ServerOption.DEFAULT) {
-            _uiState.update { it.copy(pendingWarningTarget = target) }
-        } else {
-            runGeneration(target)
-        }
-    }
-
-    fun onConfirmServerWarning() {
-        val target = _uiState.value.pendingWarningTarget ?: return
-        _uiState.update { it.copy(pendingWarningTarget = null) }
-        if (_uiState.value.loadingTarget == null) {
-            runGeneration(target)
-        }
-    }
-
-    fun onDismissServerWarning() {
-        _uiState.update { it.copy(pendingWarningTarget = null) }
+        runGeneration(target)
     }
 
     fun onDismissResult() {
@@ -1806,12 +2711,223 @@ class GlwarpViewModel(
 
     fun onRefreshKeys() {
         apiClient.clearCache()
+        forceFreshWarpKeysOnNextGeneration = true
         _uiState.update { it.copy(hasCachedKeys = false, cachedKeySource = null) }
         notifyMessage("Ключи WARP обновлены — при следующей генерации будут получены новые")
     }
 
     fun onProviderSelected(provider: VpnProvider) {
         settingsRepo.update { it.copy(provider = provider) }
+        if (provider == VpnProvider.PROTON_VPN &&
+            _uiState.value.protonServers.isEmpty() &&
+            !_uiState.value.protonLoading
+        ) {
+            onProtonLoadServers()
+        }
+    }
+
+    fun onSelectWarpProvider() {
+        val history = _uiState.value.history
+        val warpConfig = history.firstOrNull {
+            it.id == lastWarpConfigId && it.provider == VpnProvider.CLOUDFLARE_WARP && it.target.supportsBuiltInVpn
+        } ?: history.firstOrNull {
+            it.id == settingsRepo.settings.value.selectedConfigId &&
+                it.provider == VpnProvider.CLOUDFLARE_WARP &&
+                it.target.supportsBuiltInVpn
+        } ?: history.firstOrNull {
+            it.provider == VpnProvider.CLOUDFLARE_WARP && it.target.supportsBuiltInVpn
+        }
+        if (warpConfig != null) {
+            lastWarpConfigId = warpConfig.id
+        }
+        settingsRepo.update { current ->
+            current.copy(
+                provider = VpnProvider.CLOUDFLARE_WARP,
+                selectedConfigId = warpConfig?.id ?: current.selectedConfigId
+            )
+        }
+        val status = _uiState.value.vpnStatus
+        if (status.state == VpnConnectionState.CONNECTED &&
+            status.activeConfig?.provider != VpnProvider.CLOUDFLARE_WARP
+        ) {
+            if (warpConfig != null) {
+                onConnectConfig(warpConfig)
+            } else {
+                onQuickConnectWithNewConfig()
+            }
+        }
+    }
+
+    fun onSelectProtonProvider() {
+        val history = _uiState.value.history
+        val protonConfig = history.firstOrNull {
+            it.id == lastProtonConfigId && it.provider == VpnProvider.PROTON_VPN && it.target.supportsBuiltInVpn
+        } ?: history.firstOrNull {
+            it.id == settingsRepo.settings.value.selectedConfigId &&
+                it.provider == VpnProvider.PROTON_VPN &&
+                it.target.supportsBuiltInVpn
+        } ?: history.firstOrNull {
+            it.provider == VpnProvider.PROTON_VPN && it.target.supportsBuiltInVpn
+        }
+
+        if (protonConfig == null) {
+            onOpenProtonLocations()
+            return
+        }
+
+        lastProtonConfigId = protonConfig.id
+        settingsRepo.update { current ->
+            current.copy(
+                provider = VpnProvider.PROTON_VPN,
+                selectedConfigId = protonConfig.id
+            )
+        }
+        val status = _uiState.value.vpnStatus
+        if (status.state == VpnConnectionState.CONNECTED &&
+            status.activeConfig?.provider != VpnProvider.PROTON_VPN
+        ) {
+            onConnectConfig(protonConfig)
+        }
+    }
+
+    fun onOpenProtonLocations() {
+        onProviderSelected(VpnProvider.PROTON_VPN)
+        onSelectBottomTab(AppRoute.CONFIGS)
+    }
+
+    fun onOpenVpsDeploy() {
+        navigateTo(AppRoute.VPS_DEPLOY)
+    }
+
+    fun onSelectSelfHostedProvider() {
+        val history = _uiState.value.history
+        val selfHostedConfig = history.firstOrNull {
+            it.id == lastSelfHostedConfigId &&
+                it.provider == VpnProvider.SELF_HOSTED &&
+                it.target.supportsBuiltInVpn
+        } ?: history.firstOrNull {
+            it.id == settingsRepo.settings.value.selectedConfigId &&
+                it.provider == VpnProvider.SELF_HOSTED &&
+                it.target.supportsBuiltInVpn
+        } ?: history.firstOrNull {
+            it.provider == VpnProvider.SELF_HOSTED && it.target.supportsBuiltInVpn
+        }
+
+        if (selfHostedConfig == null) {
+            navigateTo(AppRoute.VPS_DEPLOY)
+            return
+        }
+
+        lastSelfHostedConfigId = selfHostedConfig.id
+        settingsRepo.update { current ->
+            current.copy(
+                provider = VpnProvider.SELF_HOSTED,
+                selectedConfigId = selfHostedConfig.id
+            )
+        }
+        val status = _uiState.value.vpnStatus
+        if (status.state == VpnConnectionState.CONNECTED &&
+            status.activeConfig?.provider != VpnProvider.SELF_HOSTED
+        ) {
+            onConnectConfig(selfHostedConfig)
+        }
+    }
+
+    fun onStartVpsDeploy(request: VpsDeployRequest) {
+        if (vpsDeployJob?.isActive == true || vpsDeployEngine.state.value.isRunning) return
+        vpsDeployJob = viewModelScope.launch {
+            try {
+                vpsDeployEngine.deploy(request)
+                    .onSuccess { config ->
+                        historyRepo.add(config)
+                        lastSelfHostedConfigId = config.id
+                        settingsRepo.update {
+                            it.copy(
+                                selectedConfigId = config.id,
+                                provider = VpnProvider.SELF_HOSTED
+                            )
+                        }
+                        notifyMessage("Сервер AWG 3.1 развёрнут и сохранён!")
+                    }
+                    .onFailure { err ->
+                        if (err is CancellationException) throw err
+                        notifyMessage(
+                            err.localizedMessage ?: "Ошибка развёртывания VPS",
+                            isError = true
+                        )
+                    }
+            } catch (e: CancellationException) {
+                throw e
+            } finally {
+                vpsDeployJob = null
+            }
+        }
+    }
+
+    fun onCancelVpsDeploy() {
+        vpsDeployJob?.cancel()
+        vpsDeployJob = null
+        vpsDeployEngine.reset()
+        notifyMessage("Установка отменена")
+    }
+
+    fun onResetVpsDeploy() {
+        vpsDeployEngine.reset()
+    }
+
+    fun onConnectDeployedVps(config: GeneratedConfig) {
+        lastSelfHostedConfigId = config.id
+        settingsRepo.update {
+            it.copy(
+                selectedConfigId = config.id,
+                provider = VpnProvider.SELF_HOSTED
+            )
+        }
+        onSelectBottomTab(AppRoute.CONNECT)
+        onConnectConfig(config)
+    }
+
+    override fun onCleared() {
+        vpsDeployJob?.cancel()
+        super.onCleared()
+    }
+
+    fun onGenerateWarpWithPreset(preset: Awg3Mode, autoPickAndVerify: Boolean = false) {
+        settingsRepo.update { it.copy(provider = VpnProvider.CLOUDFLARE_WARP, awg3Mode = preset) }
+        val variant = settingsRepo.settings.value.quickConnectVariant.coerceIn(1, 6)
+        val target = when (variant) {
+            1 -> GeneratorTarget.AWG_V1
+            2 -> GeneratorTarget.AWG_V2
+            3 -> GeneratorTarget.AWG_V3
+            4 -> GeneratorTarget.AWG_V4
+            5 -> GeneratorTarget.AWG_V5
+            else -> GeneratorTarget.AWG_V6
+        }
+        if (autoPickAndVerify) {
+            startGenerateWarpAndAutoPick(target)
+        } else {
+            onGenerateClick(target)
+        }
+    }
+
+    private fun startGenerateWarpAndAutoPick(target: GeneratorTarget) {
+        if (_uiState.value.loadingTarget != null || _autoPortPickerState.value.isRunning) return
+        cancelSettingsTunerInternal(disconnectIfNoHandshake = false)
+        if (!checkSplitTunnelReady()) return
+        val permIntent = vpnManager.prepareVpnIntent(appContext)
+        if (permIntent != null) {
+            pendingGenerateWarpAndAutoPickTarget = target
+            pendingAutoPortPicker = false
+            pendingQuickConnect = false
+            pendingForceGenerateNew = false
+            pendingQuickConnectSuccessMessage = null
+            pendingConnectConfig = null
+            pendingStartTuner = false
+            pendingConnectSavedRecipe = false
+            _events.tryEmit(UiEvent.RequestVpnPermission(permIntent))
+            return
+        }
+        runGeneration(target, autoPickAfterGenerate = true)
     }
 
     private fun bestProtonServer(servers: List<ProtonServer>): ProtonServer? =
@@ -1893,14 +3009,15 @@ class GlwarpViewModel(
                     isError = true
                 )
             } catch (e: Exception) {
+                val errDetail = e.localizedMessage?.takeIf { it.isNotBlank() } ?: "проверьте подключение"
                 refreshProtonState {
                     it.copy(
                         protonLoading = false,
-                        protonStatusText = ""
+                        protonStatusText = "Ошибка: $errDetail"
                     )
                 }
                 notifyMessage(
-                    "Не удалось загрузить серверы Proton VPN: ${e.localizedMessage ?: "проверьте подключение"}",
+                    "Не удалось загрузить серверы Proton VPN: $errDetail",
                     isError = true
                 )
             }
@@ -1950,14 +3067,15 @@ class GlwarpViewModel(
                     isError = true
                 )
             } catch (e: Exception) {
+                val errDetail = e.localizedMessage?.takeIf { it.isNotBlank() } ?: "проверьте подключение"
                 refreshProtonState {
                     it.copy(
                         protonLoading = false,
-                        protonStatusText = ""
+                        protonStatusText = "Ошибка: $errDetail"
                     )
                 }
                 notifyMessage(
-                    "Не удалось обновить сессию Proton VPN: ${e.localizedMessage ?: "проверьте подключение"}",
+                    "Не удалось обновить сессию Proton VPN: $errDetail",
                     isError = true
                 )
             }
@@ -1994,10 +3112,14 @@ class GlwarpViewModel(
     }
 
     fun onProtonVariantSelected(variant: Int) {
-        settingsRepo.update { it.copy(protonVariant = variant.coerceIn(1, 4)) }
+        settingsRepo.update { it.copy(protonVariant = variant.coerceIn(1, 6)) }
     }
 
-    fun onGenerateProtonClick() {
+    fun onGenerateAndConnectProton() {
+        onGenerateProtonClick(autoConnect = true)
+    }
+
+    fun onGenerateProtonClick(autoConnect: Boolean = false) {
         val currentState = _uiState.value
         if (currentState.loadingTarget != null) return
         val settingsSnapshot = settingsRepo.settings.value
@@ -2008,12 +3130,14 @@ class GlwarpViewModel(
             notifyMessage("Сначала получите список серверов Proton VPN", isError = true)
             return
         }
-        val variant = settingsSnapshot.protonVariant.coerceIn(1, 4)
+        val variant = settingsSnapshot.protonVariant.coerceIn(1, 6)
         val target = when (variant) {
             1 -> GeneratorTarget.AWG_V1
             2 -> GeneratorTarget.AWG_V2
             3 -> GeneratorTarget.AWG_V3
-            else -> GeneratorTarget.AWG_V4
+            4 -> GeneratorTarget.AWG_V4
+            5 -> GeneratorTarget.AWG_V5
+            else -> GeneratorTarget.AWG_V6
         }
         val customI1Override = buildCustomI1Override(settingsSnapshot)
         _uiState.update {
@@ -2053,10 +3177,14 @@ class GlwarpViewModel(
                 }
                 refreshProtonState {
                     it.copy(
-                        activeResult = generated,
+                        activeResult = if (autoConnect) null else generated,
                         loadingTarget = null,
                         generationStatusText = ""
                     )
+                }
+                if (autoConnect) {
+                    onSelectBottomTab(AppRoute.CONNECT)
+                    onConnectConfig(generated)
                 }
             } catch (e: CancellationException) {
                 _uiState.update {
@@ -2093,13 +3221,20 @@ class GlwarpViewModel(
         }
     }
 
-    private fun runGeneration(target: GeneratorTarget) {
+    private fun runGeneration(target: GeneratorTarget, autoPickAfterGenerate: Boolean = false) {
         val settingsSnapshot = settingsRepo.settings.value
         val customI1Override = buildCustomI1Override(settingsSnapshot)
-        val initialStatus = if (apiClient.hasCachedKeys()) {
-            "Сборка профиля из кэша ключей…"
-        } else {
-            "Генерация ключей X25519…"
+        val forceFreshKeys = forceFreshWarpKeysOnNextGeneration
+        val hasLocalWarp = !forceFreshKeys && findLocalWarpCredentials(
+            history = historyRepo.history.value,
+            selectedConfigId = settingsSnapshot.selectedConfigId,
+            activeConfig = vpnManager.vpnStatus.value.activeConfig,
+            extractCredentials = configGenerator::extractWarpCredentials
+        ) != null
+        val initialStatus = when {
+            apiClient.hasCachedKeys() && !forceFreshKeys -> "Сборка профиля из кэша ключей…"
+            hasLocalWarp -> "Сборка профиля из сохранённых ключей…"
+            else -> "Генерация ключей X25519…"
         }
         _uiState.update {
             it.copy(
@@ -2110,7 +3245,8 @@ class GlwarpViewModel(
 
         viewModelScope.launch {
             try {
-                val config = withContext(Dispatchers.IO) {
+                val (config, usedOfflineFallbackAfterApiFailure) = withContext(Dispatchers.IO) {
+                    historyRepo.awaitLoaded()
                     endpointStatsRepo.awaitLoaded()
                     val bucket = NetworkBucketResolver.currentBucket(appContext)
                     val endpointMemory = endpointStatsRepo.snapshot(bucket)
@@ -2119,34 +3255,68 @@ class GlwarpViewModel(
                         GeneratorTarget.AWG_V2 -> 2
                         GeneratorTarget.AWG_V3 -> 3
                         GeneratorTarget.AWG_V4 -> 4
+                        GeneratorTarget.AWG_V5 -> 5
+                        GeneratorTarget.AWG_V6 -> 6
                         GeneratorTarget.IMPORTED ->
                             throw IllegalStateException("Импортированные конфиги не генерируются")
                     }
-                    val creds = apiClient.fetchWarpConfig { progress ->
-                        _uiState.update { it.copy(generationStatusText = progress) }
+                    val currentHistory = historyRepo.history.value
+                    val resolvedCreds = resolveWarpCredentialsForGeneration(
+                        hasCachedKeys = apiClient.hasCachedKeys(),
+                        forceFreshKeys = forceFreshKeys,
+                        localCredentials = {
+                            findLocalWarpCredentials(
+                                history = currentHistory,
+                                selectedConfigId = settingsSnapshot.selectedConfigId,
+                                activeConfig = vpnManager.vpnStatus.value.activeConfig,
+                                extractCredentials = configGenerator::extractWarpCredentials
+                            )
+                        },
+                        fetchRemote = { forceRefresh ->
+                            apiClient.fetchWarpConfig(forceRefresh = forceRefresh) { progress ->
+                                _uiState.update { it.copy(generationStatusText = progress) }
+                            }
+                        }
+                    )
+                    if (forceFreshKeys && !resolvedCreds.usedOfflineFallbackAfterApiFailure) {
+                        forceFreshWarpKeysOnNextGeneration = false
                     }
                     _uiState.update { it.copy(generationStatusText = "Сборка конфига AmneziaWG…") }
                     val generated = configGenerator.generateAmneziaWg(
                         variant = variantNumber,
                         settings = settingsSnapshot,
-                        creds = creds,
+                        creds = resolvedCreds.credentials,
                         customI1Override = customI1Override,
                         endpointMemory = endpointMemory,
-                        preferFreshSni = true
+                        preferFreshSni = true,
+                        excludeEndpoints = collectKnownWarpEndpoints(
+                            currentHistory,
+                            endpointMemory
+                        ),
+                        preferFreshEndpoint = true
                     )
 
                     historyRepo.add(generated)
-                    generated
+                    if (autoPickAfterGenerate) {
+                        settingsRepo.update { it.copy(selectedConfigId = generated.id) }
+                    }
+                    generated to resolvedCreds.usedOfflineFallbackAfterApiFailure
                 }
 
                 _uiState.update {
                     it.copy(
-                        activeResult = config,
+                        activeResult = if (autoPickAfterGenerate) null else config,
                         hasCachedKeys = apiClient.hasCachedKeys(),
                         cachedKeySource = apiClient.cachedKeySource(),
                         loadingTarget = null,
                         generationStatusText = ""
                     )
+                }
+                if (usedOfflineFallbackAfterApiFailure) {
+                    notifyMessage("API WARP недоступен — конфиг собран на сохранённых ключах")
+                }
+                if (autoPickAfterGenerate) {
+                    startAutoPortPickerInternal(explicitBaseConfig = config)
                 }
             } catch (e: CancellationException) {
                 _uiState.update {
@@ -2198,10 +3368,74 @@ class GlwarpViewModel(
         }
     }
 
-    fun onServerSelected(server: ServerOption) {
-        settingsRepo.update { current ->
-            if (current.dns.isBlocking) current else current.copy(server = server)
+    fun onCustomDnsChanged(input: String) {
+        settingsRepo.update { it.copy(customDns = input.take(120)) }
+    }
+
+    fun onApplyDnsToCurrentProfile() {
+        val currentSettings = settingsRepo.settings.value
+        if (currentSettings.dns == DnsOption.CUSTOM) {
+            val valid = GeneratorSettings.sanitizeCustomDns(
+                currentSettings.customDns,
+                currentSettings.ipv6Enabled
+            )
+            if (valid.isNullOrBlank()) {
+                notifyMessage("Укажите корректные IP-адреса DNS (например: 94.140.14.14)", isError = true)
+                return
+            }
         }
+        val effectiveDns = configGenerator.resolveEffectiveDns(currentSettings)
+        val statusSnapshot = vpnManager.vpnStatus.value
+        val targetConfig = statusSnapshot.activeConfig ?: _uiState.value.selectedAwgConfig
+        if (targetConfig == null || !targetConfig.target.supportsBuiltInVpn) {
+            notifyMessage("DNS ($effectiveDns) будет применён к новым профилям")
+            return
+        }
+
+        val updatedContent = AwgConfigSanitizer.replaceDns(targetConfig.content, effectiveDns)
+        val updatedConfig = targetConfig.copy(content = updatedContent)
+        historyRepo.update(updatedConfig)
+        settingsRepo.update { it.copy(selectedConfigId = updatedConfig.id) }
+
+        val isActive = statusSnapshot.state == VpnConnectionState.CONNECTED ||
+            statusSnapshot.state == VpnConnectionState.CONNECTING ||
+            statusSnapshot.state == VpnConnectionState.RECOVERING
+        if (isActive) {
+            if (!checkSplitTunnelReady()) return
+            connectConfigInternal(
+                config = updatedConfig,
+                dismissActiveResult = false,
+                addToHistory = false,
+                customSuccessMessage = "DNS обновлён: $effectiveDns",
+                applyProtonPreflight = false
+            )
+        } else {
+            notifyMessage("DNS применён к профилю: $effectiveDns")
+        }
+    }
+
+    fun onRenameConfig(configId: String, newTitle: String) {
+        val trimmed = newTitle.trim().take(64).ifBlank { null }
+        val existing = historyRepo.history.value.firstOrNull { it.id == configId } ?: return
+        val renamed = existing.copy(customTitle = trimmed)
+        historyRepo.update(renamed)
+        vpnManager.updateActiveConfigMetadata(renamed)
+        _uiState.update { current ->
+            if (current.activeResult?.id == configId) {
+                current.copy(activeResult = renamed)
+            } else {
+                current
+            }
+        }
+        if (trimmed != null) {
+            notifyMessage("Профиль переименован: $trimmed")
+        } else {
+            notifyMessage("Название профиля сброшено")
+        }
+    }
+
+    fun onAutoStartOnBootToggled(enabled: Boolean) {
+        settingsRepo.update { it.copy(autoStartOnBoot = enabled) }
     }
 
     fun onExcludeLanToggled(enabled: Boolean) {
@@ -2347,6 +3581,154 @@ class GlwarpViewModel(
         notifyMessage("Настройки сброшены к значениям по умолчанию")
     }
 
+    fun onCheckForUpdates() {
+        if (_updateCheckState.value is UpdateCheckState.Checking) return
+        updateCheckJob?.cancel()
+        _updateCheckState.value = UpdateCheckState.Checking
+        updateCheckJob = viewModelScope.launch {
+            try {
+                val result = githubUpdateClient.checkForUpdates()
+                _updateCheckState.value = when (result) {
+                    is UpdateCheckResult.UpdateAvailable -> UpdateCheckState.UpdateAvailable(
+                        release = result.release,
+                        currentVersion = result.currentVersion
+                    )
+                    is UpdateCheckResult.UpToDate -> UpdateCheckState.UpToDate(
+                        currentVersion = result.currentVersion,
+                        latestVersion = result.latestVersion,
+                        releaseUrl = result.releaseUrl
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _updateCheckState.value = UpdateCheckState.Error(
+                    e.localizedMessage ?: "Не удалось проверить обновления"
+                )
+            }
+        }
+    }
+
+    fun onDownloadAndInstallUpdate(release: GitHubRelease) {
+        val apkAsset = release.assets.firstOrNull {
+            it.name.endsWith(".apk", ignoreCase = true)
+        }
+        if (apkAsset == null) {
+            notifyMessage(
+                "В релизе нет APK-файла. Откройте страницу релиза на GitHub.",
+                isError = true
+            )
+            return
+        }
+        updateDownloadJob?.cancel()
+        pendingInstallApkFile = null
+        pendingInstallVersion = null
+        val version = release.version.ifBlank { release.tagName }
+        _updateInstallState.value = UpdateInstallState.Downloading(
+            version = version,
+            downloadedBytes = 0L,
+            totalBytes = apkAsset.sizeBytes
+        )
+        updateDownloadJob = viewModelScope.launch {
+            val updatesDir = File(appContext.cacheDir, UPDATES_CACHE_DIR)
+            val safeVersion = version.replace(Regex("[^A-Za-z0-9._-]"), "_")
+            val targetFile = File(updatesDir, "GLWARP-update-$safeVersion.apk")
+            try {
+                updatesDir.mkdirs()
+                updatesDir.listFiles()
+                    ?.filter { it.name != targetFile.name }
+                    ?.forEach { it.delete() }
+                val downloaded = githubUpdateClient.downloadApk(
+                    asset = apkAsset,
+                    targetFile = targetFile,
+                    onProgress = { downloadedBytes, totalBytes ->
+                        _updateInstallState.value = UpdateInstallState.Downloading(
+                            version = version,
+                            downloadedBytes = downloadedBytes,
+                            totalBytes = totalBytes
+                        )
+                    }
+                )
+                val validation = UpdateApkInstaller.validateApk(appContext, downloaded)
+                if (validation.isFailure) {
+                    downloaded.delete()
+                    _updateInstallState.value = UpdateInstallState.Error(
+                        validation.exceptionOrNull()?.message
+                            ?: "APK обновления не прошёл проверку"
+                    )
+                    return@launch
+                }
+                pendingInstallApkFile = downloaded
+                pendingInstallVersion = version
+                startInstallerOrRequestPermission()
+            } catch (e: CancellationException) {
+                targetFile.delete()
+                _updateInstallState.value = UpdateInstallState.Idle
+                throw e
+            } catch (e: Exception) {
+                targetFile.delete()
+                _updateInstallState.value = UpdateInstallState.Error(
+                    e.localizedMessage ?: "Не удалось скачать обновление"
+                )
+            }
+        }
+    }
+
+    fun onCancelUpdateDownload() {
+        updateDownloadJob?.cancel()
+        updateDownloadJob = null
+        pendingInstallApkFile = null
+        pendingInstallVersion = null
+        _updateInstallState.value = UpdateInstallState.Idle
+    }
+
+    fun onInstallDownloadedUpdate() {
+        if (pendingInstallApkFile == null) {
+            _updateInstallState.value = UpdateInstallState.Idle
+            return
+        }
+        startInstallerOrRequestPermission()
+    }
+
+    fun onInstallPermissionResult() {
+        val apkFile = pendingInstallApkFile ?: return
+        if (!apkFile.isFile) {
+            pendingInstallApkFile = null
+            _updateInstallState.value = UpdateInstallState.Idle
+            return
+        }
+        if (UpdateApkInstaller.canRequestPackageInstalls(appContext)) {
+            startInstallerOrRequestPermission()
+        } else {
+            _updateInstallState.value = UpdateInstallState.Error(
+                "Без разрешения «Установка неизвестных приложений» обновление установить нельзя."
+            )
+        }
+    }
+
+    private fun startInstallerOrRequestPermission() {
+        val apkFile = pendingInstallApkFile ?: return
+        val version = pendingInstallVersion.orEmpty()
+        if (!UpdateApkInstaller.canRequestPackageInstalls(appContext)) {
+            _updateInstallState.value = UpdateInstallState.WaitingForPermission(version)
+            _events.tryEmit(
+                UiEvent.RequestInstallPermission(
+                    UpdateApkInstaller.unknownSourcesSettingsIntent(appContext)
+                )
+            )
+            return
+        }
+        UpdateApkInstaller.launchInstaller(appContext, apkFile)
+            .onSuccess {
+                _updateInstallState.value = UpdateInstallState.ReadyToInstall(version)
+            }
+            .onFailure { error ->
+                _updateInstallState.value = UpdateInstallState.Error(
+                    error.localizedMessage ?: "Не удалось открыть установщик"
+                )
+            }
+    }
+
     fun onDeleteHistoryItem(id: String) {
         historyRepo.remove(id)
     }
@@ -2447,6 +3829,52 @@ class GlwarpViewModel(
         }
     }
 
+    fun onApplyPopularAppsPreset() {
+        viewModelScope.launch {
+            val apps = if (_installedApps.value.isNotEmpty()) {
+                _installedApps.value
+            } else {
+                _isLoadingApps.value = true
+                try {
+                    RussianAppsCatalog.loadInstalledApps(appContext).also { _installedApps.value = it }
+                } finally {
+                    _isLoadingApps.value = false
+                }
+            }
+            val popularCandidates = setOf(
+                "org.telegram.messenger",
+                "org.telegram.messenger.web",
+                "org.thunderdog.challegram",
+                "tw.nekomimi.nekogram",
+                "com.google.android.youtube",
+                "app.revanced.android.youtube",
+                "com.discord"
+            )
+            val found = apps.asSequence()
+                .map { it.packageName }
+                .filter { it in popularCandidates }
+                .toSet()
+
+            if (found.isEmpty()) {
+                notifyMessage("Telegram, YouTube или Discord на устройстве не найдены")
+                return@launch
+            }
+
+            settingsRepo.update { current ->
+                current.copy(
+                    appSplitMode = AppSplitMode.INCLUDE,
+                    splitAppPackages = found
+                )
+            }
+            val suffix = if (_uiState.value.vpnStatus.state == VpnConnectionState.CONNECTED) {
+                " (переподключите VPN, чтобы применить)"
+            } else {
+                ""
+            }
+            notifyMessage("Выбран пресет: ${found.size} прил.$suffix")
+        }
+    }
+
     fun onClearSplitApps() {
         settingsRepo.update {
             it.copy(
@@ -2467,6 +3895,7 @@ class GlwarpViewModel(
             pendingConnectConfig = active
             pendingQuickConnect = false
             pendingForceGenerateNew = false
+            pendingQuickConnectSuccessMessage = null
             pendingAutoPortPicker = false
             _events.tryEmit(UiEvent.RequestVpnPermission(permIntent))
             return
@@ -2800,6 +4229,7 @@ class GlwarpViewModel(
             pendingConnectConfig = root
             pendingQuickConnect = false
             pendingForceGenerateNew = false
+            pendingQuickConnectSuccessMessage = null
             pendingAutoPortPicker = false
             pendingStartTuner = false
             pendingConnectSavedRecipe = false
@@ -2816,6 +4246,10 @@ class GlwarpViewModel(
 
     fun onDismissFallbackNotice() {
         vpnManager.dismissFallbackNotice()
+    }
+
+    fun onActiveProfileCollapsedChanged(collapsed: Boolean) {
+        settingsRepo.update { it.copy(activeProfileCollapsed = collapsed) }
     }
 
     fun onAutoFailoverToggled(enabled: Boolean) {
@@ -2876,7 +4310,7 @@ class GlwarpViewModel(
             return
         }
         if (!checkSplitTunnelReady()) return
-        if (target.provider == VpnProvider.PROTON_VPN) {
+        if (target.provider != VpnProvider.CLOUDFLARE_WARP) {
             val bucket = NetworkBucketResolver.currentBucket(appContext)
             val rerolled = rerollProtonSocketAndSni(
                 config = target,
@@ -2891,7 +4325,11 @@ class GlwarpViewModel(
                 config = rerolled,
                 dismissActiveResult = false,
                 addToHistory = false,
-                customSuccessMessage = "Локальный порт изменён на $localPort, SNI $sniLabel",
+                customSuccessMessage = if (sniLabel.isNotBlank()) {
+                    "Локальный порт изменён на $localPort, SNI $sniLabel"
+                } else {
+                    "Локальный порт изменён на $localPort"
+                },
                 applyProtonPreflight = false
             )
             return
@@ -2927,7 +4365,17 @@ class GlwarpViewModel(
         return result.fold(
             onSuccess = { config ->
                 historyRepo.add(config)
-                settingsRepo.update { it.copy(selectedConfigId = config.id) }
+                when (config.provider) {
+                    VpnProvider.SELF_HOSTED -> lastSelfHostedConfigId = config.id
+                    VpnProvider.PROTON_VPN -> lastProtonConfigId = config.id
+                    VpnProvider.CLOUDFLARE_WARP -> lastWarpConfigId = config.id
+                }
+                settingsRepo.update {
+                    it.copy(
+                        selectedConfigId = config.id,
+                        provider = config.provider
+                    )
+                }
                 _uiState.update { it.copy(activeResult = config) }
                 notifyMessage("Конфиг импортирован: ${config.displayTitle()}")
                 null
@@ -2945,6 +4393,7 @@ class GlwarpViewModel(
     fun buildWgUri(config: GeneratedConfig): String? = configGenerator.toWgUri(config)
 
     companion object {
+        private const val UPDATES_CACHE_DIR = "updates"
         private const val MAX_MTU_LENGTH = 4
         private const val MAX_KEEPALIVE_LENGTH = 7
         private const val MAX_JUNK_LENGTH = 4
@@ -2956,12 +4405,6 @@ class GlwarpViewModel(
         private const val CONFIG_HEALTH_TIMEOUT_MS = 35_000L
         private const val CONFIG_HEALTH_FRESH_MS = 10 * 60 * 1000L
         internal val WARP_ROTATION_PORTS = listOf(500, 4500, 443, 2408, 1701, 51820)
-        private val SERVER_WARNING_TARGETS = setOf(
-            GeneratorTarget.AWG_V1,
-            GeneratorTarget.AWG_V2,
-            GeneratorTarget.AWG_V3,
-            GeneratorTarget.AWG_V4
-        )
         private val JUNK_CYCLE_ORDER = listOf(
             JunkPreset.STANDARD,
             JunkPreset.BALANCED,
@@ -2999,6 +4442,124 @@ class GlwarpViewModel(
             }
         }
 
+        /**
+         * Quick-connect reuses a healthy selected profile, but automatically creates a fresh
+         * WARP config when forced, when none exists, or when the selected endpoint is blank or
+         * recently failed (including Telegram-unreachable partial failures).
+         */
+        internal fun needsFreshWarpConfig(
+            existing: GeneratedConfig?,
+            forceGenerateNew: Boolean,
+            memory: EndpointMemorySnapshot
+        ): Boolean {
+            if (forceGenerateNew || existing == null) return true
+            if (existing.provider != VpnProvider.CLOUDFLARE_WARP) return false
+            val endpoint = existing.extractEndpoint()?.trim().orEmpty()
+            return endpoint.isBlank() || endpoint in memory.recentlyFailedEndpoints
+        }
+
+        /**
+         * Endpoints already present in saved WARP profiles plus verified/recently failed memory.
+         * New configs exclude them so every fresh profile lands on a different endpoint/subnet.
+         */
+        internal fun collectKnownWarpEndpoints(
+            history: List<GeneratedConfig>,
+            memory: EndpointMemorySnapshot
+        ): Set<String> = buildSet {
+            history.asSequence()
+                .filter { it.provider == VpnProvider.CLOUDFLARE_WARP }
+                .mapNotNull { it.extractEndpoint()?.trim()?.takeIf { ep -> ep.isNotBlank() } }
+                .forEach { add(it) }
+            memory.verifiedEndpoints
+                .map { it.trim() }
+                .filter { it.isNotBlank() }
+                .forEach { add(it) }
+            memory.recentlyFailedEndpoints
+                .map { it.trim() }
+                .filter { it.isNotBlank() }
+                .forEach { add(it) }
+        }
+
+        internal data class ResolvedWarpCredentials(
+            val credentials: WarpCredentials,
+            val usedOfflineFallbackAfterApiFailure: Boolean = false
+        )
+
+        /**
+         * Resolves WARP credentials for config generation with an offline-first fallback to saved
+         * WARP profiles in history so new configs (endpoints, QUIC/STUN/DNS/SIP masks, presets)
+         * can be built locally without hitting Cloudflare or mirrors whenever local keys exist.
+         * When [forceFreshKeys] is true (explicit key refresh), fetches from the network first and
+         * falls back to saved local keys if the API is unreachable.
+         */
+        internal suspend fun resolveWarpCredentialsForGeneration(
+            hasCachedKeys: Boolean,
+            forceFreshKeys: Boolean,
+            localCredentials: () -> WarpCredentials?,
+            fetchRemote: suspend (forceRefresh: Boolean) -> WarpCredentials
+        ): ResolvedWarpCredentials {
+            if (hasCachedKeys && !forceFreshKeys) {
+                return ResolvedWarpCredentials(fetchRemote(false))
+            }
+            if (!forceFreshKeys) {
+                localCredentials()?.let { local ->
+                    return ResolvedWarpCredentials(local)
+                }
+            }
+            return try {
+                ResolvedWarpCredentials(fetchRemote(forceFreshKeys))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val fallback = localCredentials() ?: throw e
+                ResolvedWarpCredentials(
+                    credentials = fallback,
+                    usedOfflineFallbackAfterApiFailure = true
+                )
+            }
+        }
+
+        /**
+         * Extracts WARP credentials from saved WARP profiles without any network call.
+         * Preference order: the selected WARP profile, the active tunnel profile, then the
+         * remaining WARP history. Proton/other provider profiles are never used.
+         */
+        internal fun findLocalWarpCredentials(
+            history: List<GeneratedConfig>,
+            selectedConfigId: String?,
+            activeConfig: GeneratedConfig?,
+            extractCredentials: (String) -> WarpCredentials?
+        ): WarpCredentials? {
+            val warpProfiles = history.filter {
+                it.provider == VpnProvider.CLOUDFLARE_WARP && it.target.supportsBuiltInVpn
+            }
+            val ordered = buildList {
+                warpProfiles.firstOrNull { it.id == selectedConfigId }?.let { add(it) }
+                val activeWarp = activeConfig?.takeIf {
+                    it.provider == VpnProvider.CLOUDFLARE_WARP && it.target.supportsBuiltInVpn
+                }
+                if (activeWarp != null && none { it.id == activeWarp.id }) add(activeWarp)
+                warpProfiles.forEach { profile ->
+                    if (none { it.id == profile.id }) add(profile)
+                }
+            }
+            return ordered.firstNotNullOfOrNull { extractCredentials(it.content) }
+        }
+
+        /**
+         * Strips app split-tunneling lines before a verified profile is persisted, so history
+         * and exports do not keep stale `IncludedApplications`/`ExcludedApplications` values.
+         * Endpoint, SNI, WG/AWG keys and line endings are preserved by the sanitizer.
+         */
+        internal fun cleanVerifiedConfigForPersistence(config: GeneratedConfig): GeneratedConfig =
+            config.copy(
+                content = AwgConfigSanitizer.applyAppSplitTunneling(
+                    rawConfig = config.content,
+                    mode = AppSplitMode.ALL,
+                    packages = emptySet()
+                )
+            )
+
         internal fun buildFallbackConfigs(
             primary: GeneratedConfig,
             history: List<GeneratedConfig>,
@@ -3007,6 +4568,7 @@ class GlwarpViewModel(
         ): List<GeneratedConfig> {
             val primaryEndpoint = primary.extractEndpoint().orEmpty()
             val primaryHost = extractEndpointHost(primaryEndpoint)
+            val primarySubnet24 = ipv4Subnet24(primaryHost)
             val verifiedOrder = memory.verifiedEndpoints
                 .mapIndexed { idx, ep -> ep to idx }
                 .toMap()
@@ -3037,6 +4599,11 @@ class GlwarpViewModel(
                             }
                             if (matchedVerifiedHost >= 0) matchedVerifiedHost else Int.MAX_VALUE
                         },
+                        { candidate ->
+                            val host = extractEndpointHost(candidate.extractEndpoint().orEmpty())
+                            val sub = ipv4Subnet24(host)
+                            if (primarySubnet24 != null && sub == primarySubnet24) 1 else 0
+                        },
                         { candidate -> -candidate.createdAtMillis }
                     )
                 )
@@ -3049,6 +4616,13 @@ class GlwarpViewModel(
                 }
             }
             return uniqueByHost.values.toList()
+        }
+
+        private fun ipv4Subnet24(host: String): String? {
+            val parts = host.trim().split('.')
+            if (parts.size != 4) return null
+            if (parts.any { it.toIntOrNull() !in 0..255 }) return null
+            return "${parts[0]}.${parts[1]}.${parts[2]}"
         }
 
         /**
@@ -3087,7 +4661,10 @@ class GlwarpViewModel(
             if (canSwapSni) {
                 content = AwgConfigSanitizer.replaceI1Line(
                     content,
-                    QuicMaskGenerator.generateI1Line(preferred!!)
+                    QuicMaskGenerator.generateI1Line(
+                        preferred!!,
+                        padTo = QuicMaskGenerator.safePadToForConfig(content)
+                    )
                 )
                 usedSni = preferred
             }
@@ -3133,12 +4710,17 @@ class GlwarpViewModel(
                         val settingsRepo = SettingsRepository(application)
                         val historyRepo = HistoryRepository(application)
                         val endpointStatsRepo = EndpointStatsRepository.getInstance(application)
-                        val apiClient = WarpApiClient()
+                        val vpnManager = GlwarpVpnManager.getInstance(application)
+                        val apiClient = WarpApiClient(
+                            onLog = { title, detail -> vpnManager.logWarning(title, detail) }
+                        )
                         val splitTunnelRepo = AssetSplitTunnelRepository(application)
                         val configGenerator = ConfigGenerator(splitTunnelRepo)
-                        val vpnManager = GlwarpVpnManager.getInstance(application)
                         val protonSessionRepo = ProtonSessionRepository(application)
                         val protonApiClient = ProtonApiClient(sessionStore = protonSessionRepo)
+                        val githubUpdateClient = GitHubUpdateClient(
+                            currentVersionName = BuildConfig.VERSION_NAME
+                        )
                         return GlwarpViewModel(
                             appContext = application.applicationContext,
                             settingsRepo = settingsRepo,
@@ -3147,7 +4729,8 @@ class GlwarpViewModel(
                             apiClient = apiClient,
                             configGenerator = configGenerator,
                             vpnManager = vpnManager,
-                            protonApiClient = protonApiClient
+                            protonApiClient = protonApiClient,
+                            githubUpdateClient = githubUpdateClient
                         ) as T
                     }
                     throw IllegalArgumentException("Unknown ViewModel class: ${modelClass.name}")

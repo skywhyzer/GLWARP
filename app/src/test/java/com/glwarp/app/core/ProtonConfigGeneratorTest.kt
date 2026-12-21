@@ -57,11 +57,12 @@ class ProtonConfigGeneratorTest {
 
     @Test
     fun `generateProton variant 1 emits Proton metadata and exact WireGuard lines`() {
-        val result = generator.generateProton(1, GeneratorSettings(), wgKey, server)
+        assertFalse(GeneratorSettings().ipv6Enabled)
+        val result = generator.generateProton(1, GeneratorSettings(ipv6Enabled = true), wgKey, server)
 
         assertEquals(VpnProvider.PROTON_VPN, result.provider)
         assertEquals(GeneratorTarget.AWG_V1, result.target)
-        assertEquals("Proton_NL_Amsterdam_1_51820.conf", result.fileName)
+        assertEquals("Proton_NL_Amsterdam_1_443.conf", result.fileName)
         assertTrue(result.summary.contains("Proton VPN"))
         assertTrue(result.summary.contains("Amsterdam"))
         assertTrue(result.summary.contains("NL-FREE-1"))
@@ -92,7 +93,7 @@ class ProtonConfigGeneratorTest {
         assertTrue(lines.contains("[Peer]"))
         assertTrue(lines.contains("# Server: NL-FREE-1"))
         assertTrue(lines.contains("PublicKey = ${server.publicKey}"))
-        assertTrue(lines.contains("Endpoint = 185.159.157.1:51820"))
+        assertTrue(lines.contains("Endpoint = 185.159.157.1:443"))
         assertTrue(lines.contains("AllowedIPs = 0.0.0.0/0, ::/0"))
         assertFalse(result.content.contains("PersistentKeepalive"))
     }
@@ -147,7 +148,7 @@ class ProtonConfigGeneratorTest {
     }
 
     @Test
-    fun `generateProton supports all Proton ports and coerces invalid ports to 51820`() {
+    fun `generateProton supports all Proton ports and coerces invalid ports to 443`() {
         assertEquals(
             listOf(80, 88, 123, 443, 500, 1194, 1224, 4500, 4569, 5060, 51820),
             ProtonDefaults.PORTS
@@ -180,8 +181,8 @@ class ProtonConfigGeneratorTest {
                 port = invalidPort
             )
             assertTrue(
-                "Invalid port $invalidPort should fall back to 51820",
-                result.content.lines().contains("Endpoint = 185.159.157.1:51820")
+                "Invalid port $invalidPort should fall back to 443",
+                result.content.lines().contains("Endpoint = 185.159.157.1:443")
             )
         }
     }
@@ -191,7 +192,8 @@ class ProtonConfigGeneratorTest {
         val v1 = generator.generateProton(1, GeneratorSettings(), wgKey, server)
         assertEquals(GeneratorTarget.AWG_V1, v1.target)
         assertTrue(v1.content.contains(ConfigGenerator.AWG_V1_I1))
-        assertFalse(v1.content.contains(ConfigGenerator.AWG_V4_I2))
+        assertFalse(v1.content.contains("I2 = "))
+        assertFalse(v1.content.contains("I3 = "))
         assertNull(v1.usedSniDomain)
 
         val v2 = generator.generateProton(2, GeneratorSettings(), wgKey, server)
@@ -200,21 +202,28 @@ class ProtonConfigGeneratorTest {
         assertTrue(v2I1.matches(Regex("^I1 = <b 0x[0-9a-f]+>$")))
         assertNotNull(v2.usedSniDomain)
         assertTrue(v2.usedSniDomain in ConfigGenerator.wiresockDomains)
-        assertFalse(v2.content.contains(ConfigGenerator.AWG_V3_I2))
-        assertFalse(v2.content.contains(ConfigGenerator.AWG_V4_I2))
+        assertFalse(v2.content.contains("I2 = "))
+        assertFalse(v2.content.contains("I3 = "))
 
         val v3 = generator.generateProton(3, GeneratorSettings(), wgKey, server)
         assertEquals(GeneratorTarget.AWG_V3, v3.target)
-        assertTrue(v3.content.contains(ConfigGenerator.AWG_V3_I1))
-        assertTrue(v3.content.contains(ConfigGenerator.AWG_V3_I2))
+        val v3I1 = v3.content.lines().first { it.startsWith("I1 = ") }
+        assertTrue(v3I1.matches(Regex("^I1 = <b 0x[0-9a-f]+>$")))
+        assertFalse(v3.content.contains("I2 = "))
         assertNull(v3.usedSniDomain)
 
         val v4 = generator.generateProton(4, GeneratorSettings(), wgKey, server)
         assertEquals(GeneratorTarget.AWG_V4, v4.target)
         val v4I1 = v4.content.lines().first { it.startsWith("I1 = ") }
         assertTrue(v4I1.matches(Regex("^I1 = <b 0x[0-9a-f]+>$")))
-        assertTrue(v4.content.contains(ConfigGenerator.AWG_V4_I2))
-        assertTrue(v4.content.contains(ConfigGenerator.AWG_V4_I3))
+        val v4I2 = v4.content.lines().first { it.startsWith("I2 = ") }
+        val v4I3 = v4.content.lines().first { it.startsWith("I3 = ") }
+        val i2Match = Regex("^I2 = <b 0xc00000000108><r (\\d+)>$").matchEntire(v4I2)
+        val i3Match = Regex("^I3 = <r (\\d+)>$").matchEntire(v4I3)
+        assertNotNull("Unexpected I2 line: $v4I2", i2Match)
+        assertNotNull("Unexpected I3 line: $v4I3", i3Match)
+        assertTrue(i2Match!!.groupValues[1].toInt() in 16..48)
+        assertTrue(i3Match!!.groupValues[1].toInt() in 32..96)
         assertNotNull(v4.usedSniDomain)
     }
 
@@ -299,6 +308,7 @@ class ProtonConfigGeneratorTest {
             1,
             GeneratorSettings(
                 excludeLan = true,
+                ipv6Enabled = true,
                 selectedSites = setOf(SplitTunnelSite.YOUTUBE)
             ),
             wgKey,
@@ -326,6 +336,7 @@ class ProtonConfigGeneratorTest {
             1,
             GeneratorSettings(
                 excludeLan = false,
+                ipv6Enabled = true,
                 selectedSites = setOf(SplitTunnelSite.YOUTUBE, SplitTunnelSite.TELEGRAM)
             ),
             wgKey,
@@ -361,6 +372,7 @@ class ProtonConfigGeneratorTest {
             variant = 4,
             settings = GeneratorSettings(
                 awg3Mode = Awg3Mode.STANDARD,
+                ipv6Enabled = true,
                 keepaliveEnabled = true,
                 keepaliveSeconds = "25"
             ),
@@ -369,8 +381,14 @@ class ProtonConfigGeneratorTest {
         )
 
         assertEquals(GeneratorTarget.AWG_V4, result.target)
-        assertTrue(result.content.contains(ConfigGenerator.AWG_V4_I2))
-        assertTrue(result.content.contains(ConfigGenerator.AWG_V4_I3))
+        val i2Line = result.content.lines().first { it.startsWith("I2 = ") }
+        val i3Line = result.content.lines().first { it.startsWith("I3 = ") }
+        val i2Match = Regex("^I2 = <b 0xc00000000108><r (\\d+)>$").matchEntire(i2Line)
+        val i3Match = Regex("^I3 = <r (\\d+)>$").matchEntire(i3Line)
+        assertNotNull("Unexpected I2 line: $i2Line", i2Match)
+        assertNotNull("Unexpected I3 line: $i3Line", i3Match)
+        assertTrue(i2Match!!.groupValues[1].toInt() in 16..48)
+        assertTrue(i3Match!!.groupValues[1].toInt() in 32..96)
 
         val sanitized = AwgConfigSanitizer.applyAppSplitTunneling(
             result.content,
@@ -388,14 +406,14 @@ class ProtonConfigGeneratorTest {
         val endpoint = peer.endpoint.orElse(null)
         assertNotNull(endpoint)
         assertEquals("185.159.157.1", endpoint!!.host)
-        assertEquals(51820, endpoint.port)
-        assertEquals("185.159.157.1:51820", endpoint.toString())
+        assertEquals(443, endpoint.port)
+        assertEquals("185.159.157.1:443", endpoint.toString())
         assertEquals("25", peer.persistentKeepalive.orElse(null))
 
         val uri = generator.toWgUri(result)
         assertNotNull(uri)
         val nonNullUri = uri!!
-        assertTrue(nonNullUri.startsWith("wg://185.159.157.1:51820?"))
+        assertTrue(nonNullUri.startsWith("wg://185.159.157.1:443?"))
         val encodedPrivateKey = URLEncoder.encode(wgKey, "UTF-8").replace("+", "%20")
         val encodedPublicKey = URLEncoder.encode(server.publicKey, "UTF-8").replace("+", "%20")
         assertTrue(nonNullUri.contains("private_key=$encodedPrivateKey"))
@@ -508,7 +526,7 @@ class ProtonConfigGeneratorTest {
         assertTrue(missingPublicKey.exceptionOrNull() is IllegalArgumentException)
 
         val badVariant = runCatching {
-            generator.generateProton(5, GeneratorSettings(), wgKey, server)
+            generator.generateProton(7, GeneratorSettings(), wgKey, server)
         }
         assertTrue(badVariant.isFailure)
         assertTrue(badVariant.exceptionOrNull() is IllegalArgumentException)

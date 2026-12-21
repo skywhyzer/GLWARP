@@ -4,6 +4,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -17,33 +18,35 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.AutoFixHigh
-import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Cloud
 import androidx.compose.material.icons.rounded.Dns
-import androidx.compose.material.icons.rounded.FolderOpen
-import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Language
-import androidx.compose.material.icons.rounded.NetworkCheck
 import androidx.compose.material.icons.rounded.PowerSettingsNew
-import androidx.compose.material.icons.rounded.SwapHoriz
-import androidx.compose.material.icons.rounded.TravelExplore
+import androidx.compose.material.icons.rounded.Public
+import androidx.compose.material.icons.rounded.Radar
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Router
+import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.Shuffle
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.UploadFile
+import androidx.compose.material.icons.rounded.WarningAmber
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -57,6 +60,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -71,44 +75,42 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.glwarp.app.core.DiagnosticsEngine
-import com.glwarp.app.model.AppSplitMode
+import com.glwarp.app.core.ConfigGenerator
 import com.glwarp.app.model.AutoPortPickerState
-import com.glwarp.app.model.ConfigHealthCheckProgress
-import com.glwarp.app.model.ConfigHealthState
-import com.glwarp.app.model.ConfigHealthStatus
-import com.glwarp.app.model.DnsOption
+import com.glwarp.app.model.CountryCatalog
+import com.glwarp.app.model.DiagnosticReport
 import com.glwarp.app.model.GeneratedConfig
 import com.glwarp.app.model.GeneratorSettings
-import com.glwarp.app.model.GeneratorTarget
 import com.glwarp.app.model.JunkPreset
-import com.glwarp.app.model.SettingsSection
+import com.glwarp.app.model.ProtonDefaults
 import com.glwarp.app.model.TunnelVerificationState
 import com.glwarp.app.model.VpnConnectionState
 import com.glwarp.app.model.VpnProvider
 import com.glwarp.app.model.VpnStatus
 import com.glwarp.app.model.VpnTrafficStats
 import com.glwarp.app.model.availableEndpointPorts
-import com.glwarp.app.model.displayMetaLine
-import com.glwarp.app.model.displayTitle
-import com.glwarp.app.model.effectiveConfigHealthStatus
 import com.glwarp.app.model.extractEndpoint
+import com.glwarp.app.model.protocolSummaryLabel
 import com.glwarp.app.model.resolveSniDomain
-import com.glwarp.app.ui.components.CompactInfoChip
-import com.glwarp.app.ui.components.ConfigHealthBadge
-import com.glwarp.app.ui.components.ConfigHealthCountryChip
-import com.glwarp.app.ui.components.GlwarpHelpTopics
-import com.glwarp.app.ui.components.HelpIconButton
-import com.glwarp.app.ui.components.HelpTopic
-import com.glwarp.app.ui.components.junkPresetShortLabel
-import com.glwarp.app.ui.components.splitTunnelShortLabel
+import com.glwarp.app.model.v2LocationCardTitle
 import com.glwarp.app.ui.theme.GlwarpTokens
 import com.glwarp.app.vpn.AwgConfigSanitizer
 import kotlinx.coroutines.delay
@@ -120,406 +122,396 @@ fun ConnectScreen(
     vpnStatus: VpnStatus,
     trafficStatsFlow: StateFlow<VpnTrafficStats>,
     selectedConfig: GeneratedConfig?,
-    history: List<GeneratedConfig>,
+    defaultProtonLabel: String? = null,
+    defaultSelfHostedLabel: String? = null,
     settings: GeneratorSettings,
-    autoPortPickerState: AutoPortPickerState = AutoPortPickerState(),
+    diagnosticReport: DiagnosticReport,
+    autoPortPickerState: AutoPortPickerState,
+    showDiagnosticsSheet: Boolean,
+    onShowDiagnosticsSheetChange: (Boolean) -> Unit,
     onToggleConnect: () -> Unit,
-    onSelectConfig: (GeneratedConfig) -> Unit,
-    onConnectConfig: (GeneratedConfig) -> Unit,
-    onRerollEndpoint: () -> Unit,
+    onSelectWarpProvider: () -> Unit,
+    onSelectProtonProvider: () -> Unit,
+    onSelectSelfHostedProvider: () -> Unit = {},
+    onOpenVpsDeploy: () -> Unit = {},
+    onImportProfile: () -> Unit,
+    onRunDiagnostics: () -> Unit,
+    onStartAutoRecovery: () -> Unit,
+    onCancelAutoRecovery: () -> Unit,
+    onOpenFullDiagnostics: () -> Unit,
+    onOpenWarpScanner: () -> Unit = {},
+    onApplyQuickJunk: (JunkPreset, String, String, String) -> Unit = { _, _, _, _ -> },
+    onCycleJunk: () -> Unit = {},
+    onApplyQuickPort: (String) -> Unit = {},
+    onRerollEndpoint: () -> Unit = {},
+    onApplyQuickSni: (String) -> Unit = {},
     onRerollSni: () -> Unit = {},
-    onCycleJunk: () -> Unit,
-    onAutoPickPort: () -> Unit = {},
-    onCancelAutoPickPort: () -> Unit = {},
-    onOpenMyConfigs: () -> Unit,
-    onOpenGenerator: () -> Unit,
-    onOpenSettings: () -> Unit,
-    onOpenAppSplitTunnel: () -> Unit,
-    onOpenDiagnostics: () -> Unit,
-    onOpenSettingsTuner: () -> Unit = {},
-    onShowHelp: (HelpTopic) -> Unit,
-    configHealth: Map<String, ConfigHealthStatus> = emptyMap(),
-    healthProgress: ConfigHealthCheckProgress = ConfigHealthCheckProgress(),
-    onCheckConfigHealth: (GeneratedConfig) -> Unit = {},
-    onCheckAllConfigsHealth: () -> Unit = {},
-    onCancelConfigHealthChecks: () -> Unit = {},
-    onRetryOriginalConfig: () -> Unit = {},
-    onDismissFallbackNotice: () -> Unit = {},
-    onOpenSettingsFor: (SettingsSection) -> Unit = {},
-    onCopyText: (String) -> Unit = {},
-    onJunkPresetSelected: (JunkPreset) -> Unit = {},
-    onDnsSelected: (DnsOption) -> Unit = {},
-    onSelectPort: (Int) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
     val connectedAccent = if (isDark) Color(0xFF5CE08E) else Color(0xFF1E7E45)
     val connectedOnAccent = if (isDark) Color(0xFF052E16) else Color.White
+    val warningAmber = if (isDark) Color(0xFFFFB74D) else Color(0xFFEF6C00)
+    val warningOnAmber = if (isDark) Color(0xFF2B1700) else Color.White
 
-    val isConnected = vpnStatus.state == VpnConnectionState.CONNECTED
-    val isDisconnected = vpnStatus.state == VpnConnectionState.DISCONNECTED
-    val isError = vpnStatus.state == VpnConnectionState.ERROR
+    var showProviderSheet by remember { mutableStateOf(false) }
+    var showJunkSheet by remember { mutableStateOf(false) }
+    var showPortSheet by remember { mutableStateOf(false) }
+    var showSniSheet by remember { mutableStateOf(false) }
+
+    val activeProvider = selectedConfig?.provider ?: settings.provider
+    val providerCardTitle = remember(selectedConfig, settings.provider) {
+        selectedConfig?.v2LocationCardTitle()
+            ?: when (settings.provider) {
+                VpnProvider.PROTON_VPN -> "Proton VPN · Выбрать сервер"
+                VpnProvider.SELF_HOSTED -> "Свой сервер · Настроить VPS"
+                VpnProvider.CLOUDFLARE_WARP -> "Cloudflare WARP · Авто"
+            }
+    }
+
+    val currentJunkSummary = remember(selectedConfig?.content, settings.junkPreset, settings.customJc, settings.customJmin, settings.customJmax) {
+        extractJunkSummary(selectedConfig, settings)
+    }
+    val currentPortSummary = remember(selectedConfig?.content, activeProvider, settings.customEndpoint, settings.protonPort) {
+        extractPortSummary(selectedConfig, activeProvider, settings)
+    }
+    val currentSniSummary = remember(selectedConfig?.id, selectedConfig?.usedSniDomain, selectedConfig?.content, settings.customI1Enabled, settings.customI1Domain) {
+        selectedConfig?.resolveSniDomain()?.takeIf { it.isNotBlank() }
+            ?: settings.customI1Domain.trim().takeIf { settings.customI1Enabled && it.isNotBlank() }
+            ?: "Авто"
+    }
+
+    val isRecovering = vpnStatus.state == VpnConnectionState.RECOVERING ||
+        (vpnStatus.state == VpnConnectionState.CONNECTED &&
+            vpnStatus.verificationState == TunnelVerificationState.RECOVERING) ||
+        autoPortPickerState.isRunning
+
     val isTransitioning = vpnStatus.state == VpnConnectionState.CONNECTING ||
         vpnStatus.state == VpnConnectionState.DISCONNECTING
-
-    var showProfilePicker by remember { mutableStateOf(false) }
-    var showJunkPicker by remember { mutableStateOf(false) }
-    var showDnsPicker by remember { mutableStateOf(false) }
-    var showPortPicker by remember { mutableStateOf(false) }
-
-    val rememberedConfigEndpoint = remember(selectedConfig?.id, selectedConfig?.content) {
-        selectedConfig?.extractEndpoint()
-    }
-    val activeEndpointLabel = vpnStatus.endpoint.ifBlank {
-        rememberedConfigEndpoint ?: settings.server.label
-    }
 
     Column(
         modifier = modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = GlwarpTokens.ScreenPadding, vertical = 8.dp),
+            .padding(horizontal = GlwarpTokens.ScreenPadding, vertical = 16.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(GlwarpTokens.SectionSpacing)
+        verticalArrangement = Arrangement.SpaceBetween
     ) {
-        ConnectHeroSection(
+        Spacer(modifier = Modifier.height(8.dp))
+
+        ConnectPowerHero(
             vpnStatus = vpnStatus,
-            selectedConfig = selectedConfig,
-            activeEndpointLabel = activeEndpointLabel,
+            isRecovering = isRecovering,
+            isTransitioning = isTransitioning,
+            recoveryDetail = autoPortPickerState.takeIf { it.isRunning }?.statusText
+                ?: vpnStatus.recoveryStepText,
             connectedAccent = connectedAccent,
             connectedOnAccent = connectedOnAccent,
-            isTransitioning = isTransitioning,
+            warningAmber = warningAmber,
+            warningOnAmber = warningOnAmber,
             onToggleConnect = onToggleConnect
         )
 
-        AnimatedVisibility(visible = vpnStatus.fallbackFromConfigName != null) {
-            FallbackNoticeCard(
-                fallbackFromName = vpnStatus.fallbackFromConfigName.orEmpty(),
-                fallbackReason = vpnStatus.fallbackReason,
-                activeConfigName = vpnStatus.activeConfig?.displayTitle(),
-                onRetryOriginalConfig = onRetryOriginalConfig,
-                onDismissFallbackNotice = onDismissFallbackNotice
+        Spacer(modifier = Modifier.height(20.dp))
+
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            ProviderLocationCard(
+                provider = activeProvider,
+                title = providerCardTitle,
+                onClick = { showProviderSheet = true }
+            )
+
+            QuickBypassParamsCard(
+                junkValue = currentJunkSummary,
+                portValue = currentPortSummary,
+                sniValue = currentSniSummary,
+                enabled = !isTransitioning,
+                onJunkClick = { showJunkSheet = true },
+                onQuickCycleJunk = onCycleJunk,
+                onPortClick = { showPortSheet = true },
+                onQuickRerollPort = onRerollEndpoint,
+                onSniClick = { showSniSheet = true },
+                onQuickRerollSni = onRerollSni
+            )
+
+            CompactStatusRow(
+                vpnStatus = vpnStatus,
+                diagnosticReport = diagnosticReport,
+                activeProvider = activeProvider,
+                isRecovering = isRecovering,
+                connectedAccent = connectedAccent,
+                warningAmber = warningAmber,
+                onClick = { onShowDiagnosticsSheetChange(true) }
             )
         }
 
-        val recoveryStep = vpnStatus.recoveryStepText
-        if (!recoveryStep.isNullOrBlank()) {
-            RecoveryStepRow(text = recoveryStep)
-        }
+        Spacer(modifier = Modifier.height(8.dp))
+    }
 
-        ActiveProfileCard(
+    if (showProviderSheet) {
+        ProviderLocationSheet(
+            activeProvider = activeProvider,
+            currentProtonLabel = selectedConfig
+                ?.takeIf { it.provider == VpnProvider.PROTON_VPN }
+                ?.v2LocationCardTitle()
+                ?: defaultProtonLabel,
+            currentSelfHostedLabel = selectedConfig
+                ?.takeIf { it.provider == VpnProvider.SELF_HOSTED }
+                ?.v2LocationCardTitle()
+                ?: defaultSelfHostedLabel,
+            onSelectWarp = {
+                showProviderSheet = false
+                onSelectWarpProvider()
+            },
+            onSelectProton = {
+                showProviderSheet = false
+                onSelectProtonProvider()
+            },
+            onSelectSelfHosted = {
+                showProviderSheet = false
+                onSelectSelfHostedProvider()
+            },
+            onDeployVps = {
+                showProviderSheet = false
+                onOpenVpsDeploy()
+            },
+            onImportProfile = {
+                showProviderSheet = false
+                onImportProfile()
+            },
+            onDismiss = { showProviderSheet = false }
+        )
+    }
+
+    if (showJunkSheet) {
+        QuickJunkBottomSheet(
             selectedConfig = selectedConfig,
             settings = settings,
-            endpointLabel = activeEndpointLabel,
-            healthStatus = selectedConfig?.let {
-                effectiveConfigHealthStatus(it.id, configHealth[it.id], vpnStatus)
+            onApply = { preset, jc, jmin, jmax ->
+                showJunkSheet = false
+                onApplyQuickJunk(preset, jc, jmin, jmax)
             },
-            onOpenPicker = { showProfilePicker = true },
-            onOpenGenerator = onOpenGenerator,
-            onOpenAppSplitTunnel = onOpenAppSplitTunnel,
-            onOpenJunkPicker = { showJunkPicker = true },
-            onOpenDnsPicker = { showDnsPicker = true },
-            onOpenPortPicker = { showPortPicker = true },
-            onRerollSni = onRerollSni,
-            onCopyText = onCopyText
+            onCycle = {
+                showJunkSheet = false
+                onCycleJunk()
+            },
+            onDismiss = { showJunkSheet = false }
         )
-
-        AnimatedVisibility(visible = autoPortPickerState.isRunning) {
-            AutoPortPickerCard(
-                state = autoPortPickerState,
-                onCancel = onCancelAutoPickPort
-            )
-        }
-
-        AnimatedVisibility(visible = isDisconnected) {
-            QuickActionsCard(
-                autoPickRunning = autoPortPickerState.isRunning,
-                onAutoPickPort = onAutoPickPort,
-                onOpenSettingsTuner = onOpenSettingsTuner,
-                onOpenDiagnostics = onOpenDiagnostics,
-                onOpenMyConfigs = onOpenMyConfigs,
-                onShowHelp = { onShowHelp(GlwarpHelpTopics.connectOverview) }
-            )
-        }
-
-        AnimatedVisibility(visible = isConnected) {
-            VpnLiveStatsCard(
-                trafficStatsFlow = trafficStatsFlow,
-                connectedSinceMillis = vpnStatus.connectedSinceMillis,
-                strippedAwg3Notice = vpnStatus.strippedAwg3Notice,
-                connectedAccent = connectedAccent,
-                onShowHandshakeHelp = { onShowHelp(GlwarpHelpTopics.connectHandshake) }
-            )
-        }
-
-        AnimatedVisibility(visible = isConnected || isError) {
-            QuickRecoveryCard(
-                isTransitioning = isTransitioning,
-                autoPickRunning = autoPortPickerState.isRunning,
-                onAutoPickPort = onAutoPickPort,
-                onOpenSettingsTuner = onOpenSettingsTuner,
-                onRerollEndpoint = onRerollEndpoint,
-                onRerollSni = onRerollSni,
-                onCycleJunk = onCycleJunk,
-                onShowHelp = { onShowHelp(GlwarpHelpTopics.connectRecovery) }
-            )
-        }
-
-        Spacer(modifier = Modifier.height(4.dp))
     }
 
-    if (showProfilePicker) {
-        ProfilePickerSheet(
-            history = history,
+    if (showPortSheet) {
+        QuickPortBottomSheet(
+            activeProvider = activeProvider,
+            selectedConfig = selectedConfig,
+            settings = settings,
+            onApply = { input ->
+                showPortSheet = false
+                onApplyQuickPort(input)
+            },
+            onRandom = {
+                showPortSheet = false
+                onRerollEndpoint()
+            },
+            onOpenScanner = {
+                showPortSheet = false
+                onOpenWarpScanner()
+            },
+            onDismiss = { showPortSheet = false }
+        )
+    }
+
+    if (showSniSheet) {
+        QuickSniBottomSheet(
+            currentSni = currentSniSummary.takeUnless { it == "Авто" }.orEmpty(),
+            onApply = { domain ->
+                showSniSheet = false
+                onApplyQuickSni(domain)
+            },
+            onRandom = {
+                showSniSheet = false
+                onRerollSni()
+            },
+            onDismiss = { showSniSheet = false }
+        )
+    }
+
+    if (showDiagnosticsSheet) {
+        DiagnosticsBottomSheet(
             vpnStatus = vpnStatus,
-            activeConfigId = vpnStatus.activeConfig?.id,
-            selectedConfigId = selectedConfig?.id,
-            isConnected = isConnected,
-            isTransitioning = isTransitioning,
+            trafficStatsFlow = trafficStatsFlow,
+            selectedConfig = selectedConfig,
+            diagnosticReport = diagnosticReport,
+            autoPortPickerState = autoPortPickerState,
             connectedAccent = connectedAccent,
-            onSelectProfile = { item ->
-                if (isConnected) {
-                    onConnectConfig(item)
-                } else {
-                    onSelectConfig(item)
-                }
-                showProfilePicker = false
+            warningAmber = warningAmber,
+            onRunDiagnostics = onRunDiagnostics,
+            onStartAutoRecovery = onStartAutoRecovery,
+            onCancelAutoRecovery = onCancelAutoRecovery,
+            onOpenFullDiagnostics = {
+                onShowDiagnosticsSheetChange(false)
+                onOpenFullDiagnostics()
             },
-            configHealth = configHealth,
-            healthProgress = healthProgress,
-            onCheckConfigHealth = onCheckConfigHealth,
-            onCheckAllConfigsHealth = onCheckAllConfigsHealth,
-            onCancelConfigHealthChecks = onCancelConfigHealthChecks,
-            onOpenGenerator = {
-                showProfilePicker = false
-                onOpenGenerator()
+            onOpenWarpScanner = {
+                onShowDiagnosticsSheetChange(false)
+                onOpenWarpScanner()
             },
-            onOpenMyConfigs = {
-                showProfilePicker = false
-                onOpenMyConfigs()
-            },
-            onDismiss = { showProfilePicker = false }
-        )
-    }
-
-    if (showJunkPicker) {
-        JunkPresetPickerSheet(
-            current = settings.junkPreset,
-            onSelect = onJunkPresetSelected,
-            onOpenSettings = {
-                showJunkPicker = false
-                onOpenSettingsFor(SettingsSection.AWG)
-            },
-            onDismiss = { showJunkPicker = false }
-        )
-    }
-
-    if (showDnsPicker) {
-        DnsPickerSheet(
-            current = settings.dns,
-            onSelect = onDnsSelected,
-            onOpenSettings = {
-                showDnsPicker = false
-                onOpenSettingsFor(SettingsSection.NETWORK)
-            },
-            onDismiss = { showDnsPicker = false }
-        )
-    }
-
-    if (showPortPicker) {
-        val provider = selectedConfig?.provider ?: settings.provider
-        val ports = remember(provider) { availableEndpointPorts(provider) }
-        val currentPort = remember(selectedConfig?.id, selectedConfig?.content, provider, settings.protonPort) {
-            selectedConfig?.let { AwgConfigSanitizer.extractEndpointPort(it.content) }
-                ?: if (provider == VpnProvider.PROTON_VPN) settings.protonPort else null
-        }
-        PortPickerSheet(
-            ports = ports,
-            currentPort = currentPort,
-            isProton = provider == VpnProvider.PROTON_VPN,
-            onSelect = onSelectPort,
-            onDismiss = { showPortPicker = false }
+            onDismiss = { onShowDiagnosticsSheetChange(false) }
         )
     }
 }
 
 @Composable
-private fun ConnectHeroSection(
+private fun ConnectPowerHero(
     vpnStatus: VpnStatus,
-    selectedConfig: GeneratedConfig?,
-    activeEndpointLabel: String,
+    isRecovering: Boolean,
+    isTransitioning: Boolean,
+    recoveryDetail: String?,
     connectedAccent: Color,
     connectedOnAccent: Color,
-    isTransitioning: Boolean,
+    warningAmber: Color,
+    warningOnAmber: Color,
     onToggleConnect: () -> Unit
 ) {
-    val isConnected = vpnStatus.state == VpnConnectionState.CONNECTED
-    val isError = vpnStatus.state == VpnConnectionState.ERROR
-    val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
-    val warningAmber = if (isDark) Color(0xFFFFB74D) else Color(0xFFEF6C00)
-    val warningOnAmber = if (isDark) Color(0xFF2B1700) else Color.White
-
-    val targetContainerColor = when (vpnStatus.state) {
-        VpnConnectionState.DISCONNECTED -> MaterialTheme.colorScheme.surfaceContainerHigh
-        VpnConnectionState.CONNECTING,
-        VpnConnectionState.DISCONNECTING -> MaterialTheme.colorScheme.tertiaryContainer
-        VpnConnectionState.CONNECTED -> when (vpnStatus.verificationState) {
+    val targetContainerColor = when {
+        isRecovering -> warningAmber
+        vpnStatus.state == VpnConnectionState.DISCONNECTED ->
+            MaterialTheme.colorScheme.surfaceContainerHigh
+        vpnStatus.state == VpnConnectionState.CONNECTING ||
+            vpnStatus.state == VpnConnectionState.DISCONNECTING ->
+            MaterialTheme.colorScheme.tertiaryContainer
+        vpnStatus.state == VpnConnectionState.CONNECTED -> when (vpnStatus.verificationState) {
             TunnelVerificationState.VERIFIED -> connectedAccent
             TunnelVerificationState.CHECKING,
             TunnelVerificationState.RECOVERING,
             TunnelVerificationState.TELEGRAM_UNREACHABLE -> warningAmber
             TunnelVerificationState.NO_TRAFFIC -> MaterialTheme.colorScheme.errorContainer
         }
-        VpnConnectionState.ERROR -> MaterialTheme.colorScheme.errorContainer
+        else -> MaterialTheme.colorScheme.errorContainer
     }
-    val targetIconColor = when (vpnStatus.state) {
-        VpnConnectionState.DISCONNECTED -> MaterialTheme.colorScheme.primary
-        VpnConnectionState.CONNECTING,
-        VpnConnectionState.DISCONNECTING -> MaterialTheme.colorScheme.onTertiaryContainer
-        VpnConnectionState.CONNECTED -> when (vpnStatus.verificationState) {
+
+    val targetIconColor = when {
+        isRecovering -> warningOnAmber
+        vpnStatus.state == VpnConnectionState.DISCONNECTED -> MaterialTheme.colorScheme.primary
+        vpnStatus.state == VpnConnectionState.CONNECTING ||
+            vpnStatus.state == VpnConnectionState.DISCONNECTING ->
+            MaterialTheme.colorScheme.onTertiaryContainer
+        vpnStatus.state == VpnConnectionState.CONNECTED -> when (vpnStatus.verificationState) {
             TunnelVerificationState.VERIFIED -> connectedOnAccent
             TunnelVerificationState.CHECKING,
             TunnelVerificationState.RECOVERING,
             TunnelVerificationState.TELEGRAM_UNREACHABLE -> warningOnAmber
             TunnelVerificationState.NO_TRAFFIC -> MaterialTheme.colorScheme.error
         }
-        VpnConnectionState.ERROR -> MaterialTheme.colorScheme.error
+        else -> MaterialTheme.colorScheme.error
     }
-    val targetHaloColor = when (vpnStatus.state) {
-        VpnConnectionState.DISCONNECTED -> MaterialTheme.colorScheme.primary
-        VpnConnectionState.CONNECTING,
-        VpnConnectionState.DISCONNECTING -> MaterialTheme.colorScheme.tertiary
-        VpnConnectionState.CONNECTED -> when (vpnStatus.verificationState) {
+
+    val targetHaloColor = when {
+        isRecovering -> warningAmber
+        vpnStatus.state == VpnConnectionState.DISCONNECTED -> MaterialTheme.colorScheme.primary
+        vpnStatus.state == VpnConnectionState.CONNECTING ||
+            vpnStatus.state == VpnConnectionState.DISCONNECTING ->
+            MaterialTheme.colorScheme.tertiary
+        vpnStatus.state == VpnConnectionState.CONNECTED -> when (vpnStatus.verificationState) {
             TunnelVerificationState.VERIFIED -> connectedAccent
             TunnelVerificationState.CHECKING,
             TunnelVerificationState.RECOVERING,
             TunnelVerificationState.TELEGRAM_UNREACHABLE -> warningAmber
             TunnelVerificationState.NO_TRAFFIC -> MaterialTheme.colorScheme.error
         }
-        VpnConnectionState.ERROR -> MaterialTheme.colorScheme.error
-    }
-    val targetOuterHaloSize = when (vpnStatus.state) {
-        VpnConnectionState.DISCONNECTED -> 144.dp
-        VpnConnectionState.CONNECTING,
-        VpnConnectionState.DISCONNECTING -> 154.dp
-        VpnConnectionState.CONNECTED -> 158.dp
-        VpnConnectionState.ERROR -> 150.dp
-    }
-    val targetInnerHaloSize = when (vpnStatus.state) {
-        VpnConnectionState.DISCONNECTED -> 132.dp
-        VpnConnectionState.CONNECTING,
-        VpnConnectionState.DISCONNECTING -> 138.dp
-        VpnConnectionState.CONNECTED -> 142.dp
-        VpnConnectionState.ERROR -> 136.dp
+        else -> MaterialTheme.colorScheme.error
     }
 
-    val buttonContainerColor by animateColorAsState(
-        targetValue = targetContainerColor,
-        label = "connectPowerContainer"
-    )
-    val buttonIconColor by animateColorAsState(
-        targetValue = targetIconColor,
-        label = "connectPowerIcon"
-    )
-    val haloColor by animateColorAsState(
-        targetValue = targetHaloColor,
-        label = "connectHeroHaloColor"
-    )
-    val outerHaloSize by animateDpAsState(
-        targetValue = targetOuterHaloSize,
-        label = "connectHeroOuterHaloSize"
-    )
-    val innerHaloSize by animateDpAsState(
-        targetValue = targetInnerHaloSize,
-        label = "connectHeroInnerHaloSize"
-    )
+    val targetOuterHalo = when {
+        isRecovering -> 178.dp
+        vpnStatus.state == VpnConnectionState.CONNECTED -> 182.dp
+        vpnStatus.state == VpnConnectionState.CONNECTING -> 174.dp
+        else -> 164.dp
+    }
+    val targetInnerHalo = when {
+        isRecovering -> 160.dp
+        vpnStatus.state == VpnConnectionState.CONNECTED -> 164.dp
+        vpnStatus.state == VpnConnectionState.CONNECTING -> 156.dp
+        else -> 148.dp
+    }
 
-    val statusTitle = when (vpnStatus.state) {
-        VpnConnectionState.CONNECTED -> when (vpnStatus.verificationState) {
+    val containerColor by animateColorAsState(targetContainerColor, label = "powerContainer")
+    val iconColor by animateColorAsState(targetIconColor, label = "powerIcon")
+    val haloColor by animateColorAsState(targetHaloColor, label = "powerHalo")
+    val outerHaloSize by animateDpAsState(targetOuterHalo, label = "outerHalo")
+    val innerHaloSize by animateDpAsState(targetInnerHalo, label = "innerHalo")
+
+    val statusText = when {
+        isRecovering -> "Автопочинка…"
+        vpnStatus.state == VpnConnectionState.DISCONNECTED -> "Отключено"
+        vpnStatus.state == VpnConnectionState.CONNECTING -> "Подключение…"
+        vpnStatus.state == VpnConnectionState.DISCONNECTING -> "Отключение…"
+        vpnStatus.state == VpnConnectionState.ERROR -> "Ошибка подключения"
+        vpnStatus.state == VpnConnectionState.CONNECTED -> when (vpnStatus.verificationState) {
             TunnelVerificationState.VERIFIED -> "Подключено"
-            TunnelVerificationState.CHECKING -> "Проверка канала…"
-            TunnelVerificationState.RECOVERING -> "Подбор канала…"
-            TunnelVerificationState.TELEGRAM_UNREACHABLE -> "Нет доступа к Telegram"
-            TunnelVerificationState.NO_TRAFFIC -> "Нет трафика"
+            TunnelVerificationState.CHECKING -> "Подключение…"
+            TunnelVerificationState.RECOVERING -> "Автопочинка…"
+            TunnelVerificationState.TELEGRAM_UNREACHABLE -> "Подключено"
+            TunnelVerificationState.NO_TRAFFIC -> "Ошибка подключения"
         }
-        VpnConnectionState.CONNECTING -> "Подключение…"
-        VpnConnectionState.DISCONNECTING -> "Отключение…"
-        VpnConnectionState.ERROR -> "Ошибка подключения"
-        VpnConnectionState.DISCONNECTED -> "Отключено"
+        else -> "Отключено"
     }
 
-    val statusSubtitle = when (vpnStatus.state) {
-        VpnConnectionState.ERROR -> vpnStatus.errorMessage?.takeIf { it.isNotBlank() }
-            ?: "Не удалось установить туннель"
-        VpnConnectionState.CONNECTED,
-        VpnConnectionState.CONNECTING,
-        VpnConnectionState.DISCONNECTING -> activeEndpointLabel
-        VpnConnectionState.DISCONNECTED -> {
-            if (selectedConfig == null) {
-                "Нажмите, чтобы создать профиль и подключиться"
-            } else {
-                "Нажмите для подключения"
-            }
-        }
+    val statusTextColor = when {
+        isRecovering -> warningAmber
+        vpnStatus.state == VpnConnectionState.CONNECTED &&
+            vpnStatus.verificationState == TunnelVerificationState.VERIFIED -> connectedAccent
+        vpnStatus.state == VpnConnectionState.ERROR ||
+            (vpnStatus.state == VpnConnectionState.CONNECTED &&
+                vpnStatus.verificationState == TunnelVerificationState.NO_TRAFFIC) ->
+            MaterialTheme.colorScheme.error
+        else -> MaterialTheme.colorScheme.onSurface
     }
 
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+        verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         Box(
-            modifier = Modifier.size(160.dp),
+            modifier = Modifier.size(192.dp),
             contentAlignment = Alignment.Center
         ) {
             Box(
                 modifier = Modifier
                     .size(outerHaloSize)
-                    .background(
-                        color = haloColor.copy(alpha = if (isConnected) 0.14f else 0.08f),
-                        shape = CircleShape
-                    )
+                    .clip(CircleShape)
+                    .background(haloColor.copy(alpha = 0.10f))
             )
             Box(
                 modifier = Modifier
                     .size(innerHaloSize)
-                    .background(
-                        color = haloColor.copy(alpha = if (isConnected) 0.24f else 0.14f),
-                        shape = CircleShape
-                    )
+                    .clip(CircleShape)
+                    .background(haloColor.copy(alpha = 0.16f))
             )
-
             Surface(
                 onClick = onToggleConnect,
                 enabled = !isTransitioning,
                 shape = CircleShape,
-                color = buttonContainerColor,
-                contentColor = buttonIconColor,
-                shadowElevation = if (isConnected) 8.dp else 4.dp,
-                border = if (isConnected) {
-                    null
-                } else {
-                    BorderStroke(
-                        width = 1.5.dp,
-                        color = haloColor.copy(alpha = 0.35f)
-                    )
-                },
-                modifier = Modifier.size(122.dp)
+                color = containerColor,
+                shadowElevation = 6.dp,
+                modifier = Modifier.size(134.dp)
             ) {
                 Box(contentAlignment = Alignment.Center) {
-                    if (isTransitioning) {
+                    if (isTransitioning || isRecovering) {
                         CircularProgressIndicator(
-                            modifier = Modifier.size(38.dp),
-                            strokeWidth = 3.5.dp,
-                            color = buttonIconColor
-                        )
-                    } else {
-                        Icon(
-                            imageVector = Icons.Rounded.PowerSettingsNew,
-                            contentDescription = if (isConnected) "Отключить VPN" else "Подключить VPN",
-                            modifier = Modifier.size(48.dp),
-                            tint = buttonIconColor
+                            modifier = Modifier.size(60.dp),
+                            strokeWidth = 3.dp,
+                            color = iconColor.copy(alpha = 0.7f)
                         )
                     }
+                    Icon(
+                        imageVector = Icons.Rounded.PowerSettingsNew,
+                        contentDescription = statusText,
+                        tint = iconColor,
+                        modifier = Modifier.size(48.dp)
+                    )
                 }
             }
         }
@@ -529,855 +521,372 @@ private fun ConnectHeroSection(
             verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             Text(
-                text = statusTitle,
+                text = statusText,
                 style = MaterialTheme.typography.headlineSmall,
-                fontWeight = FontWeight.Bold,
+                fontWeight = FontWeight.SemiBold,
+                color = statusTextColor,
                 textAlign = TextAlign.Center
             )
-            Text(
-                text = statusSubtitle,
-                style = MaterialTheme.typography.bodyMedium,
-                color = if (isError) {
-                    MaterialTheme.colorScheme.error
-                } else {
-                    MaterialTheme.colorScheme.onSurfaceVariant
-                },
-                textAlign = TextAlign.Center,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis
-            )
-            val exitBadge = if (isConnected && !vpnStatus.exitCountryCode.isNullOrBlank()) {
-                DiagnosticsEngine.formatExitBadge(vpnStatus.exitCountryCode, vpnStatus.exitColo)
-            } else {
-                ""
-            }
-            if (exitBadge.isNotEmpty()) {
-                CompactInfoChip(
-                    text = exitBadge,
-                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    contentColor = MaterialTheme.colorScheme.onSurface
+
+            if (isRecovering && !recoveryDetail.isNullOrBlank()) {
+                Text(
+                    text = recoveryDetail,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    textAlign = TextAlign.Center
+                )
+            } else if (vpnStatus.state == VpnConnectionState.ERROR && !vpnStatus.errorMessage.isNullOrBlank()) {
+                Text(
+                    text = vpnStatus.errorMessage,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.padding(horizontal = 16.dp)
                 )
             }
         }
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ActiveProfileCard(
-    selectedConfig: GeneratedConfig?,
-    settings: GeneratorSettings,
-    endpointLabel: String,
-    healthStatus: ConfigHealthStatus?,
-    onOpenPicker: () -> Unit,
-    onOpenGenerator: () -> Unit,
-    onOpenAppSplitTunnel: () -> Unit,
-    onOpenJunkPicker: () -> Unit,
-    onOpenDnsPicker: () -> Unit,
-    onOpenPortPicker: () -> Unit,
-    onRerollSni: () -> Unit,
-    onCopyText: (String) -> Unit
+private fun ProviderLocationCard(
+    provider: VpnProvider,
+    title: String,
+    onClick: () -> Unit
 ) {
-    val profileTitle = selectedConfig?.displayTitle() ?: "Автоматический профиль"
-    val profileMeta = selectedConfig?.displayMetaLine()
-        ?: "Профиль будет создан автоматически при подключении"
-    val variantLabel = selectedConfig?.target?.displayTitle
-        ?: when (settings.quickConnectVariant) {
-            1 -> GeneratorTarget.AWG_V1.displayTitle
-            2 -> GeneratorTarget.AWG_V2.displayTitle
-            3 -> GeneratorTarget.AWG_V3.displayTitle
-            4 -> GeneratorTarget.AWG_V4.displayTitle
-            else -> "Вариант ${settings.quickConnectVariant}"
-        }
-    val endpointPort = remember(endpointLabel) {
-        endpointLabel.substringAfterLast(':', "").trim()
-            .takeIf { it.isNotEmpty() && it.all(Char::isDigit) }
-    }
-
     Card(
+        onClick = onClick,
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(GlwarpTokens.CardRadius),
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surfaceContainerLow
-        )
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(GlwarpTokens.CardPadding),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Text(
-                    text = "Активный профиль",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.weight(1f),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-
-                CompactInfoChip(
-                    text = "+ Новый",
-                    onClick = onOpenGenerator,
-                    containerColor = MaterialTheme.colorScheme.secondaryContainer,
-                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer
-                )
-
-                Row(
-                    modifier = Modifier
-                        .clickable(onClick = onOpenPicker)
-                        .padding(vertical = 2.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(2.dp)
-                ) {
-                    Text(
-                        text = "Сменить",
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.Medium,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                    Icon(
-                        imageVector = Icons.Rounded.ChevronRight,
-                        contentDescription = "Выбрать профиль",
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(18.dp)
-                    )
-                }
-            }
-
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable(onClick = onOpenPicker)
-                    .padding(vertical = 2.dp),
-                verticalArrangement = Arrangement.spacedBy(2.dp)
-            ) {
-                Text(
-                    text = profileTitle,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Text(
-                    text = profileMeta,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-
-            val isAwg3Config = remember(selectedConfig?.id, selectedConfig?.content) {
-                selectedConfig != null && AwgConfigSanitizer.hasAwg3Parameters(selectedConfig.content)
-            }
-            val sniDomain = remember(selectedConfig?.id, selectedConfig?.usedSniDomain, selectedConfig?.content) {
-                selectedConfig?.resolveSniDomain()
-            }
-
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                CompactInfoChip(
-                    text = variantLabel,
-                    containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f),
-                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer
-                )
-                if (isAwg3Config) {
-                    CompactInfoChip(
-                        text = "AWG 3.1",
-                        containerColor = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.8f),
-                        contentColor = MaterialTheme.colorScheme.onTertiaryContainer
-                    )
-                }
-                ConfigHealthBadge(status = healthStatus)
-                if (!sniDomain.isNullOrBlank()) {
-                    CompactInfoChip(
-                        text = "SNI: $sniDomain",
-                        onClick = onRerollSni
-                    )
-                }
-                CompactInfoChip(
-                    text = endpointLabel,
-                    onClick = { onCopyText(endpointLabel) }
-                )
-                CompactInfoChip(
-                    text = if (endpointPort != null) "Порт $endpointPort" else "Порт",
-                    onClick = onOpenPortPicker
-                )
-            }
-
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f))
-
-            val appsLabel = splitTunnelShortLabel(settings)
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                ProfileMetaTile(
-                    label = "Мусор",
-                    value = junkPresetShortLabel(settings.junkPreset),
-                    icon = Icons.Rounded.AutoFixHigh,
-                    onClick = onOpenJunkPicker,
-                    modifier = Modifier.weight(1f)
-                )
-                ProfileMetaTile(
-                    label = "DNS",
-                    value = settings.dns.label,
-                    icon = Icons.Rounded.Dns,
-                    onClick = onOpenDnsPicker,
-                    modifier = Modifier.weight(1f)
-                )
-                ProfileMetaTile(
-                    label = "Приложения",
-                    value = appsLabel,
-                    icon = Icons.Rounded.Apps,
-                    onClick = onOpenAppSplitTunnel,
-                    modifier = Modifier.weight(1f)
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun ProfileMetaTile(
-    label: String,
-    value: String,
-    icon: ImageVector,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    Surface(
-        onClick = onClick,
-        modifier = modifier,
-        shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
-        color = MaterialTheme.colorScheme.surfaceContainer
-    ) {
-        Column(
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp)
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(3.dp)
-            ) {
-                Icon(
-                    imageVector = icon,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(14.dp)
-                )
-                Text(
-                    text = label,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = value,
-                    style = MaterialTheme.typography.bodySmall,
-                    fontWeight = FontWeight.Medium,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
-                Icon(
-                    imageVector = Icons.Rounded.ChevronRight,
-                    contentDescription = "Открыть: $label",
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(16.dp)
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun FallbackNoticeCard(
-    fallbackFromName: String,
-    fallbackReason: String?,
-    activeConfigName: String?,
-    onRetryOriginalConfig: () -> Unit,
-    onDismissFallbackNotice: () -> Unit
-) {
-    val reasonText = fallbackReason?.trim()?.takeIf { it.isNotBlank() }
-    val activeName = activeConfigName?.trim()?.takeIf { it.isNotBlank() } ?: "резервный профиль"
-
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
-        color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.6f)
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.SwapHoriz,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onTertiaryContainer,
-                    modifier = Modifier.size(18.dp)
-                )
-                Text(
-                    text = "Переключено на резерв: $activeName",
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onTertiaryContainer
-                )
-            }
-            if (reasonText != null) {
-                Text(
-                    text = "Причина: $reasonText",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onTertiaryContainer
-                )
-            }
-            Text(
-                text = "Исходный профиль: $fallbackFromName",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onTertiaryContainer
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                TextButton(
-                    onClick = onRetryOriginalConfig,
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-                ) {
-                    Text("Повторить исходный")
-                }
-                TextButton(
-                    onClick = onDismissFallbackNotice,
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-                ) {
-                    Text("Оставить")
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun RecoveryStepRow(text: String) {
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(14.dp),
-        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f)
+        ),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 8.dp),
+                .padding(horizontal = 16.dp, vertical = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            CircularProgressIndicator(
-                modifier = Modifier.size(14.dp),
-                strokeWidth = 2.dp
+            ProviderBrandIcon(
+                provider = provider,
+                size = 40.dp
             )
-            Text(
-                text = text,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
-    }
-}
 
-@Composable
-private fun AutoPortPickerCard(
-    state: AutoPortPickerState,
-    onCancel: () -> Unit
-) {
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(GlwarpTokens.CardRadius),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f)
-        )
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
             ) {
                 Text(
-                    text = "Автоподбор (${state.currentStep}/${state.totalSteps})",
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    modifier = Modifier.weight(1f)
-                )
-                TextButton(
-                    onClick = onCancel,
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-                ) {
-                    Text("Отмена")
-                }
-            }
-            if (state.totalSteps > 0) {
-                LinearProgressIndicator(
-                    progress = {
-                        (state.currentStep.toFloat() / state.totalSteps.toFloat()).coerceIn(0f, 1f)
-                    },
-                    modifier = Modifier.fillMaxWidth()
-                )
-            } else {
-                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-            }
-            if (state.statusText.isNotBlank()) {
-                Text(
-                    text = state.statusText,
-                    style = MaterialTheme.typography.bodySmall,
+                    text = "Провайдер и локация",
+                    style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-            }
-        }
-    }
-}
-
-@Composable
-private fun QuickActionsCard(
-    autoPickRunning: Boolean,
-    onAutoPickPort: () -> Unit,
-    onOpenSettingsTuner: () -> Unit,
-    onOpenDiagnostics: () -> Unit,
-    onOpenMyConfigs: () -> Unit,
-    onShowHelp: () -> Unit
-) {
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(GlwarpTokens.CardRadius),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainerLow
-        )
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
                 Text(
-                    text = "Быстрые действия",
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.weight(1f)
-                )
-                HelpIconButton(
-                    onClick = onShowHelp,
-                    modifier = Modifier.size(34.dp)
-                )
-            }
-
-            FilledTonalButton(
-                onClick = onOpenSettingsTuner,
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.AutoFixHigh,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp)
-                )
-                Spacer(modifier = Modifier.width(6.dp))
-                Text(
-                    text = "Мастер подбора настроек",
+                    text = title,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Medium,
+                    color = MaterialTheme.colorScheme.onSurface,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                OutlinedButton(
-                    onClick = onOpenDiagnostics,
-                    modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.NetworkCheck,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = "Диагностика",
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-
-                FilledTonalButton(
-                    onClick = onOpenMyConfigs,
-                    modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.FolderOpen,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = "Конфиги",
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-            }
-
-            OutlinedButton(
-                onClick = onAutoPickPort,
-                enabled = !autoPickRunning,
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.TravelExplore,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp)
-                )
-                Spacer(modifier = Modifier.width(6.dp))
-                Text(
-                    text = "Автоподбор порта и SNI",
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
+            Icon(
+                imageVector = Icons.Rounded.ChevronRight,
+                contentDescription = "Выбрать",
+                tint = MaterialTheme.colorScheme.onSurfaceVariant
+            )
         }
     }
 }
 
 @Composable
-private fun VpnLiveStatsCard(
-    trafficStatsFlow: StateFlow<VpnTrafficStats>,
-    connectedSinceMillis: Long,
-    strippedAwg3Notice: Boolean,
+private fun CompactStatusRow(
+    vpnStatus: VpnStatus,
+    diagnosticReport: DiagnosticReport,
+    activeProvider: VpnProvider,
+    isRecovering: Boolean,
     connectedAccent: Color,
-    onShowHandshakeHelp: () -> Unit
+    warningAmber: Color,
+    onClick: () -> Unit
 ) {
-    val stats by trafficStatsFlow.collectAsState()
-    var nowMillis by remember(connectedSinceMillis) {
-        mutableLongStateOf(System.currentTimeMillis())
-    }
-    LaunchedEffect(connectedSinceMillis) {
-        while (true) {
-            nowMillis = System.currentTimeMillis()
-            delay(1000L)
+    val dotColor = when {
+        isRecovering -> warningAmber
+        vpnStatus.state == VpnConnectionState.CONNECTED -> when (vpnStatus.verificationState) {
+            TunnelVerificationState.VERIFIED -> connectedAccent
+            TunnelVerificationState.CHECKING,
+            TunnelVerificationState.RECOVERING,
+            TunnelVerificationState.TELEGRAM_UNREACHABLE -> warningAmber
+            TunnelVerificationState.NO_TRAFFIC -> MaterialTheme.colorScheme.error
         }
-    }
-
-    val elapsedSeconds = if (connectedSinceMillis > 0L) {
-        ((nowMillis - connectedSinceMillis).coerceAtLeast(0L)) / 1000L
-    } else {
-        0L
-    }
-    val hasHandshake = stats.lastHandshakeMillis > 0L
-    val handshakeText = if (hasHandshake) {
-        val ageSec = ((nowMillis - stats.lastHandshakeMillis).coerceAtLeast(0L)) / 1000L
-        "Handshake: ${ageSec}с назад"
-    } else {
-        "Handshake: ожидание…"
+        vpnStatus.state == VpnConnectionState.CONNECTING -> warningAmber
+        vpnStatus.state == VpnConnectionState.ERROR -> MaterialTheme.colorScheme.error
+        else -> MaterialTheme.colorScheme.outline
     }
 
-    val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
-    val waitingAmber = if (isDark) Color(0xFFFFB74D) else Color(0xFFEF6C00)
-    val errorRed = MaterialTheme.colorScheme.error
-    val (statusLineText, indicatorColor) = when (stats.verificationState) {
-        TunnelVerificationState.VERIFIED -> {
-            val latencySuffix = stats.verifiedLatencyMs?.takeIf { it > 0L }?.let { " • ${it} мс" }.orEmpty()
-            "Канал работает$latencySuffix" to connectedAccent
-        }
-        TunnelVerificationState.RECOVERING -> {
-            "Подбор рабочего канала…" to waitingAmber
-        }
-        TunnelVerificationState.TELEGRAM_UNREACHABLE -> {
-            "Интернет есть, Telegram недоступен" to waitingAmber
-        }
-        TunnelVerificationState.NO_TRAFFIC -> {
-            "Нет трафика" to errorRed
-        }
-        TunnelVerificationState.CHECKING -> {
-            if (hasHandshake) {
-                "Проверка канала…" to waitingAmber
-            } else {
-                handshakeText to waitingAmber
+    val exitIp = vpnStatus.exitIp ?: diagnosticReport.exitIp
+    val exitColo = vpnStatus.exitColo ?: diagnosticReport.exitColo
+    val exitCountry = vpnStatus.exitCountryCode ?: diagnosticReport.exitCountryCode
+    val warpState = vpnStatus.warpState ?: diagnosticReport.warpState
+
+    val statusLine = when {
+        isRecovering -> "Автопочинка туннеля…"
+        vpnStatus.state == VpnConnectionState.CONNECTING -> "Установка защищённого канала…"
+        vpnStatus.state == VpnConnectionState.ERROR -> "Ошибка связи · Открыть диагностику"
+        vpnStatus.state == VpnConnectionState.DISCONNECTED -> "Туннель отключён · Диагностика"
+        vpnStatus.state == VpnConnectionState.CONNECTED -> when (vpnStatus.verificationState) {
+            TunnelVerificationState.CHECKING -> "Проверка соединения…"
+            TunnelVerificationState.NO_TRAFFIC -> "Нет трафика · Открыть диагностику"
+            TunnelVerificationState.TELEGRAM_UNREACHABLE -> buildString {
+                if (!exitIp.isNullOrBlank()) append("IP: $exitIp · ")
+                append("Telegram недоступен")
             }
-        }
-    }
-
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(GlwarpTokens.CardRadius),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainerLow
-        )
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                ConnectStatMetric(
-                    label = "Время",
-                    value = formatDuration(elapsedSeconds)
-                )
-                ConnectStatMetric(
-                    label = "↓ RX",
-                    value = formatBytes(stats.rxBytes)
-                )
-                ConnectStatMetric(
-                    label = "↑ TX",
-                    value = formatBytes(stats.txBytes)
-                )
-            }
-
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(8.dp)
-                        .background(color = indicatorColor, shape = CircleShape)
-                )
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = statusLineText,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-                    if (statusLineText != handshakeText) {
-                        Text(
-                            text = handshakeText,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+            TunnelVerificationState.RECOVERING -> "Автопочинка туннеля…"
+            TunnelVerificationState.VERIFIED -> buildList {
+                if (!exitIp.isNullOrBlank()) add("IP: $exitIp")
+                when (activeProvider) {
+                    VpnProvider.PROTON_VPN -> {
+                        val loc = CountryCatalog.countryNameRu(exitCountry) ?: exitCountry
+                        if (!loc.isNullOrBlank()) add(loc)
+                        add("Proton активен")
+                    }
+                    VpnProvider.SELF_HOSTED -> {
+                        val loc = CountryCatalog.countryNameRu(exitCountry) ?: exitCountry
+                        if (!loc.isNullOrBlank()) add(loc)
+                        add("AWG 3.1 VPS активен")
+                    }
+                    VpnProvider.CLOUDFLARE_WARP -> {
+                        val warpLabel = when {
+                            warpState.equals("plus", ignoreCase = true) -> "WARP+ активен"
+                            warpState.equals("on", ignoreCase = true) -> "WARP активен"
+                            !exitColo.isNullOrBlank() -> "Узел $exitColo"
+                            else -> "WARP активен"
+                        }
+                        if (!exitColo.isNullOrBlank() && !warpLabel.contains(exitColo)) {
+                            add(exitColo)
+                        }
+                        add(warpLabel)
                     }
                 }
-                HelpIconButton(
-                    onClick = onShowHandshakeHelp,
-                    modifier = Modifier.size(32.dp)
-                )
-            }
+            }.joinToString(" · ")
+        }
+        else -> "Диагностика"
+    }
 
-            val warningBannerText = when {
-                stats.verificationState == TunnelVerificationState.TELEGRAM_UNREACHABLE ->
-                    "Telegram недоступен — попробуйте «Сменить SNI»"
-                stats.verificationState == TunnelVerificationState.NO_TRAFFIC ->
-                    "Нет трафика — попробуйте «Сменить SNI»"
-                else -> null
-            }
-            if (warningBannerText != null) {
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp),
-                    color = waitingAmber.copy(alpha = 0.14f)
-                ) {
-                    Text(
-                        text = warningBannerText,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
-                    )
-                }
-            }
-
-            if (strippedAwg3Notice) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Info,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Text(
-                        text = "Встроенный туннель: AWG 2.0 (полный AWG 3.x доступен при экспорте)",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
+    Surface(
+        onClick = onClick,
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLowest,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(10.dp)
+                    .clip(CircleShape)
+                    .background(dotColor)
+            )
+            Text(
+                text = statusLine,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            Icon(
+                imageVector = Icons.Rounded.ChevronRight,
+                contentDescription = "Диагностика",
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(18.dp)
+            )
         }
     }
 }
 
 @Composable
-private fun QuickRecoveryCard(
-    isTransitioning: Boolean,
-    autoPickRunning: Boolean,
-    onAutoPickPort: () -> Unit,
-    onOpenSettingsTuner: () -> Unit,
-    onRerollEndpoint: () -> Unit,
-    onRerollSni: () -> Unit,
-    onCycleJunk: () -> Unit,
-    onShowHelp: () -> Unit
+private fun ProviderBrandIcon(
+    provider: VpnProvider,
+    size: Dp = 40.dp,
+    modifier: Modifier = Modifier
 ) {
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(GlwarpTokens.CardRadius),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainerLow
-        )
+    val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
+    val cornerRadius = size * 0.30f
+
+    Canvas(
+        modifier = modifier
+            .size(size)
+            .clip(RoundedCornerShape(cornerRadius))
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "Быстрое восстановление",
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.weight(1f)
+        val w = this.size.width
+        val h = this.size.height
+        val r = cornerRadius.toPx()
+
+        when (provider) {
+            VpnProvider.CLOUDFLARE_WARP -> {
+                val bgBrush = Brush.linearGradient(
+                    colors = if (isDark) {
+                        listOf(Color(0xFFFF8F3F), Color(0xFFD94A1E))
+                    } else {
+                        listOf(Color(0xFFFF822E), Color(0xFFE04819))
+                    },
+                    start = Offset(0f, 0f),
+                    end = Offset(w, h)
                 )
-                HelpIconButton(
-                    onClick = onShowHelp,
-                    modifier = Modifier.size(34.dp)
+                drawRoundRect(
+                    brush = bgBrush,
+                    cornerRadius = CornerRadius(r, r)
+                )
+                // Soft warm highlight arc at top-left
+                drawCircle(
+                    color = Color.White.copy(alpha = 0.14f),
+                    radius = w * 0.45f,
+                    center = Offset(w * 0.22f, h * 0.18f)
+                )
+
+                // Stylized Cloudflare-inspired cloud silhouette
+                val cloudPath = Path().apply {
+                    moveTo(w * 0.25f, h * 0.67f)
+                    cubicTo(w * 0.17f, h * 0.67f, w * 0.14f, h * 0.56f, w * 0.20f, h * 0.50f)
+                    cubicTo(w * 0.23f, h * 0.47f, w * 0.27f, h * 0.47f, w * 0.29f, h * 0.48f)
+                    cubicTo(w * 0.32f, h * 0.34f, w * 0.49f, h * 0.28f, w * 0.61f, h * 0.37f)
+                    cubicTo(w * 0.65f, h * 0.40f, w * 0.68f, h * 0.45f, w * 0.69f, h * 0.49f)
+                    cubicTo(w * 0.77f, h * 0.48f, w * 0.85f, h * 0.54f, w * 0.83f, h * 0.62f)
+                    cubicTo(w * 0.82f, h * 0.65f, w * 0.79f, h * 0.67f, w * 0.74f, h * 0.67f)
+                    close()
+                }
+                drawPath(path = cloudPath, color = Color.White)
+
+                // Subtle warm amber speed underline under the cloud
+                drawRoundRect(
+                    color = Color(0xFFFFD8A8),
+                    topLeft = Offset(w * 0.30f, h * 0.73f),
+                    size = Size(w * 0.40f, h * 0.065f),
+                    cornerRadius = CornerRadius(h * 0.04f, h * 0.04f)
                 )
             }
 
-            FilledTonalButton(
-                onClick = onAutoPickPort,
-                enabled = !isTransitioning && !autoPickRunning,
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.TravelExplore,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp)
+            VpnProvider.SELF_HOSTED -> {
+                val bgBrush = Brush.linearGradient(
+                    colors = listOf(Color(0xFF14B8A6), Color(0xFF0F766E)),
+                    start = Offset(0f, 0f),
+                    end = Offset(w, h)
                 )
-                Spacer(modifier = Modifier.width(6.dp))
-                Text(
-                    text = "Автоподбор порта и SNI",
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                drawRoundRect(
+                    brush = bgBrush,
+                    cornerRadius = CornerRadius(r, r)
+                )
+                // Soft mint highlight
+                drawCircle(
+                    color = Color(0xFF99F6E4).copy(alpha = 0.20f),
+                    radius = w * 0.44f,
+                    center = Offset(w * 0.80f, h * 0.20f)
+                )
+                // Stylized two-slot server rack
+                val slotW = w * 0.58f
+                val slotH = h * 0.19f
+                val slotX = (w - slotW) / 2f
+                val slotCorner = CornerRadius(h * 0.055f, h * 0.055f)
+
+                drawRoundRect(
+                    color = Color.White,
+                    topLeft = Offset(slotX, h * 0.28f),
+                    size = Size(slotW, slotH),
+                    cornerRadius = slotCorner
+                )
+                drawRoundRect(
+                    color = Color.White.copy(alpha = 0.90f),
+                    topLeft = Offset(slotX, h * 0.53f),
+                    size = Size(slotW, slotH),
+                    cornerRadius = slotCorner
+                )
+                // Status LED dots
+                drawCircle(
+                    color = Color(0xFF0F766E),
+                    radius = w * 0.038f,
+                    center = Offset(slotX + slotW * 0.18f, h * 0.375f)
+                )
+                drawCircle(
+                    color = Color(0xFF0F766E),
+                    radius = w * 0.038f,
+                    center = Offset(slotX + slotW * 0.18f, h * 0.625f)
+                )
+                // Rack vent lines
+                drawRoundRect(
+                    color = Color(0xFF14B8A6).copy(alpha = 0.65f),
+                    topLeft = Offset(slotX + slotW * 0.34f, h * 0.355f),
+                    size = Size(slotW * 0.50f, h * 0.042f),
+                    cornerRadius = CornerRadius(h * 0.02f, h * 0.02f)
+                )
+                drawRoundRect(
+                    color = Color(0xFF14B8A6).copy(alpha = 0.65f),
+                    topLeft = Offset(slotX + slotW * 0.34f, h * 0.605f),
+                    size = Size(slotW * 0.50f, h * 0.042f),
+                    cornerRadius = CornerRadius(h * 0.02f, h * 0.02f)
                 )
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                OutlinedButton(
-                    onClick = onRerollEndpoint,
-                    enabled = !isTransitioning,
-                    modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
-                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 10.dp)
-                ) {
-                    Text(
-                        text = "Сменить порт",
-                        style = MaterialTheme.typography.labelMedium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-
-                OutlinedButton(
-                    onClick = onRerollSni,
-                    enabled = !isTransitioning,
-                    modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
-                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 10.dp)
-                ) {
-                    Text(
-                        text = "Сменить SNI",
-                        style = MaterialTheme.typography.labelMedium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-
-                OutlinedButton(
-                    onClick = onCycleJunk,
-                    enabled = !isTransitioning,
-                    modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
-                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 10.dp)
-                ) {
-                    Text(
-                        text = "Сменить мусор",
-                        style = MaterialTheme.typography.labelMedium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-            }
-
-            OutlinedButton(
-                onClick = onOpenSettingsTuner,
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.AutoFixHigh,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp)
+            VpnProvider.PROTON_VPN -> {
+                val bgBrush = Brush.linearGradient(
+                    colors = if (isDark) {
+                        listOf(Color(0xFF8C6DFF), Color(0xFF5632D8))
+                    } else {
+                        listOf(Color(0xFF7D5CFF), Color(0xFF512DD4))
+                    },
+                    start = Offset(0f, 0f),
+                    end = Offset(w, h)
                 )
-                Spacer(modifier = Modifier.width(6.dp))
-                Text(
-                    text = "Мастер подбора настроек",
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                drawRoundRect(
+                    brush = bgBrush,
+                    cornerRadius = CornerRadius(r, r)
+                )
+                // Soft violet-mint glow at top-right
+                drawCircle(
+                    color = Color(0xFF67F2C9).copy(alpha = 0.18f),
+                    radius = w * 0.42f,
+                    center = Offset(w * 0.82f, h * 0.20f)
+                )
+
+                // Stylized Proton VPN shield / inverted triangle emblem
+                val outerV = Path().apply {
+                    moveTo(w * 0.25f, h * 0.32f)
+                    lineTo(w * 0.75f, h * 0.32f)
+                    lineTo(w * 0.50f, h * 0.74f)
+                    close()
+                }
+                drawPath(
+                    path = outerV,
+                    color = Color.White,
+                    style = Stroke(
+                        width = w * 0.095f,
+                        cap = StrokeCap.Round,
+                        join = StrokeJoin.Round
+                    )
+                )
+                // Mint-cyan inner facet
+                val innerFacet = Path().apply {
+                    moveTo(w * 0.39f, h * 0.40f)
+                    lineTo(w * 0.66f, h * 0.40f)
+                    lineTo(w * 0.50f, h * 0.66f)
+                    close()
+                }
+                drawPath(
+                    path = innerFacet,
+                    color = Color(0xFF67F2C9)
                 )
             }
         }
@@ -1386,44 +895,18 @@ private fun QuickRecoveryCard(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ProfilePickerSheet(
-    history: List<GeneratedConfig>,
-    vpnStatus: VpnStatus,
-    activeConfigId: String?,
-    selectedConfigId: String?,
-    isConnected: Boolean,
-    isTransitioning: Boolean,
-    connectedAccent: Color,
-    onSelectProfile: (GeneratedConfig) -> Unit,
-    configHealth: Map<String, ConfigHealthStatus> = emptyMap(),
-    healthProgress: ConfigHealthCheckProgress = ConfigHealthCheckProgress(),
-    onCheckConfigHealth: (GeneratedConfig) -> Unit = {},
-    onCheckAllConfigsHealth: () -> Unit = {},
-    onCancelConfigHealthChecks: () -> Unit = {},
-    onOpenGenerator: () -> Unit,
-    onOpenMyConfigs: () -> Unit,
+private fun ProviderLocationSheet(
+    activeProvider: VpnProvider,
+    currentProtonLabel: String?,
+    currentSelfHostedLabel: String? = null,
+    onSelectWarp: () -> Unit,
+    onSelectProton: () -> Unit,
+    onSelectSelfHosted: () -> Unit = {},
+    onDeployVps: () -> Unit = {},
+    onImportProfile: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val sortedHistory = remember(history, configHealth, vpnStatus) {
-        val priority = mapOf(
-            ConfigHealthState.WORKING to 0,
-            ConfigHealthState.PARTIAL to 1,
-            ConfigHealthState.CONNECTING to 2,
-            ConfigHealthState.CHECKING to 2,
-            ConfigHealthState.RECOVERING to 2,
-            ConfigHealthState.UNKNOWN to 3,
-            ConfigHealthState.NO_TRAFFIC to 4,
-            ConfigHealthState.FAILED to 4
-        )
-        history.sortedWith(
-            compareBy<GeneratedConfig> {
-                val state = effectiveConfigHealthStatus(it.id, configHealth[it.id], vpnStatus)?.state
-                    ?: ConfigHealthState.UNKNOWN
-                priority[state] ?: 3
-            }.thenByDescending { it.createdAtMillis }
-        )
-    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -1434,8 +917,8 @@ private fun ProfilePickerSheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
-                .padding(horizontal = GlwarpTokens.ScreenPadding)
-                .padding(bottom = GlwarpTokens.ScreenPadding),
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 20.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Row(
@@ -1443,24 +926,10 @@ private fun ProfilePickerSheet(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(2.dp)
-                ) {
-                    Text(
-                        text = "Выбор профиля",
-                        style = MaterialTheme.typography.titleLarge
-                    )
-                    Text(
-                        text = if (isConnected) {
-                            "Нажмите на профиль, чтобы переключить VPN"
-                        } else {
-                            "Выберите профиль для следующего подключения"
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
+                Text(
+                    text = "Выбор провайдера",
+                    style = MaterialTheme.typography.titleLarge
+                )
                 IconButton(onClick = onDismiss) {
                     Icon(
                         imageVector = Icons.Rounded.Close,
@@ -1469,231 +938,136 @@ private fun ProfilePickerSheet(
                 }
             }
 
-            Row(
+            ProviderChoiceCard(
+                provider = VpnProvider.CLOUDFLARE_WARP,
+                title = "Cloudflare WARP",
+                subtitle = "Быстро, без выбора страны",
+                selected = activeProvider == VpnProvider.CLOUDFLARE_WARP,
+                onClick = onSelectWarp
+            )
+
+            ProviderChoiceCard(
+                provider = VpnProvider.PROTON_VPN,
+                title = "Proton VPN",
+                subtitle = currentProtonLabel ?: "Выбор страны и сервера",
+                selected = activeProvider == VpnProvider.PROTON_VPN,
+                onClick = onSelectProton
+            )
+
+            ProviderChoiceCard(
+                provider = VpnProvider.SELF_HOSTED,
+                title = "Свой сервер (VPS)",
+                subtitle = currentSelfHostedLabel ?: "AWG 3.1 макс. обфускация",
+                selected = activeProvider == VpnProvider.SELF_HOSTED,
+                onClick = onSelectSelfHosted
+            )
+
+            HorizontalDivider(
+                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
+                modifier = Modifier.padding(vertical = 2.dp)
+            )
+
+            FilledTonalButton(
+                onClick = onDeployVps,
                 modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
+                contentPadding = PaddingValues(vertical = 12.dp)
             ) {
-                if (healthProgress.running) {
-                    Text(
-                        text = buildString {
-                            append("Проверено ${healthProgress.checked} из ${healthProgress.total}")
-                            healthProgress.currentConfigName
-                                ?.takeIf { it.isNotBlank() }
-                                ?.let { append(" • $it") }
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
-                    TextButton(
-                        onClick = onCancelConfigHealthChecks,
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-                    ) {
-                        Text("Отмена")
-                    }
-                } else {
-                    Spacer(modifier = Modifier.weight(1f))
-                    TextButton(
-                        onClick = onCheckAllConfigsHealth,
-                        enabled = history.isNotEmpty(),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.NetworkCheck,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("Проверить все")
-                    }
-                }
-            }
-            if (healthProgress.running) {
-                if (healthProgress.total > 0) {
-                    LinearProgressIndicator(
-                        progress = {
-                            (healthProgress.checked.toFloat() / healthProgress.total.toFloat())
-                                .coerceIn(0f, 1f)
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                } else {
-                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                }
+                Icon(
+                    imageVector = Icons.Rounded.Dns,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("Развернуть свой сервер (VPS)")
             }
 
-            if (history.isEmpty()) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f, fill = false)
-                        .verticalScroll(rememberScrollState())
-                ) {
-                    Surface(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(16.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainer
-                    ) {
-                        Text(
-                            text = "Сохранённых профилей пока нет. Создайте новый конфиг или просто нажмите кнопку подключения на главном экране.",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(16.dp)
-                        )
-                    }
-                }
+            OutlinedButton(
+                onClick = onImportProfile,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
+                contentPadding = PaddingValues(vertical = 12.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.UploadFile,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("Импортировать свой профиль")
+            }
+        }
+    }
+}
+
+@Composable
+private fun ProviderChoiceCard(
+    provider: VpnProvider,
+    title: String,
+    subtitle: String,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    val borderColor = if (selected) {
+        MaterialTheme.colorScheme.primary
+    } else {
+        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
+    }
+    val containerColor = if (selected) {
+        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+    } else {
+        MaterialTheme.colorScheme.surfaceContainer
+    }
+
+    Surface(
+        onClick = onClick,
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        color = containerColor,
+        border = BorderStroke(if (selected) 1.5.dp else 1.dp, borderColor)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            ProviderBrandIcon(
+                provider = provider,
+                size = 38.dp
+            )
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            if (selected) {
+                Icon(
+                    imageVector = Icons.Rounded.CheckCircle,
+                    contentDescription = "Активен",
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(20.dp)
+                )
             } else {
-                LazyColumn(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f, fill = false)
-                        .heightIn(max = 380.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    items(
-                        items = sortedHistory,
-                        key = { it.id }
-                    ) { item ->
-                        val isActive = item.id == activeConfigId
-                        val isSelected = item.id == selectedConfigId
-                        val endpointPreview = remember(item.id) { item.extractEndpoint() }
-                        val sniPreview = remember(item.id, item.usedSniDomain, item.content) {
-                            item.resolveSniDomain()
-                        }
-
-                        val containerColor = when {
-                            isActive -> connectedAccent.copy(alpha = 0.14f)
-                            isSelected -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f)
-                            else -> MaterialTheme.colorScheme.surfaceContainer
-                        }
-                        val borderStroke = when {
-                            isActive -> BorderStroke(1.2.dp, connectedAccent.copy(alpha = 0.65f))
-                            isSelected -> BorderStroke(1.2.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f))
-                            else -> null
-                        }
-
-                        Surface(
-                            onClick = { onSelectProfile(item) },
-                            enabled = !isTransitioning,
-                            shape = RoundedCornerShape(16.dp),
-                            color = containerColor,
-                            border = borderStroke,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 14.dp, vertical = 12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                Column(
-                                    modifier = Modifier.weight(1f),
-                                    verticalArrangement = Arrangement.spacedBy(3.dp)
-                                ) {
-                                    Text(
-                                        text = item.displayTitle(),
-                                        style = MaterialTheme.typography.titleSmall,
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    Text(
-                                        text = buildString {
-                                            append(item.target.displayTitle)
-                                            if (!endpointPreview.isNullOrBlank()) {
-                                                append(" · ")
-                                                append(endpointPreview)
-                                            }
-                                            if (!sniPreview.isNullOrBlank()) {
-                                                append(" · SNI: ")
-                                                append(sniPreview)
-                                            }
-                                        },
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    val health = effectiveConfigHealthStatus(
-                                        item.id,
-                                        configHealth[item.id],
-                                        vpnStatus
-                                    )
-                                    Row(
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        ConfigHealthBadge(status = health)
-                                        ConfigHealthCountryChip(status = health)
-                                    }
-                                }
-
-                                if (isActive) {
-                                    CompactInfoChip(
-                                        text = "Активен",
-                                        containerColor = connectedAccent.copy(alpha = 0.22f),
-                                        contentColor = connectedAccent
-                                    )
-                                } else if (isSelected) {
-                                    CompactInfoChip(
-                                        text = "Выбран",
-                                        containerColor = MaterialTheme.colorScheme.primaryContainer,
-                                        contentColor = MaterialTheme.colorScheme.onPrimaryContainer
-                                    )
-                                }
-
-                                IconButton(onClick = { onCheckConfigHealth(item) }) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.NetworkCheck,
-                                        contentDescription = "Проверить профиль",
-                                        tint = MaterialTheme.colorScheme.primary
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                FilledTonalButton(
-                    onClick = onOpenGenerator,
-                    modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Add,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = "Создать новый",
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-
-                OutlinedButton(
-                    onClick = onOpenMyConfigs,
-                    modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
-                ) {
-                    Text(
-                        text = "Все конфиги",
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
+                Icon(
+                    imageVector = Icons.Rounded.ChevronRight,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
         }
     }
@@ -1701,13 +1075,54 @@ private fun ProfilePickerSheet(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun QuickPickerSheet(
-    title: String,
-    subtitle: String,
-    onDismiss: () -> Unit,
-    content: @Composable () -> Unit
+fun DiagnosticsBottomSheet(
+    vpnStatus: VpnStatus,
+    trafficStatsFlow: StateFlow<VpnTrafficStats>,
+    selectedConfig: GeneratedConfig?,
+    diagnosticReport: DiagnosticReport,
+    autoPortPickerState: AutoPortPickerState,
+    connectedAccent: Color,
+    warningAmber: Color,
+    onRunDiagnostics: () -> Unit,
+    onStartAutoRecovery: () -> Unit,
+    onCancelAutoRecovery: () -> Unit,
+    onOpenFullDiagnostics: () -> Unit,
+    onOpenWarpScanner: () -> Unit = {},
+    onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    // Strictly isolated inside this bottom sheet (never hoisted to ConnectScreen or GlwarpApp).
+    val trafficStats by trafficStatsFlow.collectAsState()
+    var nowMillis by remember { mutableLongStateOf(System.currentTimeMillis()) }
+
+    LaunchedEffect(vpnStatus.state, trafficStats.lastHandshakeMillis) {
+        while (vpnStatus.state == VpnConnectionState.CONNECTED ||
+            vpnStatus.state == VpnConnectionState.RECOVERING
+        ) {
+            nowMillis = System.currentTimeMillis()
+            delay(1000L)
+        }
+    }
+
+    val exitIp = diagnosticReport.exitIp ?: vpnStatus.exitIp
+    val exitCountry = diagnosticReport.exitCountryCode ?: vpnStatus.exitCountryCode
+    val exitColo = diagnosticReport.exitColo ?: vpnStatus.exitColo
+    val countryRu = CountryCatalog.countryNameRu(exitCountry) ?: exitCountry
+    val locationDisplay = buildList {
+        if (!countryRu.isNullOrBlank()) add(countryRu)
+        if (!exitColo.isNullOrBlank()) add(exitColo)
+    }.joinToString(" · ").ifBlank { "Не определён" }
+
+    val handshakeLabel = when {
+        vpnStatus.state != VpnConnectionState.CONNECTED &&
+            vpnStatus.state != VpnConnectionState.RECOVERING -> "Нет подключения"
+        trafficStats.lastHandshakeMillis <= 0L -> "Ожидание…"
+        else -> {
+            val ageSec = ((nowMillis - trafficStats.lastHandshakeMillis).coerceAtLeast(0L)) / 1000L
+            "${ageSec}с назад"
+        }
+    }
+
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
@@ -1718,247 +1133,892 @@ private fun QuickPickerSheet(
                 .fillMaxWidth()
                 .navigationBarsPadding()
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = GlwarpTokens.ScreenPadding)
-                .padding(bottom = GlwarpTokens.ScreenPadding),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.titleLarge
-            )
-            Text(
-                text = subtitle,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Spacer(modifier = Modifier.height(4.dp))
-            content()
-        }
-    }
-}
-
-@Composable
-private fun QuickPickerOptionRow(
-    title: String,
-    subtitle: String? = null,
-    selected: Boolean,
-    onClick: () -> Unit
-) {
-    val containerColor = if (selected) {
-        MaterialTheme.colorScheme.primaryContainer
-    } else {
-        MaterialTheme.colorScheme.surfaceContainer
-    }
-    val contentColor = if (selected) {
-        MaterialTheme.colorScheme.onPrimaryContainer
-    } else {
-        MaterialTheme.colorScheme.onSurface
-    }
-    Surface(
-        onClick = onClick,
-        shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
-        color = containerColor,
-        contentColor = contentColor,
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(2.dp)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold
-                )
-                if (!subtitle.isNullOrBlank()) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Shield,
+                        contentDescription = null,
+                        tint = if (vpnStatus.state == VpnConnectionState.CONNECTED &&
+                            vpnStatus.verificationState == TunnelVerificationState.VERIFIED
+                        ) {
+                            connectedAccent
+                        } else {
+                            MaterialTheme.colorScheme.primary
+                        }
+                    )
                     Text(
-                        text = subtitle,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = contentColor.copy(alpha = 0.78f)
+                        text = "Диагностика",
+                        style = MaterialTheme.typography.titleLarge
+                    )
+                }
+                IconButton(onClick = onDismiss) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "Закрыть"
                     )
                 }
             }
-            if (selected) {
-                Icon(
-                    imageVector = Icons.Rounded.Check,
-                    contentDescription = "Выбрано",
-                    modifier = Modifier.size(20.dp)
-                )
+
+            if (diagnosticReport.isRunning || autoPortPickerState.isRunning) {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                if (autoPortPickerState.isRunning && autoPortPickerState.statusText.isNotBlank()) {
+                    Text(
+                        text = autoPortPickerState.statusText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = warningAmber
+                    )
+                }
+            }
+
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surfaceContainer
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    DiagnosticMetricRow(
+                        label = "Выходной IP",
+                        value = exitIp ?: "—"
+                    )
+                    DiagnosticMetricRow(
+                        label = "Страна / узел",
+                        value = locationDisplay
+                    )
+                    DiagnosticMetricRow(
+                        label = "Протокол",
+                        value = selectedConfig?.protocolSummaryLabel() ?: "WARP · AWG 3.1"
+                    )
+                    DiagnosticMetricRow(
+                        label = "Активный профиль",
+                        value = selectedConfig?.v2LocationCardTitle() ?: "Cloudflare WARP · Авто"
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                    DiagnosticMetricRow(
+                        label = "Handshake",
+                        value = handshakeLabel
+                    )
+                    DiagnosticMetricRow(
+                        label = "Трафик",
+                        value = "↓ ${formatTrafficBytes(trafficStats.rxBytes)}  •  ↑ ${formatTrafficBytes(trafficStats.txBytes)}"
+                    )
+                }
+            }
+
+            if (diagnosticReport.summaryTitle.isNotBlank()) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = diagnosticReport.summaryTitle,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        if (diagnosticReport.summaryAdvice.isNotBlank()) {
+                            Text(
+                                text = diagnosticReport.summaryAdvice,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                FilledTonalButton(
+                    onClick = onRunDiagnostics,
+                    enabled = !diagnosticReport.isRunning,
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
+                    contentPadding = PaddingValues(vertical = 12.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Refresh,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Перепроверить", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+
+                if (autoPortPickerState.isRunning) {
+                    OutlinedButton(
+                        onClick = onCancelAutoRecovery,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
+                        contentPadding = PaddingValues(vertical = 12.dp)
+                    ) {
+                        Text("Остановить", maxLines = 1)
+                    }
+                } else {
+                    Button(
+                        onClick = onStartAutoRecovery,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
+                        contentPadding = PaddingValues(vertical = 12.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.AutoFixHigh,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Автопочинка", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                TextButton(onClick = onOpenWarpScanner) {
+                    Icon(
+                        imageVector = Icons.Rounded.Radar,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Сканер WARP")
+                }
+                TextButton(onClick = onOpenFullDiagnostics) {
+                    Text("Подробная диагностика")
+                }
             }
         }
     }
 }
 
 @Composable
-private fun JunkPresetPickerSheet(
-    current: JunkPreset,
-    onSelect: (JunkPreset) -> Unit,
-    onOpenSettings: () -> Unit,
-    onDismiss: () -> Unit
-) {
-    QuickPickerSheet(
-        title = "Профиль мусора",
-        subtitle = "Jc / Jmin / Jmax для новых подключений",
-        onDismiss = onDismiss
-    ) {
-        JunkPreset.entries.forEach { preset ->
-            QuickPickerOptionRow(
-                title = preset.label,
-                subtitle = junkPresetPickerSubtitle(preset),
-                selected = preset == current,
-                onClick = {
-                    onSelect(preset)
-                    onDismiss()
-                }
-            )
-        }
-        TextButton(
-            onClick = onOpenSettings,
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Text("Настроить в разделе VPN")
-        }
-    }
-}
-
-@Composable
-private fun DnsPickerSheet(
-    current: DnsOption,
-    onSelect: (DnsOption) -> Unit,
-    onOpenSettings: () -> Unit,
-    onDismiss: () -> Unit
-) {
-    QuickPickerSheet(
-        title = "DNS",
-        subtitle = "DNS для новых подключений",
-        onDismiss = onDismiss
-    ) {
-        DnsOption.entries.forEach { option ->
-            QuickPickerOptionRow(
-                title = option.label,
-                subtitle = dnsPickerSubtitle(option),
-                selected = option == current,
-                onClick = {
-                    onSelect(option)
-                    onDismiss()
-                }
-            )
-        }
-        TextButton(
-            onClick = onOpenSettings,
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Text("Настроить в разделе Сеть")
-        }
-    }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun PortPickerSheet(
-    ports: List<Int>,
-    currentPort: Int?,
-    isProton: Boolean,
-    onSelect: (Int) -> Unit,
-    onDismiss: () -> Unit
-) {
-    QuickPickerSheet(
-        title = "Порт Endpoint",
-        subtitle = if (isProton) {
-            "Порт удалённого сервера Proton VPN"
-        } else {
-            "Порт удалённого сервера WARP"
-        },
-        onDismiss = onDismiss
-    ) {
-        FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            ports.forEach { port ->
-                FilterChip(
-                    selected = port == currentPort,
-                    onClick = {
-                        onSelect(port)
-                        onDismiss()
-                    },
-                    label = { Text(port.toString()) }
-                )
-            }
-        }
-        Text(
-            text = "Выбранный порт применится сразу и VPN переподключится.",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(top = 4.dp)
-        )
-    }
-}
-
-private fun junkPresetPickerSubtitle(preset: JunkPreset): String = when (preset) {
-    JunkPreset.STANDARD -> "Баланс для большинства сетей"
-    JunkPreset.BALANCED -> "Усиленный пресет 16/40/70"
-    JunkPreset.HEAVY -> "Максимальная плотность 120/25/1000"
-    JunkPreset.LIGHT -> "Подобран для МГТС и МТС"
-    JunkPreset.MINIMAL -> "Минимум мусора (3/8/30) — быстрый старт"
-    JunkPreset.NONE -> "Без мусора (Jc = 0)"
-    JunkPreset.CUSTOM -> "Ручные Jc / Jmin / Jmax в настройках"
-}
-
-private fun dnsPickerSubtitle(option: DnsOption): String = when (option) {
-    DnsOption.CLOUDFLARE -> "Быстрый DNS Cloudflare"
-    DnsOption.GOOGLE -> "Стабильный DNS Google"
-    DnsOption.MALW -> "Разблокировка, блокирующий режим"
-    DnsOption.BEZMEZHAU -> "Разблокировка сервисов"
-    DnsOption.GEOHIDE -> "Разблокировка, блокирующий режим"
-    DnsOption.GEODEMA -> "Разблокировка сервисов"
-    DnsOption.TRANSIT -> "Пул транзитных DNS"
-}
-
-@Composable
-private fun ConnectStatMetric(
+private fun DiagnosticMetricRow(
     label: String,
     value: String
 ) {
-    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
         Text(
             text = label,
-            style = MaterialTheme.typography.labelSmall,
+            style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
+        Spacer(modifier = Modifier.width(12.dp))
         Text(
             text = value,
-            style = MaterialTheme.typography.titleSmall,
-            fontWeight = FontWeight.SemiBold,
-            color = MaterialTheme.colorScheme.onSurface
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.Medium,
+            color = MaterialTheme.colorScheme.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
         )
     }
 }
 
-private fun formatDuration(totalSeconds: Long): String {
-    val hours = totalSeconds / 3600L
-    val minutes = (totalSeconds % 3600L) / 60L
-    val seconds = totalSeconds % 60L
-    return if (hours > 0L) {
-        String.format(Locale.US, "%02d:%02d:%02d", hours, minutes, seconds)
-    } else {
-        String.format(Locale.US, "%02d:%02d", minutes, seconds)
+private fun formatTrafficBytes(bytes: Long): String {
+    if (bytes < 1024L) return "$bytes Б"
+    val kb = bytes / 1024.0
+    if (kb < 1024.0) return String.format(Locale.US, "%.1f КБ", kb)
+    val mb = kb / 1024.0
+    if (mb < 1024.0) return String.format(Locale.US, "%.1f МБ", mb)
+    val gb = mb / 1024.0
+    return String.format(Locale.US, "%.2f ГБ", gb)
+}
+
+@Composable
+private fun QuickBypassParamsCard(
+    junkValue: String,
+    portValue: String,
+    sniValue: String,
+    enabled: Boolean,
+    onJunkClick: () -> Unit,
+    onQuickCycleJunk: () -> Unit,
+    onPortClick: () -> Unit,
+    onQuickRerollPort: () -> Unit,
+    onSniClick: () -> Unit,
+    onQuickRerollSni: () -> Unit
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(GlwarpTokens.CardRadius),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+        ),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Text(
+                text = "Параметры обхода",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 4.dp)
+            )
+
+            QuickBypassRow(
+                icon = Icons.Rounded.Tune,
+                label = "Мусор (Jc/Jmin/Jmax)",
+                value = junkValue,
+                enabled = enabled,
+                rerollContentDescription = "Сменить мусор",
+                onClick = onJunkClick,
+                onQuickReroll = onQuickCycleJunk
+            )
+
+            HorizontalDivider(
+                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
+                modifier = Modifier.padding(horizontal = 16.dp)
+            )
+
+            QuickBypassRow(
+                icon = Icons.Rounded.Router,
+                label = "Порт / эндпоинт",
+                value = portValue,
+                enabled = enabled,
+                rerollContentDescription = "Случайный порт",
+                onClick = onPortClick,
+                onQuickReroll = onQuickRerollPort
+            )
+
+            HorizontalDivider(
+                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
+                modifier = Modifier.padding(horizontal = 16.dp)
+            )
+
+            QuickBypassRow(
+                icon = Icons.Rounded.Language,
+                label = "SNI маскировка",
+                value = sniValue,
+                enabled = enabled,
+                rerollContentDescription = "Случайный SNI",
+                onClick = onSniClick,
+                onQuickReroll = onQuickRerollSni
+            )
+        }
     }
 }
 
-private fun formatBytes(bytes: Long): String {
-    if (bytes < 1024L) return "$bytes B"
-    val kb = bytes / 1024.0
-    if (kb < 1024.0) return String.format(Locale.US, "%.1f KB", kb)
-    val mb = kb / 1024.0
-    if (mb < 1024.0) return String.format(Locale.US, "%.1f MB", mb)
-    val gb = mb / 1024.0
-    return String.format(Locale.US, "%.2f GB", gb)
+@Composable
+private fun QuickBypassRow(
+    icon: ImageVector,
+    label: String,
+    value: String,
+    enabled: Boolean,
+    rerollContentDescription: String,
+    onClick: () -> Unit,
+    onQuickReroll: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(start = 16.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Surface(
+            modifier = Modifier.size(34.dp),
+            shape = RoundedCornerShape(10.dp),
+            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.75f)
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(1.dp)
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = value,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Medium,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+
+        IconButton(
+            onClick = onQuickReroll,
+            enabled = enabled
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Shuffle,
+                contentDescription = rerollContentDescription,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(20.dp)
+            )
+        }
+
+        Icon(
+            imageVector = Icons.Rounded.ChevronRight,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier
+                .padding(end = 6.dp)
+                .size(18.dp)
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+private fun QuickJunkBottomSheet(
+    selectedConfig: GeneratedConfig?,
+    settings: GeneratorSettings,
+    onApply: (JunkPreset, String, String, String) -> Unit,
+    onCycle: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val initialPreset = remember(selectedConfig?.content, settings.junkPreset) {
+        val jc = selectedConfig?.content?.let { extractConfigInt(it, "Jc") }
+        val jmin = selectedConfig?.content?.let { extractConfigInt(it, "Jmin") }
+        val jmax = selectedConfig?.content?.let { extractConfigInt(it, "Jmax") }
+        if (jc != null && jmin != null && jmax != null) {
+            JunkPreset.entries.firstOrNull {
+                it != JunkPreset.CUSTOM && it.jc == jc && it.jmin == jmin && it.jmax == jmax
+            } ?: JunkPreset.CUSTOM
+        } else {
+            settings.junkPreset
+        }
+    }
+    var chosenPreset by remember { mutableStateOf(initialPreset) }
+    var customJc by remember {
+        mutableStateOf(
+            selectedConfig?.content?.let { extractConfigInt(it, "Jc")?.toString() }
+                ?: settings.customJc
+        )
+    }
+    var customJmin by remember {
+        mutableStateOf(
+            selectedConfig?.content?.let { extractConfigInt(it, "Jmin")?.toString() }
+                ?: settings.customJmin
+        )
+    }
+    var customJmax by remember {
+        mutableStateOf(
+            selectedConfig?.content?.let { extractConfigInt(it, "Jmax")?.toString() }
+                ?: settings.customJmax
+        )
+    }
+
+    val previewSettings = settings.copy(
+        junkPreset = chosenPreset,
+        customJc = customJc,
+        customJmin = customJmin,
+        customJmax = customJmax
+    )
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .imePadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "Мусорные пакеты",
+                    style = MaterialTheme.typography.titleLarge
+                )
+                IconButton(onClick = onDismiss) {
+                    Icon(imageVector = Icons.Rounded.Close, contentDescription = "Закрыть")
+                }
+            }
+
+            Text(
+                text = "Выберите пресет или задайте Jc / Jmin / Jmax вручную. При активном VPN туннель переподключится сразу.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                JunkPreset.entries.forEach { preset ->
+                    FilterChip(
+                        selected = chosenPreset == preset,
+                        onClick = { chosenPreset = preset },
+                        label = { Text(preset.label) }
+                    )
+                }
+            }
+
+            AnimatedVisibility(visible = chosenPreset == JunkPreset.CUSTOM) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(
+                        value = customJc,
+                        onValueChange = { customJc = it.filter(Char::isDigit).take(3) },
+                        label = { Text("Jc") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.weight(1f)
+                    )
+                    OutlinedTextField(
+                        value = customJmin,
+                        onValueChange = { customJmin = it.filter(Char::isDigit).take(4) },
+                        label = { Text("Jmin") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.weight(1f)
+                    )
+                    OutlinedTextField(
+                        value = customJmax,
+                        onValueChange = { customJmax = it.filter(Char::isDigit).take(4) },
+                        label = { Text("Jmax") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+
+            AnimatedVisibility(visible = previewSettings.hasJunkMtuConflict) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.errorContainer
+                ) {
+                    Row(
+                        modifier = Modifier.padding(10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.WarningAmber,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = "Jmax (${previewSettings.effectiveJmax}) слишком велик для MTU ${previewSettings.resolvedMtu}.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer
+                        )
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                FilledTonalButton(
+                    onClick = onCycle,
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
+                    contentPadding = PaddingValues(vertical = 12.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Shuffle,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Следующий", maxLines = 1)
+                }
+                Button(
+                    onClick = { onApply(chosenPreset, customJc, customJmin, customJmax) },
+                    enabled = !previewSettings.hasJunkMtuConflict,
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
+                    contentPadding = PaddingValues(vertical = 12.dp)
+                ) {
+                    Text("Применить", maxLines = 1)
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+private fun QuickPortBottomSheet(
+    activeProvider: VpnProvider,
+    selectedConfig: GeneratedConfig?,
+    settings: GeneratorSettings,
+    onApply: (String) -> Unit,
+    onRandom: () -> Unit,
+    onOpenScanner: () -> Unit = {},
+    onDismiss: () -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val isProton = activeProvider == VpnProvider.PROTON_VPN
+    val isSelfHosted = activeProvider == VpnProvider.SELF_HOSTED
+    val currentEndpoint = remember(selectedConfig?.content) {
+        selectedConfig?.extractEndpoint().orEmpty()
+    }
+    val currentPort = remember(currentEndpoint, isProton, settings.protonPort) {
+        currentEndpoint.substringAfterLast(':', "").toIntOrNull()
+            ?: if (isProton) settings.protonPort else null
+    }
+    var inputText by remember {
+        mutableStateOf(
+            when {
+                isProton -> (currentPort ?: settings.protonPort).toString()
+                isSelfHosted -> currentEndpoint
+                else -> currentEndpoint.ifBlank { settings.customEndpoint }
+            }
+        )
+    }
+
+    val quickPorts = remember(activeProvider) {
+        when (activeProvider) {
+            VpnProvider.PROTON_VPN -> ProtonDefaults.PORTS
+            VpnProvider.SELF_HOSTED -> availableEndpointPorts(VpnProvider.SELF_HOSTED)
+            VpnProvider.CLOUDFLARE_WARP -> (ConfigGenerator.resilientLtePorts + listOf(2371, 4198)).distinct()
+        }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .imePadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = when (activeProvider) {
+                        VpnProvider.PROTON_VPN -> "Порт Proton VPN"
+                        VpnProvider.SELF_HOSTED -> "Порт своего сервера (VPS)"
+                        VpnProvider.CLOUDFLARE_WARP -> "Порт и эндпоинт WARP"
+                    },
+                    style = MaterialTheme.typography.titleLarge
+                )
+                IconButton(onClick = onDismiss) {
+                    Icon(imageVector = Icons.Rounded.Close, contentDescription = "Закрыть")
+                }
+            }
+
+            Text(
+                text = when (activeProvider) {
+                    VpnProvider.PROTON_VPN ->
+                        "Выберите UDP-порт сервера Proton или нажмите «Случайный», чтобы сменить локальный сокет и SNI."
+                    VpnProvider.SELF_HOSTED ->
+                        "Укажите UDP-порт или IP:порт своего VPS. Кнопка «Случайный» меняет локальный порт и SNI, не меняя IP:Port VPS."
+                    VpnProvider.CLOUDFLARE_WARP ->
+                        "Нажмите на порт, чтобы сменить его на текущем IP, введите свой IP:порт или выберите «Случайный»."
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                quickPorts.forEach { port ->
+                    val isSelected = currentPort == port || inputText.trim() == port.toString() ||
+                        inputText.trim().endsWith(":$port")
+                    FilterChip(
+                        selected = isSelected,
+                        onClick = { onApply(port.toString()) },
+                        label = { Text(port.toString()) }
+                    )
+                }
+            }
+
+            OutlinedTextField(
+                value = inputText,
+                onValueChange = { inputText = it },
+                label = {
+                    Text(if (isProton) "Порт (1–65535)" else "Порт или IP:порт")
+                },
+                placeholder = {
+                    Text(
+                        when (activeProvider) {
+                            VpnProvider.PROTON_VPN -> "51820"
+                            VpnProvider.SELF_HOSTED -> "443 или 203.0.113.10:443"
+                            VpnProvider.CLOUDFLARE_WARP -> "2408 или 162.159.192.1:2408"
+                        }
+                    )
+                },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = if (isProton) KeyboardType.Number else KeyboardType.Ascii
+                ),
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                FilledTonalButton(
+                    onClick = onRandom,
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
+                    contentPadding = PaddingValues(vertical = 12.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Shuffle,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Случайный", maxLines = 1)
+                }
+                Button(
+                    onClick = { onApply(inputText) },
+                    enabled = inputText.isNotBlank(),
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
+                    contentPadding = PaddingValues(vertical = 12.dp)
+                ) {
+                    Text("Применить", maxLines = 1)
+                }
+            }
+
+            if (activeProvider == VpnProvider.CLOUDFLARE_WARP) {
+                OutlinedButton(
+                    onClick = onOpenScanner,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
+                    contentPadding = PaddingValues(vertical = 11.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Radar,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Сканер WARP — найти быстрый IP:Port", maxLines = 1)
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+private fun QuickSniBottomSheet(
+    currentSni: String,
+    onApply: (String) -> Unit,
+    onRandom: () -> Unit,
+    onOpenScanner: () -> Unit = {},
+    onDismiss: () -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var domainInput by remember { mutableStateOf(currentSni) }
+    val popularSnis = remember {
+        ConfigGenerator.neutralRuDomains.take(12)
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .imePadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "SNI маскировка (I1)",
+                    style = MaterialTheme.typography.titleLarge
+                )
+                IconButton(onClick = onDismiss) {
+                    Icon(imageVector = Icons.Rounded.Close, contentDescription = "Закрыть")
+                }
+            }
+
+            Text(
+                text = "Выберите домен для маскировки QUIC-хендшейка (I1) или введите свой. При активном VPN туннель переподключится сразу.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                popularSnis.forEach { domain ->
+                    FilterChip(
+                        selected = domainInput.trim().equals(domain, ignoreCase = true),
+                        onClick = { onApply(domain) },
+                        label = { Text(domain) }
+                    )
+                }
+            }
+
+            OutlinedTextField(
+                value = domainInput,
+                onValueChange = { domainInput = it },
+                label = { Text("Свой домен SNI") },
+                placeholder = { Text("dnevnik.ru") },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                FilledTonalButton(
+                    onClick = onRandom,
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
+                    contentPadding = PaddingValues(vertical = 12.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Shuffle,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Случайный", maxLines = 1)
+                }
+                Button(
+                    onClick = { onApply(domainInput) },
+                    enabled = domainInput.isNotBlank(),
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
+                    contentPadding = PaddingValues(vertical = 12.dp)
+                ) {
+                    Text("Применить", maxLines = 1)
+                }
+            }
+        }
+    }
+}
+
+private fun extractConfigInt(content: String, key: String): Int? =
+    content.lineSequence()
+        .map { it.trim() }
+        .firstOrNull { line ->
+            line.startsWith(key, ignoreCase = true) && line.contains('=') &&
+                line.substringBefore('=').trim().equals(key, ignoreCase = true)
+        }
+        ?.substringAfter('=')
+        ?.trim()
+        ?.toIntOrNull()
+
+private fun extractJunkSummary(config: GeneratedConfig?, settings: GeneratorSettings): String {
+    val content = config?.content
+    if (content != null) {
+        val jc = extractConfigInt(content, "Jc")
+        val jmin = extractConfigInt(content, "Jmin")
+        val jmax = extractConfigInt(content, "Jmax")
+        if (jc != null && jmin != null && jmax != null) {
+            val matched = JunkPreset.entries.firstOrNull {
+                it != JunkPreset.CUSTOM && it.jc == jc && it.jmin == jmin && it.jmax == jmax
+            }
+            return matched?.label ?: "$jc/$jmin/$jmax"
+        }
+    }
+    return if (settings.junkPreset == JunkPreset.CUSTOM) {
+        "Свой (${settings.effectiveJc}/${settings.effectiveJmin}/${settings.effectiveJmax})"
+    } else {
+        settings.junkPreset.label
+    }
+}
+
+private fun extractPortSummary(
+    config: GeneratedConfig?,
+    provider: VpnProvider,
+    settings: GeneratorSettings
+): String {
+    val endpoint = config?.extractEndpoint()?.takeIf { it.isNotBlank() }
+    if (provider == VpnProvider.PROTON_VPN) {
+        val remotePort = endpoint?.substringAfterLast(':', "")?.toIntOrNull() ?: settings.protonPort
+        val localPort = config?.content?.let { AwgConfigSanitizer.extractListenPort(it) }
+        return if (localPort != null) {
+            "Порт $remotePort · лок. $localPort"
+        } else {
+            "Порт $remotePort"
+        }
+    }
+    if (provider == VpnProvider.SELF_HOSTED) {
+        val localPort = config?.content?.let { AwgConfigSanitizer.extractListenPort(it) }
+        return when {
+            endpoint != null && localPort != null -> "$endpoint · лок. $localPort"
+            endpoint != null -> endpoint
+            else -> "Не настроен"
+        }
+    }
+    return endpoint ?: settings.customEndpoint.trim().takeIf { it.isNotBlank() } ?: "Авто"
 }

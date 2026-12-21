@@ -27,27 +27,238 @@ object AwgConfigSanitizer {
         "disablecookies"
     )
 
+    private val PROTON_FORBIDDEN_INTERFACE_KEYS = setOf(
+        "headerprotectionkey",
+        "randomtrailers",
+        "disablecookies"
+    )
+
+    private val PROTON_ZERO_S_KEYS = setOf("s1", "s2", "s3", "s4")
+
+    private val PROTON_DEFAULT_H_VALUES = mapOf(
+        "h1" to ("H1" to "1"),
+        "h2" to ("H2" to "2"),
+        "h3" to ("H3" to "3"),
+        "h4" to ("H4" to "4")
+    )
+
+    private val AWG3_ENHANCED_ONLY_KEYS = setOf(
+        "rekeytimeout",
+        "rejectaftertime",
+        "maxhandshakeattempts"
+    )
+
     fun sanitizeForAwg2Backend(rawConfig: String): SanitizeResult {
         // Native :tunnel module supports full AmneziaWG 3.1 parameters directly.
         return SanitizeResult(sanitizedConfig = rawConfig, strippedAwg3Keys = false)
     }
 
     /**
-     * Prepares a profile for the built-in tunnel: keeps all AmneziaWG/AWG 3.1 parameters,
-     * obfuscation keys, I1-SNI and MTU intact for every provider (including Proton), and only
-     * applies the user's app split-tunneling choice.
+     * Forces WireGuard-compatible framing for Proton VPN servers:
+     * - removes `HeaderProtectionKey`, `RandomTrailers`, `DisableCookies`;
+     * - normalizes `H1`..`H4` to WireGuard defaults (`1`..`4`);
+     * - normalizes `S1`..`S4` to `0`;
+     * - preserves client-side junk/CPS (`Jc`/`Jmin`/`Jmax`, `I1`..`I5`) and safe padding/timers.
      */
-    @Suppress("UNUSED_PARAMETER")
+    fun sanitizeForProton(rawConfig: String): SanitizeResult {
+        val lineSeparator = if (rawConfig.contains("\r\n")) "\r\n" else "\n"
+        val lines = rawConfig.split("\n").map { it.removeSuffix("\r") }
+        val result = ArrayList<String>(lines.size)
+        var inInterface = false
+        var strippedOrNormalized = false
+
+        for (line in lines) {
+            val trimmed = line.trim()
+            if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+                inInterface = trimmed.equals("[Interface]", ignoreCase = true)
+                result.add(line)
+                continue
+            }
+            if (inInterface &&
+                trimmed.isNotEmpty() &&
+                !trimmed.startsWith("#") &&
+                !trimmed.startsWith(";")
+            ) {
+                val eqIndex = trimmed.indexOf('=')
+                if (eqIndex > 0) {
+                    val keyLower = trimmed.substring(0, eqIndex).trim().lowercase()
+                    val value = trimmed.substring(eqIndex + 1).trim()
+                    if (keyLower in PROTON_FORBIDDEN_INTERFACE_KEYS) {
+                        strippedOrNormalized = true
+                        continue
+                    }
+                    if (keyLower in PROTON_ZERO_S_KEYS) {
+                        if (value != "0") {
+                            strippedOrNormalized = true
+                            result.add("${keyLower.uppercase()} = 0")
+                        } else {
+                            result.add(line)
+                        }
+                        continue
+                    }
+                    val defaultH = PROTON_DEFAULT_H_VALUES[keyLower]
+                    if (defaultH != null) {
+                        if (value != defaultH.second) {
+                            strippedOrNormalized = true
+                            result.add("${defaultH.first} = ${defaultH.second}")
+                        } else {
+                            result.add(line)
+                        }
+                        continue
+                    }
+                }
+            }
+            result.add(line)
+        }
+        return SanitizeResult(
+            sanitizedConfig = result.joinToString(lineSeparator),
+            strippedAwg3Keys = strippedOrNormalized
+        )
+    }
+
+    /**
+     * Downgrades a WARP config one step along `Enhanced 3.1 -> Standard 3.1 -> AWG 2.0`.
+     * Returns the updated config and a Russian label describing the target level, or `null` when
+     * the config is already at AWG 2.0.
+     */
+    fun downgradeAwg3Preset(rawConfig: String): Pair<String, String?> {
+        val lineSeparator = if (rawConfig.contains("\r\n")) "\r\n" else "\n"
+        val lines = rawConfig.split("\n").map { it.removeSuffix("\r") }
+        var isEnhanced = false
+        var hasAnyAwg3 = false
+        var inInterface = false
+        for (line in lines) {
+            val trimmed = line.trim()
+            if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+                inInterface = trimmed.equals("[Interface]", ignoreCase = true)
+                continue
+            }
+            if (!inInterface || trimmed.isEmpty() || trimmed.startsWith("#") || trimmed.startsWith(";")) {
+                continue
+            }
+            val eqIndex = trimmed.indexOf('=')
+            if (eqIndex <= 0) continue
+            val key = trimmed.substring(0, eqIndex).trim().lowercase()
+            val value = trimmed.substring(eqIndex + 1).trim()
+            if (key in AWG3_INTERFACE_KEYS && value.isNotEmpty()) {
+                hasAnyAwg3 = true
+            }
+            if (key in AWG3_ENHANCED_ONLY_KEYS ||
+                (key == "contentpaddingaddition" && value == "27-97") ||
+                (key == "rekeyaftertime" && value == "95-130")
+            ) {
+                isEnhanced = true
+            }
+        }
+        if (!hasAnyAwg3) return rawConfig to null
+
+        val result = ArrayList<String>(lines.size)
+        inInterface = false
+        if (isEnhanced) {
+            for (line in lines) {
+                val trimmed = line.trim()
+                if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+                    inInterface = trimmed.equals("[Interface]", ignoreCase = true)
+                    result.add(line)
+                    continue
+                }
+                if (inInterface && trimmed.isNotEmpty() && !trimmed.startsWith("#") && !trimmed.startsWith(";")) {
+                    val eqIndex = trimmed.indexOf('=')
+                    if (eqIndex > 0) {
+                        when (trimmed.substring(0, eqIndex).trim().lowercase()) {
+                            in AWG3_ENHANCED_ONLY_KEYS,
+                            in PROTON_FORBIDDEN_INTERFACE_KEYS -> continue
+                            "contentpaddingaddition" -> {
+                                result.add("ContentPaddingAddition = 16-64")
+                                continue
+                            }
+                            "rekeyaftertime" -> {
+                                result.add("RekeyAfterTime = 110-140")
+                                continue
+                            }
+                            "keepalivetimeout" -> {
+                                result.add("KeepaliveTimeout = 8-14")
+                                continue
+                            }
+                        }
+                    }
+                }
+                result.add(line)
+            }
+            return result.joinToString(lineSeparator) to "Стандарт 3.1"
+        }
+
+        // Standard/Custom 3.1 -> AWG 2.0 (strip all AWG 3.1 keys)
+        for (line in lines) {
+            val trimmed = line.trim()
+            if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+                inInterface = trimmed.equals("[Interface]", ignoreCase = true)
+                result.add(line)
+                continue
+            }
+            if (inInterface && trimmed.isNotEmpty() && !trimmed.startsWith("#") && !trimmed.startsWith(";")) {
+                val eqIndex = trimmed.indexOf('=')
+                if (eqIndex > 0 && trimmed.substring(0, eqIndex).trim().lowercase() in AWG3_INTERFACE_KEYS) {
+                    continue
+                }
+            }
+            result.add(line)
+        }
+        return result.joinToString(lineSeparator) to "AWG 2.0"
+    }
+
+    /**
+     * Prepares a profile for the built-in tunnel: for Proton VPN enforces WireGuard-compatible
+     * framing via [sanitizeForProton], for WARP and self-hosted servers preserves all AWG 3.1
+     * parameters intact, and applies the user's app split-tunneling choice.
+     */
     fun prepareTunnelConfigForProvider(
         rawConfig: String,
         provider: VpnProvider,
         appSplitMode: AppSplitMode,
         packages: Set<String>
     ): SanitizeResult {
+        val baseResult = when (provider) {
+            VpnProvider.PROTON_VPN -> sanitizeForProton(rawConfig)
+            VpnProvider.CLOUDFLARE_WARP,
+            VpnProvider.SELF_HOSTED -> SanitizeResult(sanitizedConfig = rawConfig, strippedAwg3Keys = false)
+        }
         return SanitizeResult(
-            sanitizedConfig = applyAppSplitTunneling(rawConfig, appSplitMode, packages),
-            strippedAwg3Keys = false
+            sanitizedConfig = applyAppSplitTunneling(baseResult.sanitizedConfig, appSplitMode, packages),
+            strippedAwg3Keys = baseResult.strippedAwg3Keys
         )
+    }
+
+    /**
+     * Returns `true` when `[Interface]` contains AmneziaWG server-side framing/protection keys
+     * that neither Cloudflare WARP nor Proton VPN support: non-empty `HeaderProtectionKey`,
+     * enabled `RandomTrailers`, non-zero `S1..S4`, or non-default `H1..H4` (`!= 1..4`).
+     */
+    fun hasServerSideAwgKeys(rawConfig: String): Boolean {
+        val enabledFlags = setOf("1", "on", "true", "yes", "t")
+        val defaultHValues = mapOf("h1" to "1", "h2" to "2", "h3" to "3", "h4" to "4")
+        var inInterfaceSection = false
+        for (rawLine in rawConfig.lineSequence()) {
+            val trimmed = rawLine.trim()
+            if (trimmed.isEmpty() || trimmed.startsWith("#") || trimmed.startsWith(";")) continue
+            if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+                inInterfaceSection = trimmed.equals("[Interface]", ignoreCase = true)
+                continue
+            }
+            if (!inInterfaceSection) continue
+            val eqIndex = trimmed.indexOf('=')
+            if (eqIndex <= 0) continue
+            val key = trimmed.substring(0, eqIndex).trim().lowercase()
+            val value = trimmed.substring(eqIndex + 1).trim()
+            if (value.isEmpty()) continue
+            when {
+                key == "headerprotectionkey" -> return true
+                key == "randomtrailers" && value.lowercase() in enabledFlags -> return true
+                key in PROTON_ZERO_S_KEYS && value.toIntOrNull()?.let { it != 0 } == true -> return true
+                key in defaultHValues && value != defaultHValues[key] -> return true
+            }
+        }
+        return false
     }
 
     fun hasAwg3Parameters(rawConfig: String): Boolean {
@@ -154,6 +365,42 @@ object AwgConfigSanitizer {
         return ""
     }
 
+    /**
+     * Rewrites the remote `Endpoint` line while preserving all other sections, AWG 3.1/junk
+     * parameters, MTU, split-tunneling lines, and line endings.
+     */
+    fun replaceEndpoint(rawConfig: String, newEndpoint: String): String {
+        val clean = newEndpoint.trim()
+        if (clean.isEmpty()) return rawConfig
+        val lineSeparator = if (rawConfig.contains("\r\n")) "\r\n" else "\n"
+        val lines = rawConfig.split("\n").map { it.removeSuffix("\r") }.toMutableList()
+        var replaced = false
+        var peerHeaderIndex = -1
+        for (index in lines.indices) {
+            val trimmed = lines[index].trim()
+            if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+                if (trimmed.equals("[Peer]", ignoreCase = true) && peerHeaderIndex < 0) {
+                    peerHeaderIndex = index
+                }
+                continue
+            }
+            if (replaced || trimmed.isEmpty() || trimmed.startsWith("#") || trimmed.startsWith(";")) {
+                continue
+            }
+            val eqIndex = trimmed.indexOf('=')
+            if (eqIndex <= 0) continue
+            if (trimmed.substring(0, eqIndex).trim().equals("Endpoint", ignoreCase = true)) {
+                lines[index] = "Endpoint = $clean"
+                replaced = true
+            }
+        }
+        if (!replaced) {
+            val insertAt = if (peerHeaderIndex >= 0) peerHeaderIndex + 1 else lines.size
+            lines.add(insertAt, "Endpoint = $clean")
+        }
+        return lines.joinToString(lineSeparator)
+    }
+
     fun extractEndpointPort(rawConfig: String): Int? {
         val ep = extractEndpoint(rawConfig)
         if (ep.isBlank()) return null
@@ -212,6 +459,69 @@ object AwgConfigSanitizer {
             }
         }
         return updated.joinToString(lineSeparator)
+    }
+
+    /**
+     * Replaces the first `I1 = ...` line in `[Interface]` (case-insensitive) with [newI1Line],
+     * or inserts [newI1Line] inside `[Interface]` (before the next section or at the end of
+     * `[Interface]`) when no `I1` line is present.
+     */
+    fun replaceOrAddI1Line(rawConfig: String, newI1Line: String): String {
+        val lineSeparator = if (rawConfig.contains("\r\n")) "\r\n" else "\n"
+        val lines = rawConfig.split("\n").map { it.removeSuffix("\r") }.toMutableList()
+        var inInterface = false
+        var interfaceEndIndex = -1
+        for (i in lines.indices) {
+            val trimmed = lines[i].trim()
+            if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+                if (inInterface && interfaceEndIndex < 0) {
+                    interfaceEndIndex = i
+                }
+                inInterface = trimmed.equals("[Interface]", ignoreCase = true)
+            } else if (inInterface && trimmed.isNotEmpty() && !trimmed.startsWith("#") && !trimmed.startsWith(";")) {
+                val eqIndex = trimmed.indexOf('=')
+                if (eqIndex > 0 && trimmed.substring(0, eqIndex).trim().equals("I1", ignoreCase = true)) {
+                    lines[i] = newI1Line
+                    return lines.joinToString(lineSeparator)
+                }
+            }
+        }
+        var insertAt = if (interfaceEndIndex >= 0) interfaceEndIndex else lines.size
+        while (insertAt > 0 && lines[insertAt - 1].isBlank()) {
+            insertAt--
+        }
+        lines.add(insertAt, newI1Line)
+        return lines.joinToString(lineSeparator)
+    }
+
+    /**
+     * Removes `I2..I5` lines from `[Interface]` (case-insensitive) while keeping `I1`, comments,
+     * and `[Peer]` intact so switching to STUN/DNS masks does not leave stale combo packets behind.
+     */
+    fun removeExtraIPackets(rawConfig: String): String {
+        val extraKeys = setOf("i2", "i3", "i4", "i5")
+        val lineSeparator = if (rawConfig.contains("\r\n")) "\r\n" else "\n"
+        val lines = rawConfig.split("\n").map { it.removeSuffix("\r") }
+        var inInterface = false
+        var changed = false
+        val filtered = lines.filter { line ->
+            val trimmed = line.trim()
+            if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+                inInterface = trimmed.equals("[Interface]", ignoreCase = true)
+                true
+            } else if (inInterface && trimmed.isNotEmpty() && !trimmed.startsWith("#") && !trimmed.startsWith(";")) {
+                val eqIndex = trimmed.indexOf('=')
+                if (eqIndex > 0 && trimmed.substring(0, eqIndex).trim().lowercase() in extraKeys) {
+                    changed = true
+                    false
+                } else {
+                    true
+                }
+            } else {
+                true
+            }
+        }
+        return if (changed) filtered.joinToString(lineSeparator) else rawConfig
     }
 
     fun extractListenPort(rawConfig: String): Int? {
@@ -354,5 +664,32 @@ object AwgConfigSanitizer {
             }
         }
         return if (replaced) updated.joinToString(lineSeparator) else rawConfig
+    }
+
+    fun replaceDns(rawConfig: String, newDns: String): String {
+        val cleanDns = newDns.trim()
+        if (cleanDns.isEmpty()) return rawConfig
+        val lineSeparator = if (rawConfig.contains("\r\n")) "\r\n" else "\n"
+        val lines = rawConfig.split("\n").map { it.removeSuffix("\r") }.toMutableList()
+        var inInterface = false
+        var interfaceEndIndex = -1
+        for (i in lines.indices) {
+            val trimmed = lines[i].trim()
+            if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+                if (inInterface && interfaceEndIndex < 0) {
+                    interfaceEndIndex = i
+                }
+                inInterface = trimmed.equals("[Interface]", ignoreCase = true)
+            } else if (inInterface && trimmed.isNotEmpty() && !trimmed.startsWith("#") && !trimmed.startsWith(";")) {
+                val eqIndex = trimmed.indexOf('=')
+                if (eqIndex > 0 && trimmed.substring(0, eqIndex).trim().equals("DNS", ignoreCase = true)) {
+                    lines[i] = "DNS = $cleanDns"
+                    return lines.joinToString(lineSeparator)
+                }
+            }
+        }
+        val insertAt = if (interfaceEndIndex >= 0) interfaceEndIndex else lines.size
+        lines.add(insertAt, "DNS = $cleanDns")
+        return lines.joinToString(lineSeparator)
     }
 }

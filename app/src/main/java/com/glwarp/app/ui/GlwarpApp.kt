@@ -2,22 +2,18 @@ package com.glwarp.app.ui
 
 import android.content.Intent
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Favorite
-import androidx.compose.material.icons.rounded.FolderOpen
-import androidx.compose.material.icons.rounded.NetworkCheck
+import androidx.compose.material.icons.rounded.FavoriteBorder
+import androidx.compose.material.icons.rounded.HealthAndSafety
 import androidx.compose.material.icons.rounded.PowerSettingsNew
+import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Tune
-import androidx.compose.material.icons.rounded.WarningAmber
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -31,7 +27,6 @@ import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -41,36 +36,37 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
-import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.unit.dp
+import com.glwarp.app.BuildConfig
 import com.glwarp.app.model.AppRoute
 import com.glwarp.app.model.GeneratedConfig
 import com.glwarp.app.model.VpnConnectionState
+import com.glwarp.app.model.VpnProvider
 import com.glwarp.app.ui.components.ConfigResultSheet
-import com.glwarp.app.ui.components.GlwarpHelpTopics
 import com.glwarp.app.ui.components.HelpBottomSheet
-import com.glwarp.app.ui.components.HelpIconButton
 import com.glwarp.app.ui.components.HelpTopic
 import com.glwarp.app.ui.components.ImportConfigSheet
 import com.glwarp.app.ui.components.ProjectsBottomSheet
+import com.glwarp.app.ui.components.TopBarLogPill
+import com.glwarp.app.ui.components.VpnLogBottomSheet
 import com.glwarp.app.ui.screens.AppSplitTunnelScreen
 import com.glwarp.app.ui.screens.ConnectScreen
 import com.glwarp.app.ui.screens.DiagnosticsScreen
-import com.glwarp.app.ui.screens.GeneratorScreen
-import com.glwarp.app.ui.screens.HistoryScreen
+import com.glwarp.app.ui.screens.LocationsScreen
 import com.glwarp.app.ui.screens.SettingsScreen
 import com.glwarp.app.ui.screens.SettingsTunerScreen
+import com.glwarp.app.ui.screens.VpsDeployScreen
+import com.glwarp.app.ui.screens.WarpScannerScreen
+import com.glwarp.app.model.extractEndpoint
+import com.glwarp.app.model.v2LocationCardTitle
 import com.glwarp.app.viewmodel.GlwarpUiState
 import com.glwarp.app.viewmodel.GlwarpViewModel
 import com.glwarp.app.viewmodel.UiEvent
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
-
-private const val WARP_BOT_URL = "https://t.me/warp_generator_bot?start=user_cabinet"
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -83,6 +79,7 @@ fun GlwarpApp(
     onSaveConfig: (GeneratedConfig) -> Unit,
     onShareConfig: (GeneratedConfig) -> Unit,
     onRequestVpnPermission: (Intent) -> Unit,
+    onRequestInstallPermission: (Intent) -> Unit = {},
     onEnsureNotificationPermission: () -> Unit,
     onPickConfigFile: () -> Unit
 ) {
@@ -96,12 +93,19 @@ fun GlwarpApp(
     var activeHelpTopic by remember { mutableStateOf<HelpTopic?>(null) }
     var showImportSheet by remember { mutableStateOf(false) }
     var showProjectsSheet by remember { mutableStateOf(false) }
+    var showDiagnosticsSheet by remember { mutableStateOf(false) }
+    var showLogSheet by remember { mutableStateOf(false) }
 
     val diagnosticReport by viewModel.diagnosticReport.collectAsState()
     val installedApps by viewModel.installedApps.collectAsState()
     val isLoadingApps by viewModel.isLoadingApps.collectAsState()
     val autoPortPickerState by viewModel.autoPortPickerState.collectAsState()
     val tunerState by viewModel.tunerState.collectAsState()
+    val warpScannerState by viewModel.warpScannerState.collectAsState()
+    val vpsDeployState by viewModel.vpsDeployState.collectAsState()
+    val configHealth by viewModel.configHealth.collectAsState()
+    val updateCheckState by viewModel.updateCheckState.collectAsState()
+    val updateInstallState by viewModel.updateInstallState.collectAsState()
 
     LaunchedEffect(uiState.activeResult == null) {
         if (uiState.activeResult == null) {
@@ -140,6 +144,10 @@ fun GlwarpApp(
 
                 is UiEvent.RequestVpnPermission -> {
                     onRequestVpnPermission(event.intent)
+                }
+
+                is UiEvent.RequestInstallPermission -> {
+                    onRequestInstallPermission(event.intent)
                 }
             }
         }
@@ -218,12 +226,22 @@ fun GlwarpApp(
     val isVpnConnected = uiState.vpnStatus.state == VpnConnectionState.CONNECTED
     val isVpnTransitioning = uiState.vpnStatus.state == VpnConnectionState.CONNECTING ||
         uiState.vpnStatus.state == VpnConnectionState.DISCONNECTING
+    val isRootBottomTab = uiState.currentRoute == AppRoute.CONNECT ||
+        uiState.currentRoute == AppRoute.CONFIGS ||
+        uiState.currentRoute == AppRoute.SETTINGS
+
+    val isDarkSurface = MaterialTheme.colorScheme.surface.luminance() < 0.5f
+    val connectedHeartRed = if (isDarkSurface) Color(0xFFFF6B81) else Color(0xFFE53935)
+    val heartTint by animateColorAsState(
+        targetValue = if (isVpnConnected) connectedHeartRed else MaterialTheme.colorScheme.onSurfaceVariant,
+        label = "topBarHeartTint"
+    )
 
     Scaffold(
         topBar = {
             CenterAlignedTopAppBar(
                 navigationIcon = {
-                    if (uiState.canNavigateBack) {
+                    if (uiState.canNavigateBack && !isRootBottomTab) {
                         IconButton(onClick = viewModel::onNavigateBack) {
                             Icon(
                                 imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
@@ -231,11 +249,13 @@ fun GlwarpApp(
                             )
                         }
                     } else if (uiState.currentRoute == AppRoute.CONNECT) {
-                        val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
-                        val heartTint = if (isDark) Color(0xFFFF6B81) else Color(0xFFE53935)
                         IconButton(onClick = { showProjectsSheet = true }) {
                             Icon(
-                                imageVector = Icons.Rounded.Favorite,
+                                imageVector = if (isVpnConnected) {
+                                    Icons.Rounded.Favorite
+                                } else {
+                                    Icons.Rounded.FavoriteBorder
+                                },
                                 contentDescription = "Наши проекты",
                                 tint = heartTint
                             )
@@ -243,74 +263,37 @@ fun GlwarpApp(
                     }
                 },
                 title = {
-                    when (uiState.currentRoute) {
-                        AppRoute.CONNECT -> {
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                Text(
-                                    text = "GLWARP",
-                                    style = MaterialTheme.typography.titleLarge
-                                )
-                                Text(
-                                    text = "AmneziaWG VPN",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
+                    if (uiState.currentRoute == AppRoute.CONNECT) {
+                        TopBarLogPill(
+                            vpnLogsFlow = viewModel.vpnLogs,
+                            onClick = { showLogSheet = true }
+                        )
+                    } else {
+                        val titleText = when (uiState.currentRoute) {
+                            AppRoute.CONNECT -> "GLWARP"
+                            AppRoute.CONFIGS, AppRoute.GENERATOR -> "Локации"
+                            AppRoute.SETTINGS -> "Настройки"
+                            AppRoute.DIAGNOSTICS -> "Диагностика"
+                            AppRoute.APP_SPLIT_TUNNEL -> "Приложения для VPN"
+                            AppRoute.SETTINGS_TUNER -> "Подбор настроек"
+                            AppRoute.WARP_SCANNER -> "Сканер WARP"
+                            AppRoute.VPS_DEPLOY -> "Свой сервер (VPS)"
                         }
-
-                        AppRoute.CONFIGS -> Text(
-                            text = "Конфиги",
-                            style = MaterialTheme.typography.titleLarge
-                        )
-
-                        AppRoute.GENERATOR -> Text(
-                            text = "Создать конфиг",
-                            style = MaterialTheme.typography.titleLarge
-                        )
-
-                        AppRoute.SETTINGS -> Text(
-                            text = "Настройки",
-                            style = MaterialTheme.typography.titleLarge
-                        )
-
-                        AppRoute.DIAGNOSTICS -> Text(
-                            text = "Диагностика",
-                            style = MaterialTheme.typography.titleLarge
-                        )
-
-                        AppRoute.APP_SPLIT_TUNNEL -> Text(
-                            text = "Приложения для VPN",
-                            style = MaterialTheme.typography.titleLarge
-                        )
-
-                        AppRoute.SETTINGS_TUNER -> Text(
-                            text = "Подбор настроек",
+                        Text(
+                            text = titleText,
                             style = MaterialTheme.typography.titleLarge
                         )
                     }
                 },
                 actions = {
                     if (uiState.currentRoute == AppRoute.CONNECT) {
-                        IconButton(onClick = { viewModel.navigateTo(AppRoute.DIAGNOSTICS) }) {
+                        IconButton(onClick = { showDiagnosticsSheet = true }) {
                             Icon(
-                                imageVector = Icons.Rounded.NetworkCheck,
+                                imageVector = Icons.Rounded.HealthAndSafety,
                                 contentDescription = "Диагностика"
                             )
                         }
                     }
-                    val overviewTopic = when (uiState.currentRoute) {
-                        AppRoute.CONNECT -> GlwarpHelpTopics.connectOverview
-                        AppRoute.CONFIGS -> GlwarpHelpTopics.configsOverview
-                        AppRoute.GENERATOR -> GlwarpHelpTopics.generatorOverview
-                        AppRoute.SETTINGS -> GlwarpHelpTopics.settingsOverview
-                        AppRoute.DIAGNOSTICS -> GlwarpHelpTopics.diagnosticsOverview
-                        AppRoute.APP_SPLIT_TUNNEL -> GlwarpHelpTopics.appSplitTunnelHelp
-                        AppRoute.SETTINGS_TUNER -> GlwarpHelpTopics.settingsTunerOverview
-                    }
-                    HelpIconButton(
-                        onClick = { activeHelpTopic = overviewTopic },
-                        contentDescription = "Справка по экрану"
-                    )
                 },
                 colors = TopAppBarDefaults.centerAlignedTopAppBarColors(
                     containerColor = MaterialTheme.colorScheme.surface
@@ -335,11 +318,11 @@ fun GlwarpApp(
                     onClick = { viewModel.onSelectBottomTab(AppRoute.CONFIGS) },
                     icon = {
                         Icon(
-                            imageVector = Icons.Rounded.FolderOpen,
+                            imageVector = Icons.Rounded.Public,
                             contentDescription = null
                         )
                     },
-                    label = { Text("Конфиги") }
+                    label = { Text("Локации") }
                 )
                 NavigationBarItem(
                     selected = uiState.activeBottomTab == AppRoute.SETTINGS,
@@ -381,128 +364,143 @@ fun GlwarpApp(
                 vpnStatus = uiState.vpnStatus,
                 trafficStatsFlow = viewModel.vpnTrafficStats,
                 selectedConfig = selectedAwgConfig,
-                history = uiState.history,
+                defaultProtonLabel = remember(uiState.history) {
+                    uiState.history.firstOrNull {
+                        it.provider == VpnProvider.PROTON_VPN && it.target.supportsBuiltInVpn
+                    }?.v2LocationCardTitle()
+                },
+                defaultSelfHostedLabel = remember(uiState.history) {
+                    uiState.history.firstOrNull {
+                        it.provider == VpnProvider.SELF_HOSTED && it.target.supportsBuiltInVpn
+                    }?.v2LocationCardTitle()
+                },
                 settings = uiState.settings,
+                diagnosticReport = diagnosticReport,
                 autoPortPickerState = autoPortPickerState,
+                showDiagnosticsSheet = showDiagnosticsSheet,
+                onShowDiagnosticsSheetChange = { showDiagnosticsSheet = it },
                 onToggleConnect = handleToggleQuickConnect,
-                onSelectConfig = viewModel::onSelectConfig,
-                onConnectConfig = handleConnectConfig,
-                onRerollEndpoint = handleRerollEndpoint,
-                onRerollSni = handleRerollSni,
+                onSelectWarpProvider = {
+                    onEnsureNotificationPermission()
+                    viewModel.onSelectWarpProvider()
+                },
+                onSelectProtonProvider = {
+                    onEnsureNotificationPermission()
+                    viewModel.onSelectProtonProvider()
+                },
+                onSelectSelfHostedProvider = {
+                    onEnsureNotificationPermission()
+                    viewModel.onSelectSelfHostedProvider()
+                },
+                onOpenVpsDeploy = viewModel::onOpenVpsDeploy,
+                onImportProfile = { showImportSheet = true },
+                onRunDiagnostics = viewModel::onRunDiagnostics,
+                onStartAutoRecovery = handleAutoPickPort,
+                onCancelAutoRecovery = viewModel::onCancelAutoPortPicker,
+                onOpenFullDiagnostics = { viewModel.navigateTo(AppRoute.DIAGNOSTICS) },
+                onOpenWarpScanner = viewModel::onOpenWarpScanner,
+                onApplyQuickJunk = { preset, jc, jmin, jmax ->
+                    onEnsureNotificationPermission()
+                    viewModel.onApplyQuickJunk(preset, jc, jmin, jmax)
+                },
                 onCycleJunk = handleCycleJunk,
-                onAutoPickPort = handleAutoPickPort,
-                onCancelAutoPickPort = viewModel::onCancelAutoPortPicker,
-                onOpenMyConfigs = { viewModel.navigateTo(AppRoute.CONFIGS) },
-                onOpenGenerator = { viewModel.navigateTo(AppRoute.GENERATOR) },
-                onOpenSettings = { viewModel.navigateTo(AppRoute.SETTINGS) },
-                onOpenAppSplitTunnel = { viewModel.navigateTo(AppRoute.APP_SPLIT_TUNNEL) },
-                onOpenDiagnostics = { viewModel.navigateTo(AppRoute.DIAGNOSTICS) },
-                onOpenSettingsTuner = { viewModel.navigateTo(AppRoute.SETTINGS_TUNER) },
-                onShowHelp = { activeHelpTopic = it },
-                configHealth = viewModel.configHealth.collectAsState().value,
-                healthProgress = viewModel.configHealthProgress.collectAsState().value,
-                onCheckConfigHealth = viewModel::onCheckConfigHealth,
-                onCheckAllConfigsHealth = viewModel::onCheckAllConfigsHealth,
-                onCancelConfigHealthChecks = viewModel::onCancelConfigHealthChecks,
-                onRetryOriginalConfig = viewModel::onRetryOriginalConfig,
-                onDismissFallbackNotice = viewModel::onDismissFallbackNotice,
-                onOpenSettingsFor = viewModel::onOpenSettingsFor,
-                onCopyText = { text -> onCopyText("Скопировано", text, "Скопировано") },
-                onJunkPresetSelected = viewModel::onJunkPresetSelected,
-                onDnsSelected = viewModel::onDnsSelected,
-                onSelectPort = viewModel::onPortSelectedAndReconnect,
+                onApplyQuickPort = { input ->
+                    onEnsureNotificationPermission()
+                    viewModel.onApplyQuickPort(input)
+                },
+                onRerollEndpoint = handleRerollEndpoint,
+                onApplyQuickSni = { domain ->
+                    onEnsureNotificationPermission()
+                    viewModel.onApplyQuickSni(domain)
+                },
+                onRerollSni = handleRerollSni,
                 modifier = contentModifier
             )
 
-            AppRoute.CONFIGS -> HistoryScreen(
-                history = uiState.history,
-                activeConfigId = uiState.vpnStatus.activeConfig?.id,
-                selectedConfigId = uiState.settings.selectedConfigId,
-                vpnStatus = uiState.vpnStatus,
-                hasCachedKeys = uiState.hasCachedKeys,
-                cachedKeySource = uiState.cachedKeySource,
-                isVpnConnected = isVpnConnected,
-                isVpnTransitioning = isVpnTransitioning,
-                onCreateConfig = { viewModel.navigateTo(AppRoute.GENERATOR) },
-                onImportConfigClick = { showImportSheet = true },
-                onRefreshKeys = viewModel::onRefreshKeys,
-                onOpenItem = viewModel::onOpenHistoryItem,
-                onConnectClick = handleConnectConfig,
-                onShareItem = onShareConfig,
-                onCopyItem = onCopyConfig,
-                onDeleteItem = viewModel::onDeleteHistoryItem,
-                onClearAll = viewModel::onClearHistory,
-                onShowHelp = { activeHelpTopic = it },
-                configHealth = viewModel.configHealth.collectAsState().value,
-                healthProgress = viewModel.configHealthProgress.collectAsState().value,
-                onCheckConfigHealth = viewModel::onCheckConfigHealth,
-                onCheckAllConfigsHealth = viewModel::onCheckAllConfigsHealth,
-                onCancelConfigHealthChecks = viewModel::onCancelConfigHealthChecks,
-                modifier = contentModifier
-            )
-
-            AppRoute.GENERATOR -> GeneratorScreen(
+            AppRoute.CONFIGS, AppRoute.GENERATOR -> LocationsScreen(
                 settings = uiState.settings,
+                history = uiState.history,
+                vpnStatus = uiState.vpnStatus,
                 loadingTarget = uiState.loadingTarget,
                 generationStatusText = uiState.generationStatusText,
-                hasCachedKeys = uiState.hasCachedKeys,
-                cachedKeySource = uiState.cachedKeySource,
-                onGenerateClick = viewModel::onGenerateClick,
-                onRefreshKeys = viewModel::onRefreshKeys,
-                onOpenSettingsFor = viewModel::onOpenSettingsFor,
-                onShowHelp = { activeHelpTopic = it },
+                autoPortPickerState = autoPortPickerState,
+                configHealth = configHealth,
                 protonSessionActive = uiState.protonSessionActive,
                 protonSessionExpiresAtMillis = uiState.protonSessionExpiresAtMillis,
                 protonServers = uiState.protonServers,
                 protonSelectedServerId = uiState.protonSelectedServerId,
-                protonSelectedCountry = uiState.protonSelectedCountry,
                 protonServersLoading = uiState.protonLoading,
                 protonStatusText = uiState.protonStatusText,
                 onProviderSelected = viewModel::onProviderSelected,
+                onSelectConfig = viewModel::onSelectConfig,
+                onConnectConfig = handleConnectConfig,
+                onOpenConfigDetails = viewModel::onOpenHistoryItem,
+                onRenameConfig = viewModel::onRenameConfig,
+                onDeleteConfig = viewModel::onDeleteHistoryItem,
+                onGenerateWarpWithPreset = { preset, autoPickAndVerify ->
+                    if (autoPickAndVerify) {
+                        onEnsureNotificationPermission()
+                    }
+                    viewModel.onGenerateWarpWithPreset(preset, autoPickAndVerify)
+                },
+                onMaskVariantSelected = viewModel::onQuickConnectVariantSelected,
+                onImportConfigClick = { showImportSheet = true },
+                onCancelAutoPickWarp = viewModel::onCancelAutoPortPicker,
                 onProtonLoadServers = viewModel::onProtonLoadServers,
                 onProtonResetAndRefresh = viewModel::onProtonResetAndRefresh,
-                onProtonCountrySelected = viewModel::onProtonCountrySelected,
                 onProtonServerSelected = viewModel::onProtonServerSelected,
-                onProtonPortSelected = viewModel::onProtonPortSelected,
-                onProtonVariantSelected = viewModel::onProtonVariantSelected,
-                onGenerateProtonClick = viewModel::onGenerateProtonClick,
+                onGenerateAndConnectProton = {
+                    onEnsureNotificationPermission()
+                    viewModel.onGenerateAndConnectProton()
+                },
+                onOpenVpsDeploy = viewModel::onOpenVpsDeploy,
                 modifier = contentModifier
             )
 
             AppRoute.SETTINGS -> SettingsScreen(
                 settings = uiState.settings,
-                selectedSection = uiState.selectedSettingsSection,
-                customI1Preview = uiState.customI1Preview,
-                onSelectSection = viewModel::onSelectSettingsSection,
-                onDnsSelected = viewModel::onDnsSelected,
-                onServerSelected = viewModel::onServerSelected,
+                isProtonActive = selectedAwgConfig?.provider == VpnProvider.PROTON_VPN,
+                appVersionName = BuildConfig.VERSION_NAME,
+                updateCheckState = updateCheckState,
+                updateInstallState = updateInstallState,
+                onCheckForUpdates = viewModel::onCheckForUpdates,
+                onDownloadAndInstallUpdate = viewModel::onDownloadAndInstallUpdate,
+                onCancelUpdateDownload = viewModel::onCancelUpdateDownload,
+                onInstallDownloadedUpdate = viewModel::onInstallDownloadedUpdate,
+                onAppSplitModeChanged = viewModel::onAppSplitModeChanged,
+                onApplyPopularAppsPreset = viewModel::onApplyPopularAppsPreset,
+                onExcludeRussianApps = viewModel::onExcludeRussianApps,
+                onOpenAppSplitTunnel = { viewModel.navigateTo(AppRoute.APP_SPLIT_TUNNEL) },
+                onAwg3ModeSelected = viewModel::onAwg3ModeSelected,
+                onMaskVariantSelected = viewModel::onQuickConnectVariantSelected,
                 onJunkPresetSelected = viewModel::onJunkPresetSelected,
                 onCustomJunkChanged = viewModel::onCustomJunkChanged,
-                onAwg3ModeSelected = viewModel::onAwg3ModeSelected,
                 onCustomAwg3Changed = viewModel::onCustomAwg3Changed,
                 onCustomDisableCookiesToggled = viewModel::onCustomDisableCookiesToggled,
-                onExcludeLanToggled = viewModel::onExcludeLanToggled,
-                onSiteToggled = viewModel::onSiteToggled,
-                onOpenAppSplitTunnel = { viewModel.navigateTo(AppRoute.APP_SPLIT_TUNNEL) },
-                onExcludeRussianApps = viewModel::onExcludeRussianApps,
-                onCustomEndpointChanged = viewModel::onCustomEndpointChanged,
+                onCustomI1Toggled = viewModel::onCustomI1Toggled,
+                onCustomI1DomainChanged = viewModel::onCustomI1DomainChanged,
+                onDnsSelected = viewModel::onDnsSelected,
+                onCustomDnsChanged = viewModel::onCustomDnsChanged,
+                onApplyDnsToCurrentProfile = {
+                    onEnsureNotificationPermission()
+                    viewModel.onApplyDnsToCurrentProfile()
+                },
                 onMtuChanged = viewModel::onMtuChanged,
                 onIpv6Toggled = viewModel::onIpv6Toggled,
                 onKeepaliveToggled = viewModel::onKeepaliveToggled,
                 onKeepaliveSecondsChanged = viewModel::onKeepaliveSecondsChanged,
+                onExcludeLanToggled = viewModel::onExcludeLanToggled,
                 onAutoFailoverToggled = viewModel::onAutoFailoverToggled,
-                onCustomI1Toggled = viewModel::onCustomI1Toggled,
-                onCustomI1DomainChanged = viewModel::onCustomI1DomainChanged,
+                onAutoStartOnBootToggled = viewModel::onAutoStartOnBootToggled,
+                onCustomEndpointChanged = viewModel::onCustomEndpointChanged,
                 onThemeModeChanged = viewModel::onThemeModeChanged,
                 onDynamicColorToggled = viewModel::onDynamicColorToggled,
-                onResetSettings = viewModel::onResetSettings,
-                onOpenUrlFailed = {
-                    viewModel.notifyMessage(
-                        "Не удалось открыть ссылку: нет подходящего приложения",
-                        isError = true
-                    )
+                onOpenProjectsSheet = { showProjectsSheet = true },
+                onExportDiagnosticLogs = {
+                    val txt = viewModel.buildDiagnosticReportText()
+                    onCopyText("GLWARP Диагностика", txt, "Отчёт диагностики скопирован")
                 },
-                onShowHelp = { activeHelpTopic = it },
+                onResetSettings = viewModel::onResetSettings,
                 modifier = contentModifier
             )
 
@@ -521,6 +519,7 @@ fun GlwarpApp(
                 onAutoPickPort = handleAutoPickPort,
                 onCancelAutoPickPort = viewModel::onCancelAutoPortPicker,
                 onOpenSettingsTuner = { viewModel.navigateTo(AppRoute.SETTINGS_TUNER) },
+                onOpenWarpScanner = viewModel::onOpenWarpScanner,
                 onShowHelp = { activeHelpTopic = it },
                 modifier = contentModifier
             )
@@ -549,7 +548,6 @@ fun GlwarpApp(
                 onRefreshNetwork = viewModel::onRefreshTunerNetwork,
                 onGoalSelected = viewModel::onTunerGoalSelected,
                 onModeSelected = viewModel::onTunerModeSelected,
-                onAllowLteRelaysChanged = viewModel::onTunerAllowLteRelaysChanged,
                 onStartTuning = handleStartTuner,
                 onSearchFasterDeep = {
                     onEnsureNotificationPermission()
@@ -566,20 +564,51 @@ fun GlwarpApp(
                 onShowHelp = { activeHelpTopic = it },
                 modifier = contentModifier
             )
-        }
-    }
 
-    if (uiState.pendingWarningTarget != null) {
-        ServerWarningDialog(
-            onConfirm = viewModel::onConfirmServerWarning,
-            onDismiss = viewModel::onDismissServerWarning,
-            onOpenUrlFailed = {
-                viewModel.notifyMessage(
-                    "Не удалось открыть ссылку: нет подходящего приложения",
-                    isError = true
-                )
-            }
-        )
+            AppRoute.WARP_SCANNER -> WarpScannerScreen(
+                state = warpScannerState,
+                vpnStatus = uiState.vpnStatus,
+                currentWarpEndpoint = (uiState.vpnStatus.activeConfig
+                    ?.takeIf { it.provider == VpnProvider.CLOUDFLARE_WARP }
+                    ?: selectedAwgConfig?.takeIf { it.provider == VpnProvider.CLOUDFLARE_WARP })
+                    ?.extractEndpoint(),
+                onModeSelected = viewModel::onWarpScanModeSelected,
+                onAwgMaskToggled = viewModel::onWarpScanAwgMaskToggled,
+                onStartScan = viewModel::onStartWarpScan,
+                onCancelScan = viewModel::onCancelWarpScan,
+                onDisconnectVpn = viewModel::onDisconnectVpn,
+                onApplyEndpoint = { result ->
+                    onEnsureNotificationPermission()
+                    viewModel.onApplyScannedEndpoint(result)
+                },
+                onCopyEndpoint = { endpoint ->
+                    onCopyText("WARP Endpoint", endpoint, "Скопировано: $endpoint")
+                },
+                onSaveTopToMemory = viewModel::onSaveScannedEndpointsToMemory,
+                onShowHelp = { activeHelpTopic = it },
+                modifier = contentModifier
+            )
+
+            AppRoute.VPS_DEPLOY -> VpsDeployScreen(
+                deployState = vpsDeployState,
+                onStartDeploy = viewModel::onStartVpsDeploy,
+                onCancelDeploy = viewModel::onCancelVpsDeploy,
+                onResetDeploy = viewModel::onResetVpsDeploy,
+                onCopyCommand = { cmd ->
+                    onCopyText("Команда установки AWG 3.1", cmd, "Команда скопирована")
+                },
+                onCopyLog = { logText ->
+                    onCopyText("Лог установки VPS", logText, "Лог скопирован")
+                },
+                onImportConfig = { showImportSheet = true },
+                onConnectDeployed = { cfg ->
+                    onEnsureNotificationPermission()
+                    viewModel.onConnectDeployedVps(cfg)
+                },
+                onShowConfig = viewModel::onOpenHistoryItem,
+                modifier = contentModifier
+            )
+        }
     }
 
     uiState.activeResult?.let { config ->
@@ -595,7 +624,8 @@ fun GlwarpApp(
             onShare = onShareConfig,
             onSave = onSaveConfig,
             onCopy = onCopyConfig,
-            onCopyWgUri = onCopyWgUri
+            onCopyWgUri = onCopyWgUri,
+            onRename = { target, newName -> viewModel.onRenameConfig(target.id, newName) }
         )
     }
 
@@ -628,60 +658,16 @@ fun GlwarpApp(
             onImportText = { raw, name -> viewModel.onImportConfig(raw, name, notifyError = false) }
         )
     }
-}
 
-@Composable
-private fun ServerWarningDialog(
-    onConfirm: () -> Unit,
-    onDismiss: () -> Unit,
-    onOpenUrlFailed: () -> Unit
-) {
-    val uriHandler = LocalUriHandler.current
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        icon = {
-            Icon(
-                imageVector = Icons.Rounded.WarningAmber,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.primary
-            )
-        },
-        title = {
-            Text("Нестандартный сервер")
-        },
-        text = {
-            Column {
-                Text(
-                    text = "Для работы выбранного сервера требуется предварительная регистрация в Telegram-боте @warp_generator_bot.\n\nПожалуйста, используйте сервер ответственно и не злоупотребляйте трафиком (торренты, массовые загрузки и т.п.).",
-                    style = MaterialTheme.typography.bodyMedium
-                )
-                Spacer(modifier = Modifier.size(10.dp))
-                TextButton(
-                    onClick = {
-                        runCatching { uriHandler.openUri(WARP_BOT_URL) }
-                            .onFailure { onOpenUrlFailed() }
-                    }
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Открыть @warp_generator_bot")
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = onConfirm) {
-                Text("Продолжить")
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("Отмена")
-            }
-        }
-    )
+    if (showLogSheet) {
+        VpnLogBottomSheet(
+            vpnLogsFlow = viewModel.vpnLogs,
+            onFormatExport = viewModel::formatVpnLogsForExport,
+            onClear = viewModel::onClearVpnLogs,
+            onCopied = {
+                viewModel.notifyMessage("Журнал скопирован в буфер обмена")
+            },
+            onDismiss = { showLogSheet = false }
+        )
+    }
 }

@@ -5,7 +5,8 @@ package com.glwarp.app.model
  */
 enum class VpnProvider(val id: String, val label: String) {
     CLOUDFLARE_WARP("warp", "Cloudflare WARP"),
-    PROTON_VPN("proton", "Proton VPN");
+    PROTON_VPN("proton", "Proton VPN"),
+    SELF_HOSTED("self_hosted", "Свой сервер");
 
     companion object {
         fun fromId(id: String?): VpnProvider =
@@ -18,7 +19,12 @@ enum class VpnProvider(val id: String, val label: String) {
  */
 object ProtonDefaults {
     val PORTS: List<Int> = listOf(80, 88, 123, 443, 500, 1194, 1224, 4500, 4569, 5060, 51820)
-    const val DEFAULT_PORT = 51820
+    /**
+     * Ordered UDP ports tried during automatic Proton recovery on mobile/DPI networks:
+     * UDP 443 (QUIC-friendly) first, then IPsec/alt WireGuard ports, with 51820 last.
+     */
+    val RECOVERY_PORTS: List<Int> = listOf(443, 4500, 500, 1224, 88, 5060, 51820)
+    const val DEFAULT_PORT = 443
     const val ADDRESS_V4 = "10.2.0.2/32"
     const val ADDRESS_V6 = "2a07:b944::2:2/128"
     const val DNS_V4 = "10.2.0.1"

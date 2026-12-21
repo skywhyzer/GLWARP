@@ -60,6 +60,13 @@ enum class DnsOption(
         servers = "4.2.2.1, 4.2.2.2, 74.82.42.42, 129.250.35.250, 64.6.64.6",
         filenamePrefix = "tr",
         isBlocking = false
+    ),
+    CUSTOM(
+        id = "custom",
+        label = "Свой DNS",
+        servers = "1.1.1.1, 1.0.0.1",
+        filenamePrefix = "cdns",
+        isBlocking = false
     );
 
     companion object {
@@ -74,29 +81,10 @@ enum class ServerOption(
     val filenamePrefix: String,
     val requiresRegistration: Boolean
 ) {
-    DEFAULT("def", "Стандартный", null, "", false),
-    FI("FL", "\uD83C\uDDEB\uD83C\uDDEE Финляндия", "fi.llimonix.pw", "fl", true),
-    NL("NL", "\uD83C\uDDF3\uD83C\uDDF1 Нидерланды", "nl.llimonix.pw", "nl", true),
-    PL("PL", "\uD83C\uDDF5\uD83C\uDDF1 Польша", "pl.llimonix.pw", "pl", true),
-    LV("LV", "\uD83C\uDDF1\uD83C\uDDFB Латвия", "lv.llimonix.pw", "lv", true),
-    DE("DE", "\uD83C\uDDE9\uD83C\uDDEA Германия", "de.llimonix.pw", "de", true),
-    EE("EE", "\uD83C\uDDEA\uD83C\uDDEA Эстония", "ee.llimonix.pw", "ee", true),
-    RU("RU", "\uD83C\uDDF7\uD83C\uDDFA Россия", "ru0.llimonix.pw", "ru", true),
-    LTE_FI("lteFL", "[LTE] \uD83C\uDDEB\uD83C\uDDEE Финляндия", "tel.fi.llimonix.pw", "LTEf", false),
-    LTE_PL("ltePL", "[LTE] \uD83C\uDDF5\uD83C\uDDF1 Польша", "tel.pl.llimonix.pw", "LTEp", false),
-    LTE_DE("lteDE", "[LTE] \uD83C\uDDE9\uD83C\uDDEA Германия", "tel.de.llimonix.pw", "LTEd", false);
+    DEFAULT("def", "Стандартный", null, "", false);
 
     val countryCode: String?
-        get() = when (this) {
-            DEFAULT -> null
-            FI, LTE_FI -> "FI"
-            NL -> "NL"
-            PL, LTE_PL -> "PL"
-            LV -> "LV"
-            DE, LTE_DE -> "DE"
-            EE -> "EE"
-            RU -> "RU"
-        }
+        get() = null
 
     companion object {
         fun fromId(id: String?): ServerOption = entries.firstOrNull { it.id == id } ?: DEFAULT
@@ -142,7 +130,9 @@ enum class AppRoute {
     SETTINGS,
     DIAGNOSTICS,
     APP_SPLIT_TUNNEL,
-    SETTINGS_TUNER
+    SETTINGS_TUNER,
+    WARP_SCANNER,
+    VPS_DEPLOY
 }
 
 object AppBackStack {
@@ -213,13 +203,14 @@ enum class JunkPreset(
 }
 
 enum class Awg3Mode(val id: String, val label: String) {
-    OFF("off", "Выкл (AWG 2.0)"),
+    AUTO("auto", "Авто (рекомендуется)"),
     STANDARD("standard", "Стандарт 3.1"),
     ENHANCED("enhanced", "Усиленный 3.1"),
+    OFF("off", "Совместимость (AWG 2.0)"),
     CUSTOM("custom", "Свой");
 
     companion object {
-        fun fromId(id: String?): Awg3Mode = entries.firstOrNull { it.id == id } ?: STANDARD
+        fun fromId(id: String?): Awg3Mode = entries.firstOrNull { it.id == id } ?: AUTO
     }
 }
 
@@ -229,7 +220,7 @@ data class GeneratorSettings(
     val excludeLan: Boolean = false,
     val selectedSites: Set<SplitTunnelSite> = emptySet(),
     val mtu: String = "",
-    val ipv6Enabled: Boolean = true,
+    val ipv6Enabled: Boolean = false,
     val keepaliveEnabled: Boolean = false,
     val keepaliveSeconds: String = "",
     val customI1Enabled: Boolean = false,
@@ -252,7 +243,10 @@ data class GeneratorSettings(
     val provider: VpnProvider = VpnProvider.CLOUDFLARE_WARP,
     val protonPort: Int = ProtonDefaults.DEFAULT_PORT,
     val protonVariant: Int = 2,
-    val autoFailoverEnabled: Boolean = true
+    val autoFailoverEnabled: Boolean = true,
+    val autoStartOnBoot: Boolean = false,
+    val activeProfileCollapsed: Boolean = false,
+    val customDns: String = ""
 ) {
     val effectiveJc: Int
         get() = if (junkPreset == JunkPreset.CUSTOM) {
@@ -293,7 +287,7 @@ data class GeneratorSettings(
     val effectiveContentPadding: String?
         get() = when (awg3Mode) {
             Awg3Mode.OFF -> null
-            Awg3Mode.STANDARD -> "16-64"
+            Awg3Mode.AUTO, Awg3Mode.STANDARD -> "16-64"
             Awg3Mode.ENHANCED -> "27-97"
             Awg3Mode.CUSTOM -> sanitizeAwgRange(customContentPadding)
         }
@@ -301,7 +295,7 @@ data class GeneratorSettings(
     val effectiveRekeyAfterTime: String?
         get() = when (awg3Mode) {
             Awg3Mode.OFF -> null
-            Awg3Mode.STANDARD -> "110-140"
+            Awg3Mode.AUTO, Awg3Mode.STANDARD -> "110-140"
             Awg3Mode.ENHANCED -> "95-130"
             Awg3Mode.CUSTOM -> sanitizeAwgRange(customRekeyAfterTime)
         }
@@ -314,7 +308,7 @@ data class GeneratorSettings(
 
     val effectiveKeepaliveTimeout: String?
         get() = when (awg3Mode) {
-            Awg3Mode.STANDARD -> "8-14"
+            Awg3Mode.AUTO, Awg3Mode.STANDARD -> "8-14"
             Awg3Mode.ENHANCED -> "8-15"
             Awg3Mode.OFF, Awg3Mode.CUSTOM -> null
         }
@@ -329,7 +323,7 @@ data class GeneratorSettings(
      */
     val effectiveDisableCookies: Boolean
         get() = when (awg3Mode) {
-            Awg3Mode.OFF, Awg3Mode.STANDARD, Awg3Mode.ENHANCED -> false
+            Awg3Mode.OFF, Awg3Mode.AUTO, Awg3Mode.STANDARD, Awg3Mode.ENHANCED -> false
             Awg3Mode.CUSTOM -> customDisableCookies
         }
 
@@ -347,6 +341,44 @@ data class GeneratorSettings(
             val max = parts[1].trim().toIntOrNull() ?: return null
             if (min < 0 || max <= 0 || min > max) return null
             return "$min-$max"
+        }
+
+        private val IPV4_DNS_REGEX = Regex("""^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$""")
+        private val IPV6_DNS_REGEX = Regex("""^[0-9a-fA-F:]+$""")
+
+        fun isValidDnsIp(token: String): Boolean {
+            val clean = token.trim()
+            if (clean.isEmpty()) return false
+            val v4 = IPV4_DNS_REGEX.matchEntire(clean)
+            if (v4 != null) {
+                return (1..4).all { idx ->
+                    val octet = v4.groupValues[idx].toIntOrNull() ?: -1
+                    octet in 0..255
+                }
+            }
+            if (clean.contains(':') && IPV6_DNS_REGEX.matches(clean) && clean.length in 2..39) {
+                val doubleColonCount = clean.split("::").size - 1
+                if (doubleColonCount > 1) return false
+                val groups = clean.split(':').filter { it.isNotEmpty() }
+                if (groups.size > 8) return false
+                if (doubleColonCount == 0 && groups.size != 8) return false
+                return groups.all { it.length in 1..4 }
+            }
+            return false
+        }
+
+        fun sanitizeCustomDns(raw: String, ipv6Enabled: Boolean = true): String? {
+            val tokens = raw.split(',', ';', ' ', '\n', '\t')
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+            if (tokens.isEmpty()) return null
+            val valid = LinkedHashSet<String>()
+            for (token in tokens) {
+                if (!isValidDnsIp(token)) return null
+                if (!ipv6Enabled && token.contains(':')) continue
+                valid.add(token)
+            }
+            return valid.takeIf { it.isNotEmpty() }?.joinToString(", ")
         }
     }
 }
@@ -377,6 +409,8 @@ enum class GeneratorTarget(
     AWG_V2("2 вариант · QUIC", "AmneziaWG", ConfigFormat.CONF),
     AWG_V3("3 вариант · SIP", "AmneziaWG", ConfigFormat.CONF),
     AWG_V4("4 вариант · Комби (I1–I3)", "AmneziaWG", ConfigFormat.CONF),
+    AWG_V5("5 вариант · STUN", "AmneziaWG", ConfigFormat.CONF),
+    AWG_V6("6 вариант · DNS", "AmneziaWG", ConfigFormat.CONF),
     IMPORTED("Свой конфиг", "Импорт", ConfigFormat.CONF);
 
     val supportsBuiltInVpn: Boolean
@@ -400,14 +434,22 @@ data class GeneratedConfig(
     val provider: VpnProvider = VpnProvider.CLOUDFLARE_WARP,
     val serverName: String? = null,
     val countryCode: String? = null,
-    val city: String? = null
+    val city: String? = null,
+    val customTitle: String? = null
 )
 
 val GeneratedConfig.categoryLabel: String
-    get() = if (provider == VpnProvider.PROTON_VPN) "Proton VPN" else target.category
+    get() = when (provider) {
+        VpnProvider.PROTON_VPN -> "Proton VPN"
+        VpnProvider.SELF_HOSTED -> "Свой сервер"
+        VpnProvider.CLOUDFLARE_WARP -> target.category
+    }
 
 val GeneratedConfig.isProton: Boolean
     get() = provider == VpnProvider.PROTON_VPN
+
+val GeneratedConfig.isSelfHosted: Boolean
+    get() = provider == VpnProvider.SELF_HOSTED
 
 fun GeneratedConfig.resolveSniDomain(): String? =
     usedSniDomain?.trim()?.takeIf { it.isNotBlank() }
@@ -456,6 +498,7 @@ enum class VpnConnectionState {
     DISCONNECTED,
     CONNECTING,
     CONNECTED,
+    RECOVERING,
     DISCONNECTING,
     ERROR
 }
@@ -468,8 +511,10 @@ data class VpnStatus(
     val errorMessage: String? = null,
     val strippedAwg3Notice: Boolean = false,
     val verificationState: TunnelVerificationState = TunnelVerificationState.CHECKING,
+    val exitIp: String? = null,
     val exitCountryCode: String? = null,
     val exitColo: String? = null,
+    val warpState: String? = null,
     val fallbackFromConfigId: String? = null,
     val fallbackFromConfigName: String? = null,
     val fallbackReason: String? = null,
@@ -552,6 +597,7 @@ fun effectiveConfigHealthStatus(
     )
     return when (vpnStatus.state) {
         VpnConnectionState.CONNECTING -> base.copy(state = ConfigHealthState.CONNECTING)
+        VpnConnectionState.RECOVERING -> base.copy(state = ConfigHealthState.RECOVERING)
         VpnConnectionState.CONNECTED -> when (vpnStatus.verificationState) {
             TunnelVerificationState.VERIFIED -> base.copy(
                 state = ConfigHealthState.WORKING,

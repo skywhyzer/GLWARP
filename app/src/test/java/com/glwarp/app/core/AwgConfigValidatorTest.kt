@@ -1,9 +1,13 @@
 package com.glwarp.app.core
 
+import org.amnezia.awg.config.Config
+import org.amnezia.awg.crypto.KeyPair
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.BufferedReader
+import java.io.StringReader
 
 class AwgConfigValidatorTest {
 
@@ -179,6 +183,49 @@ class AwgConfigValidatorTest {
         )
         assertFalse(s1Plus56EqualsS2.valid)
         assertTrue(s1Plus56EqualsS2.errors.any { it.contains("S1 + 56") })
+    }
+
+    @Test
+    fun `padded QUIC I1 passes validator at MTU 1280 for IPv4 and IPv6 and parses cleanly`() {
+        val quicI1 = QuicMaskGenerator.generateI1Line("ozon.ru")
+        val clientKey = KeyPair().privateKey.toBase64()
+        val peerKey = KeyPair().publicKey.toBase64()
+
+        fun buildValidConfig(endpoint: String): String = """
+            [Interface]
+            PrivateKey = $clientKey
+            Address = 172.16.0.2/32
+            DNS = 1.1.1.1
+            MTU = 1280
+            S1 = 0
+            S2 = 0
+            S3 = 0
+            S4 = 0
+            Jc = 6
+            Jmin = 10
+            Jmax = 50
+            H1 = 1
+            H2 = 2
+            H3 = 3
+            H4 = 4
+            $quicI1
+
+            [Peer]
+            PublicKey = $peerKey
+            Endpoint = $endpoint
+            AllowedIPs = 0.0.0.0/0
+        """.trimIndent()
+
+        val ipv4Config = buildValidConfig("162.159.192.1:2408")
+        val ipv6Config = buildValidConfig("[2001:db8::1]:500")
+
+        val ipv4Result = AwgConfigValidator.validate(ipv4Config)
+        assertTrue("IPv4 validation failed: ${ipv4Result.errors}", ipv4Result.valid)
+        val ipv6Result = AwgConfigValidator.validate(ipv6Config)
+        assertTrue("IPv6 validation failed: ${ipv6Result.errors}", ipv6Result.valid)
+
+        Config.parse(BufferedReader(StringReader(ipv4Config)))
+        Config.parse(BufferedReader(StringReader(ipv6Config)))
     }
 
     @Test

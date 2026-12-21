@@ -163,6 +163,30 @@ class DiagnosticsEngineTest {
     }
 
     @Test
+    fun `Telegram reachability requires IPv4 DC2 or DC4 and DC5 alone is not enough`() {
+        assertFalse(
+            DiagnosticsEngine.isTelegramReachable(
+                DiagnosticsEngine.TelegramDcProbeResult(dc5Ok = true)
+            )
+        )
+        assertTrue(
+            DiagnosticsEngine.isTelegramReachable(
+                DiagnosticsEngine.TelegramDcProbeResult(dc2Ok = true)
+            )
+        )
+        assertTrue(
+            DiagnosticsEngine.isTelegramReachable(
+                DiagnosticsEngine.TelegramDcProbeResult(dc4Ok = true)
+            )
+        )
+        assertFalse(
+            DiagnosticsEngine.isTelegramReachable(
+                DiagnosticsEngine.TelegramDcProbeResult()
+            )
+        )
+    }
+
+    @Test
     fun `neutral connectivity probes use fast non-Telegram 204 endpoints`() {
         val probes = DiagnosticsEngine.NEUTRAL_CONNECTIVITY_PROBES
         assertTrue(probes.size >= 2)

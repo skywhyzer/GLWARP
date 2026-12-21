@@ -4,7 +4,6 @@ import android.os.Build
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -16,6 +15,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -23,21 +23,34 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.automirrored.rounded.HelpOutline
+import androidx.compose.material.icons.rounded.Apps
+import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.Favorite
+import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.RestartAlt
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SegmentedButton
@@ -46,184 +59,165 @@ import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
-import androidx.compose.ui.platform.LocalUriHandler
-import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.glwarp.app.BuildConfig
+import com.glwarp.app.core.BackgroundWorkHelper
+import com.glwarp.app.model.AppSplitMode
 import com.glwarp.app.model.AppThemeMode
 import com.glwarp.app.model.Awg3Mode
 import com.glwarp.app.model.DnsOption
 import com.glwarp.app.model.GeneratorSettings
+import com.glwarp.app.model.GitHubRelease
 import com.glwarp.app.model.JunkPreset
-import com.glwarp.app.model.ServerOption
-import com.glwarp.app.model.SettingsSection
-import com.glwarp.app.model.SplitTunnelSite
+import com.glwarp.app.model.UpdateCheckState
+import com.glwarp.app.model.UpdateInstallState
+import com.glwarp.app.model.VpnProvider
 import com.glwarp.app.ui.components.GlwarpHelpTopics
-import com.glwarp.app.ui.components.HelpIconButton
+import com.glwarp.app.ui.components.HelpBottomSheet
 import com.glwarp.app.ui.components.HelpTopic
 import com.glwarp.app.ui.theme.GlwarpTokens
 
-private const val BOT_URL = "https://t.me/warp_generator_bot?start=user_cabinet"
-private const val IPLIST_URL = "https://iplist.opencck.org/"
-private val QUICK_SNI_DOMAINS = listOf(
-    "dnevnik.ru",
-    "ozon.ru",
-    "yandex.ru",
-    "vk.ru",
-    "about.gitlab.com",
-    "osu.ppy.sh"
-)
-
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
     settings: GeneratorSettings,
-    selectedSection: SettingsSection,
-    customI1Preview: String,
-    onSelectSection: (SettingsSection) -> Unit,
-    onDnsSelected: (DnsOption) -> Unit,
-    onServerSelected: (ServerOption) -> Unit,
+    isProtonActive: Boolean,
+    appVersionName: String = BuildConfig.VERSION_NAME,
+    updateCheckState: UpdateCheckState = UpdateCheckState.Idle,
+    updateInstallState: UpdateInstallState = UpdateInstallState.Idle,
+    onCheckForUpdates: () -> Unit = {},
+    onDownloadAndInstallUpdate: (GitHubRelease) -> Unit = {},
+    onCancelUpdateDownload: () -> Unit = {},
+    onInstallDownloadedUpdate: () -> Unit = {},
+    onAppSplitModeChanged: (AppSplitMode) -> Unit,
+    onApplyPopularAppsPreset: () -> Unit,
+    onExcludeRussianApps: () -> Unit,
+    onOpenAppSplitTunnel: () -> Unit,
+    onAwg3ModeSelected: (Awg3Mode) -> Unit,
+    onMaskVariantSelected: (Int) -> Unit,
     onJunkPresetSelected: (JunkPreset) -> Unit,
     onCustomJunkChanged: (jc: String, jmin: String, jmax: String) -> Unit,
-    onAwg3ModeSelected: (Awg3Mode) -> Unit,
     onCustomAwg3Changed: (contentPadding: String, rekeyAfterTime: String) -> Unit,
     onCustomDisableCookiesToggled: (Boolean) -> Unit,
-    onExcludeLanToggled: (Boolean) -> Unit,
-    onSiteToggled: (SplitTunnelSite) -> Unit,
-    onOpenAppSplitTunnel: () -> Unit,
-    onExcludeRussianApps: () -> Unit,
-    onCustomEndpointChanged: (String) -> Unit,
+    onCustomI1Toggled: (Boolean) -> Unit,
+    onCustomI1DomainChanged: (String) -> Unit,
+    onDnsSelected: (DnsOption) -> Unit,
+    onCustomDnsChanged: (String) -> Unit = {},
+    onApplyDnsToCurrentProfile: () -> Unit = {},
     onMtuChanged: (String) -> Unit,
     onIpv6Toggled: (Boolean) -> Unit,
     onKeepaliveToggled: (Boolean) -> Unit,
     onKeepaliveSecondsChanged: (String) -> Unit,
-    onAutoFailoverToggled: (Boolean) -> Unit = {},
-    onCustomI1Toggled: (Boolean) -> Unit,
-    onCustomI1DomainChanged: (String) -> Unit,
+    onExcludeLanToggled: (Boolean) -> Unit,
+    onAutoFailoverToggled: (Boolean) -> Unit,
+    onAutoStartOnBootToggled: (Boolean) -> Unit = {},
+    onCustomEndpointChanged: (String) -> Unit,
     onThemeModeChanged: (AppThemeMode) -> Unit,
     onDynamicColorToggled: (Boolean) -> Unit,
+    onOpenProjectsSheet: () -> Unit,
+    onExportDiagnosticLogs: () -> Unit,
     onResetSettings: () -> Unit,
-    onOpenUrlFailed: () -> Unit = {},
-    onShowHelp: (HelpTopic) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    Column(modifier = modifier.fillMaxSize()) {
-        val sections = listOf(
-            SettingsSection.AWG to "VPN",
-            SettingsSection.NETWORK to "Сеть",
-            SettingsSection.APP to "Приложение"
-        )
-        SingleChoiceSegmentedButtonRow(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 10.dp)
-        ) {
-            sections.forEachIndexed { index, (section, label) ->
-                SegmentedButton(
-                    selected = selectedSection == section,
-                    onClick = { onSelectSection(section) },
-                    shape = SegmentedButtonDefaults.itemShape(index = index, count = sections.size)
+    var advancedExpanded by rememberSaveable { mutableStateOf(false) }
+    var showHelpCatalog by remember { mutableStateOf(false) }
+    var selectedHelpTopic by remember { mutableStateOf<HelpTopic?>(null) }
+
+    val showProtonCompatibilityNotice = isProtonActive || settings.provider == VpnProvider.PROTON_VPN
+    val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
+    val heartTint = if (isDark) Color(0xFFFF6B81) else Color(0xFFE53935)
+
+    LazyColumn(
+        modifier = modifier
+            .fillMaxSize()
+            .imePadding(),
+        contentPadding = PaddingValues(horizontal = GlwarpTokens.ScreenPadding, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        // 5.1. Маршрутизация (Split Tunneling)
+        item(key = "settings_routing") {
+            SettingsGroupCard(
+                title = "Маршрутизация",
+                subtitle = "Split Tunneling — какие приложения идут через VPN"
+            ) {
+                val modes = listOf(
+                    AppSplitMode.ALL to "Весь трафик",
+                    AppSplitMode.INCLUDE to "Только выбранные",
+                    AppSplitMode.EXCLUDE to "Исключить"
+                )
+                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                    modes.forEachIndexed { index, (mode, label) ->
+                        SegmentedButton(
+                            selected = settings.appSplitMode == mode,
+                            onClick = { onAppSplitModeChanged(mode) },
+                            shape = SegmentedButtonDefaults.itemShape(index = index, count = modes.size)
+                        ) {
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Text(
-                        text = label,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                    AssistChip(
+                        onClick = onApplyPopularAppsPreset,
+                        label = { Text("Telegram + YouTube + Discord") }
+                    )
+                    AssistChip(
+                        onClick = onExcludeRussianApps,
+                        label = { Text("Исключить РФ-приложения") }
                     )
                 }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
+                val countSummary = when (settings.appSplitMode) {
+                    AppSplitMode.ALL -> "Весь трафик через VPN"
+                    AppSplitMode.EXCLUDE -> "Исключ.: ${settings.splitAppPackages.size}"
+                    AppSplitMode.INCLUDE -> "Выбрано: ${settings.splitAppPackages.size}"
+                }
+
+                SettingsNavigationRow(
+                    icon = Icons.Rounded.Apps,
+                    title = "Приложения (${settings.splitAppPackages.size})",
+                    subtitle = countSummary,
+                    onClick = onOpenAppSplitTunnel
+                )
             }
         }
 
-        when (selectedSection) {
-            SettingsSection.AWG -> AwgGeneralSettingsContent(
-                settings = settings,
-                customI1Preview = customI1Preview,
-                onServerSelected = onServerSelected,
-                onJunkPresetSelected = onJunkPresetSelected,
-                onCustomJunkChanged = onCustomJunkChanged,
-                onAwg3ModeSelected = onAwg3ModeSelected,
-                onCustomAwg3Changed = onCustomAwg3Changed,
-                onCustomDisableCookiesToggled = onCustomDisableCookiesToggled,
-                onExcludeLanToggled = onExcludeLanToggled,
-                onSiteToggled = onSiteToggled,
-                onOpenAppSplitTunnel = onOpenAppSplitTunnel,
-                onExcludeRussianApps = onExcludeRussianApps,
-                onCustomEndpointChanged = onCustomEndpointChanged,
-                onAutoFailoverToggled = onAutoFailoverToggled,
-                onCustomI1Toggled = onCustomI1Toggled,
-                onCustomI1DomainChanged = onCustomI1DomainChanged,
-                onOpenUrlFailed = onOpenUrlFailed,
-                onShowHelp = onShowHelp
-            )
-
-            SettingsSection.NETWORK -> NetworkSettingsContent(
-                settings = settings,
-                onDnsSelected = onDnsSelected,
-                onMtuChanged = onMtuChanged,
-                onIpv6Toggled = onIpv6Toggled,
-                onKeepaliveToggled = onKeepaliveToggled,
-                onKeepaliveSecondsChanged = onKeepaliveSecondsChanged,
-                onShowHelp = onShowHelp
-            )
-
-            SettingsSection.APP -> AppSettingsContent(
-                settings = settings,
-                onThemeModeChanged = onThemeModeChanged,
-                onDynamicColorToggled = onDynamicColorToggled,
-                onResetSettings = onResetSettings
-            )
-        }
-    }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun AwgGeneralSettingsContent(
-    settings: GeneratorSettings,
-    customI1Preview: String,
-    onServerSelected: (ServerOption) -> Unit,
-    onJunkPresetSelected: (JunkPreset) -> Unit,
-    onCustomJunkChanged: (jc: String, jmin: String, jmax: String) -> Unit,
-    onAwg3ModeSelected: (Awg3Mode) -> Unit,
-    onCustomAwg3Changed: (contentPadding: String, rekeyAfterTime: String) -> Unit,
-    onCustomDisableCookiesToggled: (Boolean) -> Unit,
-    onExcludeLanToggled: (Boolean) -> Unit,
-    onSiteToggled: (SplitTunnelSite) -> Unit,
-    onOpenAppSplitTunnel: () -> Unit,
-    onExcludeRussianApps: () -> Unit,
-    onCustomEndpointChanged: (String) -> Unit,
-    onAutoFailoverToggled: (Boolean) -> Unit,
-    onCustomI1Toggled: (Boolean) -> Unit,
-    onCustomI1DomainChanged: (String) -> Unit,
-    onOpenUrlFailed: () -> Unit,
-    onShowHelp: (HelpTopic) -> Unit
-) {
-    val uriHandler = LocalUriHandler.current
-    var advancedExpanded by rememberSaveable { mutableStateOf(false) }
-
-    LazyColumn(
-        modifier = Modifier
-            .fillMaxSize()
-            .imePadding(),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
-    ) {
-        // AWG 3.1 Traffic Protection Card
-        item(key = "awg_v3") {
-            SettingsCard(
-                title = "Защита трафика (AWG 3.1)",
-                subtitle = "Маскировка размеров пакетов и таймингов",
-                onHelpClick = { onShowHelp(GlwarpHelpTopics.settingsAwg3) }
+        // 5.2. Обход DPI (AmneziaWG)
+        item(key = "settings_dpi") {
+            SettingsGroupCard(
+                title = "Обход DPI (AmneziaWG)",
+                subtitle = "Пресет маскировки и параметры протокола"
             ) {
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -238,605 +232,526 @@ private fun AwgGeneralSettingsContent(
                     }
                 }
 
-                Text(
-                    text = awg3ModeDescription(settings.awg3Mode),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-
-                AnimatedVisibility(visible = settings.awg3Mode == Awg3Mode.CUSTOM) {
-                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        OutlinedTextField(
-                            value = settings.customContentPadding,
-                            onValueChange = {
-                                onCustomAwg3Changed(it, settings.customRekeyAfterTime)
-                            },
-                            label = { Text("ContentPaddingAddition (байт)") },
-                            placeholder = { Text("27-97") },
-                            supportingText = {
-                                Text("Например, 16-64 или 27-97")
-                            },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        OutlinedTextField(
-                            value = settings.customRekeyAfterTime,
-                            onValueChange = {
-                                onCustomAwg3Changed(settings.customContentPadding, it)
-                            },
-                            label = { Text("RekeyAfterTime (сек.)") },
-                            placeholder = { Text("110-140") },
-                            supportingText = {
-                                Text("Например, 110-140")
-                            },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        SwitchSettingRow(
-                            title = "DisableCookies (экспериментально)",
-                            subtitle = "Только для своего AWG: ломает WARP/Proton и не нужен против ТСПУ",
-                            checked = settings.customDisableCookies,
-                            onCheckedChange = onCustomDisableCookiesToggled
-                        )
-                    }
-                }
-            }
-        }
-
-        // Junk Preset Card
-        item(key = "awg_junk") {
-            SettingsCard(
-                title = "Профиль мусора (Jc / Jmin / Jmax)",
-                subtitle = "Случайные пакеты перед подключением",
-                onHelpClick = { onShowHelp(GlwarpHelpTopics.settingsJunk) }
-            ) {
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    JunkPreset.entries.forEach { preset ->
-                        FilterChip(
-                            selected = settings.junkPreset == preset,
-                            onClick = { onJunkPresetSelected(preset) },
-                            label = { Text(preset.label) }
-                        )
-                    }
-                }
-
-                Text(
-                    text = junkPresetDescription(settings.junkPreset),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-
-                AnimatedVisibility(visible = settings.junkPreset == JunkPreset.CUSTOM) {
-                    Row(
+                AnimatedVisibility(visible = showProtonCompatibilityNotice) {
+                    Surface(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f)
                     ) {
-                        OutlinedTextField(
-                            value = settings.customJc,
-                            onValueChange = {
-                                onCustomJunkChanged(it, settings.customJmin, settings.customJmax)
-                            },
-                            label = { Text("Jc") },
-                            placeholder = { Text("6") },
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            modifier = Modifier.weight(1f)
-                        )
-                        OutlinedTextField(
-                            value = settings.customJmin,
-                            onValueChange = {
-                                onCustomJunkChanged(settings.customJc, it, settings.customJmax)
-                            },
-                            label = { Text("Jmin") },
-                            placeholder = { Text("10") },
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            modifier = Modifier.weight(1f)
-                        )
-                        OutlinedTextField(
-                            value = settings.customJmax,
-                            onValueChange = {
-                                onCustomJunkChanged(settings.customJc, settings.customJmin, it)
-                            },
-                            label = { Text("Jmax") },
-                            placeholder = { Text("50") },
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                }
-
-                AnimatedVisibility(visible = settings.hasJunkMtuConflict) {
-                    JunkMtuWarningBanner(
-                        jmax = settings.effectiveJmax,
-                        mtu = settings.resolvedMtu,
-                        overhead = settings.junkMtuOverheadBytes
-                    )
-                }
-            }
-        }
-
-        // Failover Card
-        item(key = "awg_failover") {
-            SettingsCard(
-                title = "Резервирование",
-                subtitle = "Автопереключение при сбое профиля"
-            ) {
-                SwitchSettingRow(
-                    title = "Автопереключение на резерв при сбое",
-                    subtitle = "Переход на резервный профиль того же типа при сбое туннеля.",
-                    checked = settings.autoFailoverEnabled,
-                    onCheckedChange = onAutoFailoverToggled
-                )
-            }
-        }
-
-        // Split Tunneling Card
-        item(key = "awg_split") {
-            SettingsCard(
-                title = "Раздельное туннелирование",
-                subtitle = "Что идёт через VPN, а что напрямую",
-                onHelpClick = { onShowHelp(GlwarpHelpTopics.settingsSplitTunnel) }
-            ) {
-                Text(
-                    text = "По приложениям (для всех конфигов)",
-                    style = MaterialTheme.typography.titleSmall
-                )
-                val appSplitStatus = buildString {
-                    append(settings.appSplitMode.label)
-                    if (settings.splitAppPackages.isNotEmpty()) {
-                        append(" • выбрано: ${settings.splitAppPackages.size}")
-                    }
-                }
-                Text(
-                    text = appSplitStatus,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                FlowRow(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    FilledTonalButton(
-                        onClick = onOpenAppSplitTunnel,
-                        shape = RoundedCornerShape(GlwarpTokens.ButtonRadius)
-                    ) {
-                        Text("Настроить приложения")
-                    }
-                    OutlinedButton(
-                        onClick = onExcludeRussianApps,
-                        shape = RoundedCornerShape(GlwarpTokens.ButtonRadius)
-                    ) {
-                        Text("Исключить РФ-приложения")
-                    }
-                }
-
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-
-                Text(
-                    text = "По сайтам и локальной сети (для новых конфигов)",
-                    style = MaterialTheme.typography.titleSmall
-                )
-
-                val sitesEnabled = !settings.dns.isBlocking
-                val excludeLanEnabled = sitesEnabled && settings.selectedSites.isEmpty()
-                SwitchSettingRow(
-                    title = "Исключить LAN",
-                    subtitle = if (settings.selectedSites.isNotEmpty()) {
-                        "Снимите выбор сервисов ниже"
-                    } else {
-                        "Локальная сеть идёт напрямую, без VPN."
-                    },
-                    checked = settings.excludeLan,
-                    enabled = excludeLanEnabled,
-                    onCheckedChange = onExcludeLanToggled
-                )
-
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-
-                Text(
-                    text = if (sitesEnabled) {
-                        "Сервисы для VPN: ничего не выбрано — весь трафик."
-                    } else {
-                        "Недоступно при блокирующем DNS."
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    SplitTunnelSite.entries.forEach { site ->
-                        FilterChip(
-                            selected = site in settings.selectedSites,
-                            onClick = { onSiteToggled(site) },
-                            enabled = sitesEnabled,
-                            label = { Text(site.label) }
-                        )
-                    }
-                }
-
-                ExternalHintLink(
-                    text = "Списки IP-адресов: iplist.opencck.org",
-                    onClick = {
-                        runCatching { uriHandler.openUri(IPLIST_URL) }
-                            .onFailure { onOpenUrlFailed() }
-                    }
-                )
-            }
-        }
-
-        // Advanced Settings Expandable Card
-        item(key = "awg_advanced") {
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(20.dp),
-                colors = CardDefaults.cardColors(
-                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow
-                )
-            ) {
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { advancedExpanded = !advancedExpanded }
-                            .padding(16.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Column(
-                            modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(2.dp)
-                        ) {
-                            Text(
-                                text = "Дополнительные настройки",
-                                style = MaterialTheme.typography.titleMedium
-                            )
-                            Text(
-                                text = "Endpoint, I1, сервер",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            HelpIconButton(
-                                onClick = { onShowHelp(GlwarpHelpTopics.settingsAdvanced) },
-                                contentDescription = "Справка: Дополнительные настройки"
-                            )
-                            Icon(
-                                imageVector = if (advancedExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                                contentDescription = if (advancedExpanded) "Свернуть" else "Развернуть"
-                            )
-                        }
-                    }
-
-                    AnimatedVisibility(visible = advancedExpanded) {
-                        Column(
+                        Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 16.dp)
-                                .padding(bottom = 16.dp),
-                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Info,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = "Для Proton используются совместимые параметры (стандартные H1–H4, S1/S2 = 0, без HeaderProtectionKey и RandomTrailers).",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer
+                            )
+                        }
+                    }
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { advancedExpanded = !advancedExpanded }
+                        .padding(vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Дополнительно (экспертно)",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Medium
+                        )
+                        Text(
+                            text = "Маска, Jc/Jmin/Jmax, AWG 3.1, MTU, DNS, IPv6",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Icon(
+                        imageVector = if (advancedExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                        contentDescription = if (advancedExpanded) "Свернуть" else "Развернуть",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                AnimatedVisibility(visible = advancedExpanded) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        // Вариант маскировки
+                        Text(
+                            text = "Вариант маскировки",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        val variants = listOf(
+                            2 to "QUIC",
+                            5 to "STUN",
+                            6 to "DNS",
+                            3 to "SIP",
+                            1 to "Статика",
+                            4 to "Комби"
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            variants.forEach { (variant, label) ->
+                                FilterChip(
+                                    selected = settings.quickConnectVariant == variant,
+                                    onClick = { onMaskVariantSelected(variant) },
+                                    label = { Text(label) }
+                                )
+                            }
+                        }
+
+                        // Jc / Jmin / Jmax
+                        Text(
+                            text = "Мусорные пакеты (Jc / Jmin / Jmax)",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            JunkPreset.entries.forEach { preset ->
+                                FilterChip(
+                                    selected = settings.junkPreset == preset,
+                                    onClick = { onJunkPresetSelected(preset) },
+                                    label = { Text(preset.label) }
+                                )
+                            }
+                        }
+
+                        AnimatedVisibility(visible = settings.junkPreset == JunkPreset.CUSTOM) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedTextField(
+                                    value = settings.customJc,
+                                    onValueChange = {
+                                        onCustomJunkChanged(it, settings.customJmin, settings.customJmax)
+                                    },
+                                    label = { Text("Jc") },
+                                    singleLine = true,
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                    modifier = Modifier.weight(1f)
+                                )
+                                OutlinedTextField(
+                                    value = settings.customJmin,
+                                    onValueChange = {
+                                        onCustomJunkChanged(settings.customJc, it, settings.customJmax)
+                                    },
+                                    label = { Text("Jmin") },
+                                    singleLine = true,
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                    modifier = Modifier.weight(1f)
+                                )
+                                OutlinedTextField(
+                                    value = settings.customJmax,
+                                    onValueChange = {
+                                        onCustomJunkChanged(settings.customJc, settings.customJmin, it)
+                                    },
+                                    label = { Text("Jmax") },
+                                    singleLine = true,
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+
+                        AnimatedVisibility(visible = settings.hasJunkMtuConflict) {
+                            Surface(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(12.dp),
+                                color = MaterialTheme.colorScheme.errorContainer
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(10.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.WarningAmber,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onErrorContainer,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Text(
+                                        text = "Jmax (${settings.effectiveJmax}) слишком велик для MTU ${settings.resolvedMtu}.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onErrorContainer
+                                    )
+                                }
+                            }
+                        }
+
+                        // AWG 3.1 поля (Custom)
+                        AnimatedVisibility(visible = settings.awg3Mode == Awg3Mode.CUSTOM) {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedTextField(
+                                    value = settings.customContentPadding,
+                                    onValueChange = {
+                                        onCustomAwg3Changed(it, settings.customRekeyAfterTime)
+                                    },
+                                    label = { Text("ContentPaddingAddition (байт)") },
+                                    placeholder = { Text("27-97") },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                OutlinedTextField(
+                                    value = settings.customRekeyAfterTime,
+                                    onValueChange = {
+                                        onCustomAwg3Changed(settings.customContentPadding, it)
+                                    },
+                                    label = { Text("RekeyAfterTime (сек.)") },
+                                    placeholder = { Text("110-140") },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                if (!showProtonCompatibilityNotice) {
+                                    SwitchRow(
+                                        title = "DisableCookies (экспериментально)",
+                                        subtitle = "Только для своего AWG-сервера (WARP/Proton отключают автоматически)",
+                                        checked = settings.customDisableCookies,
+                                        onCheckedChange = onCustomDisableCookiesToggled
+                                    )
+                                }
+                            }
+                        }
+
+                        // Custom SNI (I1)
+                        SwitchRow(
+                            title = "Свой SNI-домен (I1)",
+                            subtitle = "Маскировка QUIC под выбранный домен",
+                            checked = settings.customI1Enabled,
+                            onCheckedChange = onCustomI1Toggled
+                        )
+                        AnimatedVisibility(visible = settings.customI1Enabled) {
                             OutlinedTextField(
-                                value = settings.customEndpoint,
-                                onValueChange = onCustomEndpointChanged,
-                                label = { Text("Свой Endpoint") },
-                                placeholder = { Text("Авто (54 порта WARP)") },
-                                supportingText = {
-                                    Text("Например, 162.159.192.1:2408. Пусто — авто.")
-                                },
+                                value = settings.customI1Domain,
+                                onValueChange = onCustomI1DomainChanged,
+                                label = { Text("Домен SNI") },
+                                placeholder = { Text("ozon.ru") },
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth()
                             )
+                        }
 
-                            SwitchSettingRow(
-                                title = "Собственный I1 (SNI)",
-                                subtitle = "Для LTE лучше российские домены",
-                                checked = settings.customI1Enabled,
-                                onCheckedChange = onCustomI1Toggled
-                            )
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
 
-                            AnimatedVisibility(visible = settings.customI1Enabled) {
-                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    OutlinedTextField(
-                                        value = settings.customI1Domain,
-                                        onValueChange = onCustomI1DomainChanged,
-                                        label = { Text("Домен для I1") },
-                                        placeholder = { Text("dnevnik.ru") },
-                                        supportingText = {
-                                            Text("Выберите домен или введите свой")
-                                        },
-                                        singleLine = true,
-                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
-                                        modifier = Modifier.fillMaxWidth()
-                                    )
-
-                                    FlowRow(
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                                    ) {
-                                        QUICK_SNI_DOMAINS.forEach { domain ->
-                                            AssistChip(
-                                                onClick = { onCustomI1DomainChanged(domain) },
-                                                label = { Text(domain) }
-                                            )
-                                        }
-                                    }
-
-                                    if (customI1Preview.isNotBlank()) {
-                                        Surface(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            shape = RoundedCornerShape(12.dp),
-                                            color = MaterialTheme.colorScheme.surfaceContainerLowest,
-                                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
-                                        ) {
-                                            Box(
-                                                modifier = Modifier
-                                                    .horizontalScroll(rememberScrollState())
-                                                    .padding(10.dp)
-                                            ) {
-                                                Text(
-                                                    text = customI1Preview,
-                                                    fontFamily = FontFamily.Monospace,
-                                                    fontSize = 11.sp,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-
-                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-
-                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text(
-                                    text = "Сервер",
-                                    style = MaterialTheme.typography.titleSmall
-                                )
-                                Text(
-                                    text = "Cloudflare WARP или llimonix (@warp_generator_bot).",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                        // DNS
+                        Text(
+                            text = "DNS",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            DnsOption.entries.forEach { option ->
+                                FilterChip(
+                                    selected = settings.dns == option,
+                                    onClick = { onDnsSelected(option) },
+                                    label = { Text(option.label) }
                                 )
                             }
-                            val serverSelectionEnabled = !settings.dns.isBlocking
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                        }
+
+                        AnimatedVisibility(visible = settings.dns == DnsOption.CUSTOM) {
+                            val customValid = settings.customDns.isBlank() ||
+                                GeneratorSettings.sanitizeCustomDns(
+                                    settings.customDns,
+                                    settings.ipv6Enabled
+                                ) != null
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                ServerOption.entries.forEach { option ->
-                                    FilterChip(
-                                        selected = settings.server == option,
-                                        onClick = { onServerSelected(option) },
-                                        enabled = serverSelectionEnabled,
-                                        label = { Text(option.label) }
-                                    )
+                                OutlinedTextField(
+                                    value = settings.customDns,
+                                    onValueChange = onCustomDnsChanged,
+                                    label = { Text("IP-адреса DNS через запятую") },
+                                    placeholder = { Text("94.140.14.14, 94.140.15.15") },
+                                    singleLine = true,
+                                    isError = !customValid,
+                                    supportingText = {
+                                        Text(
+                                            text = if (customValid) {
+                                                "Поддерживаются IPv4 и IPv6 через запятую"
+                                            } else {
+                                                "Введите корректные IP-адреса (например: 94.140.14.14, 1.1.1.1)"
+                                            }
+                                        )
+                                    },
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    listOf(
+                                        "AdGuard" to "94.140.14.14, 94.140.15.15",
+                                        "Quad9" to "9.9.9.9, 149.112.112.112",
+                                        "ControlD" to "76.76.2.2, 76.76.10.2"
+                                    ).forEach { (title, ips) ->
+                                        FilterChip(
+                                            selected = settings.customDns.trim() == ips,
+                                            onClick = { onCustomDnsChanged(ips) },
+                                            label = { Text(title) }
+                                        )
+                                    }
                                 }
                             }
-                            ExternalHintLink(
-                                text = "Бот @warp_generator_bot для llimonix",
-                                onClick = {
-                                    runCatching { uriHandler.openUri(BOT_URL) }
-                                        .onFailure { onOpenUrlFailed() }
-                                }
+                        }
+
+                        FilledTonalButton(
+                            onClick = onApplyDnsToCurrentProfile,
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
+                            contentPadding = PaddingValues(vertical = 10.dp)
+                        ) {
+                            Text("Применить DNS к текущему профилю")
+                        }
+
+                        // MTU & Custom Endpoint
+                        OutlinedTextField(
+                            value = settings.mtu,
+                            onValueChange = onMtuChanged,
+                            label = { Text("MTU (пусто = 1280)") },
+                            placeholder = { Text("1280") },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        OutlinedTextField(
+                            value = settings.customEndpoint,
+                            onValueChange = onCustomEndpointChanged,
+                            label = { Text("Свой WARP Endpoint (опционально)") },
+                            placeholder = { Text("162.159.192.1:2408") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        SwitchRow(
+                            title = "IPv6",
+                            subtitle = "Маршрутизировать IPv6 внутри туннеля",
+                            checked = settings.ipv6Enabled,
+                            onCheckedChange = onIpv6Toggled
+                        )
+
+                        SwitchRow(
+                            title = "PersistentKeepalive",
+                            subtitle = "Поддерживать NAT-сессию активной",
+                            checked = settings.keepaliveEnabled,
+                            onCheckedChange = onKeepaliveToggled
+                        )
+                        AnimatedVisibility(visible = settings.keepaliveEnabled) {
+                            OutlinedTextField(
+                                value = settings.keepaliveSeconds,
+                                onValueChange = onKeepaliveSecondsChanged,
+                                label = { Text("Интервал Keepalive (сек.)") },
+                                placeholder = { Text("25") },
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                modifier = Modifier.fillMaxWidth()
                             )
+                        }
+
+                        SwitchRow(
+                            title = "Исключить локальную сеть (LAN)",
+                            subtitle = "Прямой доступ к роутеру и локальным устройствам",
+                            checked = settings.excludeLan,
+                            onCheckedChange = onExcludeLanToggled
+                        )
+
+                        SwitchRow(
+                            title = "Автопочинка и резерв",
+                            subtitle = "Автоматическая ротация при сбое Handshake",
+                            checked = settings.autoFailoverEnabled,
+                            onCheckedChange = onAutoFailoverToggled
+                        )
+                    }
+                }
+            }
+        }
+
+        // 5.3. Приложение
+        item(key = "settings_app") {
+            val context = LocalContext.current
+            val lifecycleOwner = LocalLifecycleOwner.current
+            var ignoringBattery by remember {
+                mutableStateOf(BackgroundWorkHelper.isIgnoringBatteryOptimizations(context))
+            }
+            val autostartAvailable = remember(context) {
+                BackgroundWorkHelper.autostartIntent(context) != null
+            }
+            DisposableEffect(lifecycleOwner, context) {
+                val observer = LifecycleEventObserver { _, event ->
+                    if (event == Lifecycle.Event.ON_RESUME) {
+                        ignoringBattery = BackgroundWorkHelper.isIgnoringBatteryOptimizations(context)
+                    }
+                }
+                lifecycleOwner.lifecycle.addObserver(observer)
+                onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+            }
+
+            SettingsGroupCard(
+                title = "Приложение",
+                subtitle = "Автозапуск, фоновая работа, справка и оформление"
+            ) {
+                SwitchRow(
+                    title = "Автозапуск после перезагрузки и обновления",
+                    subtitle = "Поднимать VPN, если туннель был включён до перезагрузки",
+                    checked = settings.autoStartOnBoot,
+                    onCheckedChange = onAutoStartOnBootToggled
+                )
+
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainer
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "Фоновая работа",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = if (ignoringBattery) {
+                                "Ограничения батареи отключены — туннель защищён от остановки системой."
+                            } else {
+                                "Оптимизация батареи активна — система может прерывать VPN в фоне."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (ignoringBattery) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+                        )
+                        if (!ignoringBattery) {
+                            FilledTonalButton(
+                                onClick = { BackgroundWorkHelper.openBatteryOptimizationSettings(context) },
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(GlwarpTokens.ButtonRadius)
+                            ) {
+                                Text("Отключить ограничения батареи")
+                            }
+                        }
+                        if (autostartAvailable) {
+                            OutlinedButton(
+                                onClick = { BackgroundWorkHelper.openAutostartSettings(context) },
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(GlwarpTokens.ButtonRadius)
+                            ) {
+                                Text("Настройки автозапуска")
+                            }
                         }
                     }
                 }
-            }
-        }
 
-        item(key = "awg_bottom_spacer") { Spacer(modifier = Modifier.size(4.dp)) }
-    }
-}
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
 
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun NetworkSettingsContent(
-    settings: GeneratorSettings,
-    onDnsSelected: (DnsOption) -> Unit,
-    onMtuChanged: (String) -> Unit,
-    onIpv6Toggled: (Boolean) -> Unit,
-    onKeepaliveToggled: (Boolean) -> Unit,
-    onKeepaliveSecondsChanged: (String) -> Unit,
-    onShowHelp: (HelpTopic) -> Unit
-) {
-    LazyColumn(
-        modifier = Modifier
-            .fillMaxSize()
-            .imePadding(),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
-    ) {
-        // DNS Card
-        item(key = "net_dns") {
-            SettingsCard(
-                title = "DNS",
-                subtitle = "DNS для новых профилей",
-                onHelpClick = { onShowHelp(GlwarpHelpTopics.settingsDns) }
-            ) {
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    DnsOption.entries.forEach { option ->
-                        FilterChip(
-                            selected = settings.dns == option,
-                            onClick = { onDnsSelected(option) },
-                            label = { Text(option.label) }
-                        )
-                    }
-                }
+                SettingsNavigationRow(
+                    icon = Icons.AutoMirrored.Rounded.HelpOutline,
+                    title = "Справка / FAQ",
+                    subtitle = "Ответы по подключению, Handshake и DPI",
+                    onClick = { showHelpCatalog = true }
+                )
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+
+                SettingsNavigationRow(
+                    icon = Icons.Rounded.Favorite,
+                    iconTint = heartTint,
+                    title = "Наши проекты",
+                    subtitle = "Telegram-канал, GhostNodeVPN, TurnPlus, GitHub",
+                    onClick = onOpenProjectsSheet
+                )
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+
+                SettingsNavigationRow(
+                    icon = Icons.Rounded.Share,
+                    title = "Экспорт диагностических логов",
+                    subtitle = "Скопировать отчёт диагностики в буфер",
+                    onClick = onExportDiagnosticLogs
+                )
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+
+                // Theme selector
                 Text(
-                    text = dnsOptionDescription(settings.dns),
-                    style = MaterialTheme.typography.bodySmall,
+                    text = "Тема оформления",
+                    style = MaterialTheme.typography.labelLarge,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                if (settings.dns.isBlocking) {
-                    Text(
-                        text = "Блокирующий DNS отключает выбор сервера и сайтов.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                }
-            }
-        }
-
-        // MTU Card
-        item(key = "net_mtu") {
-            SettingsCard(
-                title = "MTU",
-                subtitle = "Размер пакета туннеля"
-            ) {
-                OutlinedTextField(
-                    value = settings.mtu,
-                    onValueChange = onMtuChanged,
-                    label = { Text("MTU") },
-                    placeholder = { Text("1280") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    modifier = Modifier.fillMaxWidth()
-                )
-
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    listOf(
-                        "1280" to "1280 · стабильный",
-                        "1360" to "1360 · баланс",
-                        "1420" to "1420 · чистые сети"
-                    ).forEach { (presetValue, presetLabel) ->
-                        AssistChip(
-                            onClick = { onMtuChanged(presetValue) },
-                            label = { Text(presetLabel) }
-                        )
-                    }
-                }
-
-                AnimatedVisibility(visible = settings.hasJunkMtuConflict) {
-                    JunkMtuWarningBanner(
-                        jmax = settings.effectiveJmax,
-                        mtu = settings.resolvedMtu,
-                        overhead = settings.junkMtuOverheadBytes
-                    )
-                }
-            }
-        }
-
-        // Transport Card
-        item(key = "net_transport") {
-            SettingsCard(
-                title = "Транспорт",
-                subtitle = "IPv6 и keepalive"
-            ) {
-                SwitchSettingRow(
-                    title = "IPv6",
-                    subtitle = "Отключите, если IPv6 работает нестабильно",
-                    checked = settings.ipv6Enabled,
-                    onCheckedChange = onIpv6Toggled
-                )
-
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-
-                SwitchSettingRow(
-                    title = "PersistentKeepalive",
-                    subtitle = "Удерживает туннель через NAT (обычно 25 с)",
-                    checked = settings.keepaliveEnabled,
-                    onCheckedChange = onKeepaliveToggled
-                )
-
-                AnimatedVisibility(visible = settings.keepaliveEnabled) {
-                    OutlinedTextField(
-                        value = settings.keepaliveSeconds,
-                        onValueChange = onKeepaliveSecondsChanged,
-                        label = { Text("Интервал (секунды или диапазон)") },
-                        placeholder = { Text("25") },
-                        supportingText = {
-                            Text("Например: 25 или 20-30")
-                        },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-            }
-        }
-
-        item(key = "net_bottom_spacer") { Spacer(modifier = Modifier.size(4.dp)) }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun AppSettingsContent(
-    settings: GeneratorSettings,
-    onThemeModeChanged: (AppThemeMode) -> Unit,
-    onDynamicColorToggled: (Boolean) -> Unit,
-    onResetSettings: () -> Unit
-) {
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
-    ) {
-        item(key = "app_appearance") {
-            SettingsCard(title = "Внешний вид") {
-                Text(
-                    text = "Тема приложения",
-                    style = MaterialTheme.typography.titleSmall
-                )
-                val themeModes = listOf(
+                val themes = listOf(
                     AppThemeMode.SYSTEM to "Системная",
                     AppThemeMode.LIGHT to "Светлая",
                     AppThemeMode.DARK to "Тёмная"
                 )
                 SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                    themeModes.forEachIndexed { index, (mode, label) ->
+                    themes.forEachIndexed { index, (mode, label) ->
                         SegmentedButton(
                             selected = settings.themeMode == mode,
                             onClick = { onThemeModeChanged(mode) },
-                            shape = SegmentedButtonDefaults.itemShape(
-                                index = index,
-                                count = themeModes.size
-                            )
+                            shape = SegmentedButtonDefaults.itemShape(index = index, count = themes.size)
                         ) {
-                            Text(
-                                text = label,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                            Text(label, style = MaterialTheme.typography.labelSmall, maxLines = 1)
                         }
                     }
                 }
 
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                    SwitchSettingRow(
+                    SwitchRow(
                         title = "Динамические цвета (Material You)",
-                        subtitle = "Использовать палитру обоев Android 12+",
+                        subtitle = "Подстраивать палитру под обои",
                         checked = settings.dynamicColor,
                         onCheckedChange = onDynamicColorToggled
                     )
                 }
-            }
-        }
 
-        item(key = "app_reset") {
-            SettingsCard(title = "Сброс параметров") {
-                Text(
-                    text = "Вернёт параметры профиля к значениям по умолчанию.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+
+                // Updates + Version
+                UpdateSection(
+                    appVersionName = appVersionName,
+                    updateCheckState = updateCheckState,
+                    updateInstallState = updateInstallState,
+                    onCheckForUpdates = onCheckForUpdates,
+                    onDownloadAndInstallUpdate = onDownloadAndInstallUpdate,
+                    onCancelUpdateDownload = onCancelUpdateDownload,
+                    onInstallDownloadedUpdate = onInstallDownloadedUpdate
                 )
+
                 OutlinedButton(
                     onClick = onResetSettings,
                     modifier = Modifier.fillMaxWidth(),
@@ -847,24 +762,41 @@ private fun AppSettingsContent(
                         contentDescription = null,
                         modifier = Modifier.size(18.dp)
                     )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text("Сбросить настройки конфига")
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Сбросить настройки")
                 }
             }
         }
     }
+
+    if (showHelpCatalog) {
+        HelpCatalogBottomSheet(
+            topics = GlwarpHelpTopics.allTopics,
+            onSelectTopic = { topic ->
+                showHelpCatalog = false
+                selectedHelpTopic = topic
+            },
+            onDismiss = { showHelpCatalog = false }
+        )
+    }
+
+    selectedHelpTopic?.let { topic ->
+        HelpBottomSheet(
+            topic = topic,
+            onDismiss = { selectedHelpTopic = null }
+        )
+    }
 }
 
 @Composable
-private fun SettingsCard(
+private fun SettingsGroupCard(
     title: String,
-    subtitle: String? = null,
-    onHelpClick: (() -> Unit)? = null,
+    subtitle: String,
     content: @Composable () -> Unit
 ) {
     Card(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(20.dp),
+        shape = RoundedCornerShape(GlwarpTokens.CardRadius),
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surfaceContainerLow
         )
@@ -875,116 +807,89 @@ private fun SettingsCard(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(2.dp)
-                ) {
-                    Text(
-                        text = title,
-                        style = MaterialTheme.typography.titleMedium
-                    )
-                    if (!subtitle.isNullOrBlank()) {
-                        Text(
-                            text = subtitle,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-                if (onHelpClick != null) {
-                    HelpIconButton(
-                        onClick = onHelpClick,
-                        contentDescription = "Справка: $title"
-                    )
-                }
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
             content()
         }
     }
 }
 
-private fun awg3ModeDescription(mode: Awg3Mode): String = when (mode) {
-    Awg3Mode.OFF -> "AWG 2.0: маскировка только стартовых пакетов."
-    Awg3Mode.STANDARD -> "ContentPadding 16-64 и плавающие тайминги. Рекомендуется."
-    Awg3Mode.ENHANCED -> "Усиленный padding 27-97 и все таймеры."
-    Awg3Mode.CUSTOM -> "Ручные ContentPaddingAddition и RekeyAfterTime."
-}
-
-private fun junkPresetDescription(preset: JunkPreset): String = when (preset) {
-    JunkPreset.STANDARD -> "Баланс для большинства сетей."
-    JunkPreset.BALANCED -> "Усиленный пресет 16/40/70."
-    JunkPreset.HEAVY -> "Максимальная плотность 120/25/1000."
-    JunkPreset.LIGHT -> "Подобран для МГТС и МТС."
-    JunkPreset.MINIMAL -> "Минимум мусора (3/8/30) — быстрый старт."
-    JunkPreset.NONE -> "Без мусора (Jc = 0)."
-    JunkPreset.CUSTOM -> "Ручной ввод Jc / Jmin / Jmax."
-}
-
-private fun dnsOptionDescription(option: DnsOption): String = when (option) {
-    DnsOption.CLOUDFLARE -> "1.1.1.1 — быстрый DNS Cloudflare."
-    DnsOption.GOOGLE -> "8.8.8.8 — стабильный DNS Google."
-    DnsOption.TRANSIT -> "4.2.2.1 и пул транзитных DNS."
-    DnsOption.MALW -> "dns.malw.link — разблокировка, блокирующий режим."
-    DnsOption.BEZMEZHAU -> "bezmezhau.com — разблокировка сервисов."
-    DnsOption.GEOHIDE -> "geohide.ru — разблокировка, блокирующий режим."
-    DnsOption.GEODEMA -> "dns.geodema.love — разблокировка сервисов."
-}
-
 @Composable
-private fun JunkMtuWarningBanner(
-    jmax: Int,
-    mtu: Int,
-    overhead: Int
+private fun SettingsNavigationRow(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    iconTint: Color = MaterialTheme.colorScheme.primary,
+    onClick: () -> Unit
 ) {
-    val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
-    val warnColor = if (isDark) Color(0xFFFFB74D) else Color(0xFFEF6C00)
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(12.dp),
-        color = warnColor.copy(alpha = 0.14f),
-        border = BorderStroke(1.dp, warnColor.copy(alpha = 0.35f))
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.Top,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        Surface(
+            modifier = Modifier.size(36.dp),
+            shape = RoundedCornerShape(10.dp),
+            color = iconTint.copy(alpha = 0.14f)
         ) {
-            Icon(
-                imageVector = Icons.Rounded.WarningAmber,
-                contentDescription = null,
-                tint = warnColor,
-                modifier = Modifier
-                    .padding(top = 1.dp)
-                    .size(18.dp)
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = iconTint,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+        }
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.Medium
             )
             Text(
-                text = "Jmax ($jmax) + overhead ($overhead) ≥ MTU ($mtu): уменьшите Jmax или увеличьте MTU.",
+                text = subtitle,
                 style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurface
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
             )
         }
+        Icon(
+            imageVector = Icons.Rounded.ChevronRight,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant
+        )
     }
 }
 
 @Composable
-private fun SwitchSettingRow(
+private fun SwitchRow(
     title: String,
-    subtitle: String? = null,
+    subtitle: String,
     checked: Boolean,
-    enabled: Boolean = true,
     onCheckedChange: (Boolean) -> Unit
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(enabled = enabled) { onCheckedChange(!checked) }
+            .clickable { onCheckedChange(!checked) }
             .padding(vertical = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
@@ -997,57 +902,233 @@ private fun SwitchSettingRow(
         ) {
             Text(
                 text = title,
-                style = MaterialTheme.typography.bodyLarge,
-                color = if (enabled) {
-                    MaterialTheme.colorScheme.onSurface
-                } else {
-                    MaterialTheme.colorScheme.onSurface.copy(alpha = 0.45f)
-                }
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Medium
             )
-            if (!subtitle.isNullOrBlank()) {
-                Text(
-                    text = subtitle,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (enabled) {
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
-                    }
-                )
-            }
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
         }
-        Switch(
-            checked = checked,
-            onCheckedChange = onCheckedChange,
-            enabled = enabled
-        )
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
     }
 }
 
 @Composable
-private fun ExternalHintLink(
-    text: String,
-    onClick: () -> Unit
+private fun UpdateSection(
+    appVersionName: String,
+    updateCheckState: UpdateCheckState,
+    updateInstallState: UpdateInstallState,
+    onCheckForUpdates: () -> Unit,
+    onDownloadAndInstallUpdate: (GitHubRelease) -> Unit,
+    onCancelUpdateDownload: () -> Unit,
+    onInstallDownloadedUpdate: () -> Unit
 ) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onClick)
-            .padding(vertical = 4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Версия приложения",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium
+                )
+                Text(
+                    text = "v$appVersionName",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            FilledTonalButton(
+                onClick = onCheckForUpdates,
+                enabled = updateCheckState !is UpdateCheckState.Checking &&
+                    updateInstallState !is UpdateInstallState.Downloading,
+                shape = RoundedCornerShape(12.dp),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+            ) {
+                if (updateCheckState is UpdateCheckState.Checking) {
+                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                } else {
+                    Icon(
+                        imageVector = Icons.Rounded.Refresh,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Обновления", style = MaterialTheme.typography.labelMedium)
+                }
+            }
+        }
+
+        when (updateCheckState) {
+            is UpdateCheckState.UpToDate -> {
+                Text(
+                    text = "Установлена актуальная версия",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+
+            is UpdateCheckState.Error -> {
+                Text(
+                    text = updateCheckState.message,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
+
+            is UpdateCheckState.UpdateAvailable -> {
+                val release = updateCheckState.release
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.4f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.4f))
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "Доступна версия ${release.version}",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        when (updateInstallState) {
+                            is UpdateInstallState.Downloading -> {
+                                val progress = updateInstallState.progress
+                                if (progress != null) {
+                                    LinearProgressIndicator(
+                                        progress = { progress },
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                } else {
+                                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                                }
+                                OutlinedButton(
+                                    onClick = onCancelUpdateDownload,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text("Отменить загрузку")
+                                }
+                            }
+
+                            is UpdateInstallState.ReadyToInstall -> {
+                                FilledTonalButton(
+                                    onClick = onInstallDownloadedUpdate,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text("Установить обновление")
+                                }
+                            }
+
+                            else -> {
+                                FilledTonalButton(
+                                    onClick = { onDownloadAndInstallUpdate(release) },
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Download,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Скачать и установить")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            else -> Unit
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun HelpCatalogBottomSheet(
+    topics: List<HelpTopic>,
+    onSelectTopic: (HelpTopic) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow
     ) {
-        Text(
-            text = text,
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.primary,
-            modifier = Modifier.weight(1f)
-        )
-        Icon(
-            imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
-            contentDescription = "Открыть ссылку",
-            tint = MaterialTheme.colorScheme.primary,
-            modifier = Modifier.size(14.dp)
-        )
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "Справка и FAQ",
+                    style = MaterialTheme.typography.titleLarge
+                )
+                IconButton(onClick = onDismiss) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "Закрыть"
+                    )
+                }
+            }
+
+            topics.forEach { topic ->
+                Surface(
+                    onClick = { onSelectTopic(topic) },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainer
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = topic.title,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            if (!topic.subtitle.isNullOrBlank()) {
+                                Text(
+                                    text = topic.subtitle,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        Icon(
+                            imageVector = Icons.Rounded.ChevronRight,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+        }
     }
 }

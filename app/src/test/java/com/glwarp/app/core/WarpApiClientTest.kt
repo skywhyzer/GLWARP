@@ -170,6 +170,7 @@ class WarpApiClientTest {
 
     @Test
     fun `falls back to mirror when Cloudflare throws IOException`() = runTest {
+        val progress = mutableListOf<String>()
         val client = buildClient { request ->
             when (request.url.toString().trimEnd('/')) {
                 "https://mock.cloudflare.test/reg" -> throw IOException("simulated TLS reset")
@@ -177,16 +178,231 @@ class WarpApiClientTest {
                 else -> error("Unexpected URL: ${request.url}")
             }
         }
+        val splitClient = buildClient { request ->
+            when (request.url.toString().trimEnd('/')) {
+                "https://mock.cloudflare.test/reg" -> throw IOException("split also reset")
+                else -> error("Unexpected URL: ${request.url}")
+            }
+        }
 
         val apiClient = WarpApiClient(
             client = client,
             cloudflareRegUrl = "https://mock.cloudflare.test/reg",
-            mirrorEndpoints = listOf("https://mirror1.test")
+            mirrorEndpoints = listOf("https://mirror1.test"),
+            tlsSplitClient = splitClient
+        )
+
+        val creds = apiClient.fetchWarpConfig(onProgress = { progress += it })
+        assertEquals(WarpKeySource.MIRROR, creds.source)
+        assertEquals("mirror_priv_key=", creds.privKey)
+        assertTrue(progress.any { it.contains("TLS-split") })
+    }
+
+    @Test
+    fun `retries Cloudflare with TLS-split client on network error and succeeds without mirrors`() = runTest {
+        val progress = mutableListOf<String>()
+        var primaryCalls = 0
+        var splitCalls = 0
+        var mirrorCalls = 0
+
+        val client = buildClient { request ->
+            when (request.url.toString().trimEnd('/')) {
+                "https://mock.cloudflare.test/reg" -> {
+                    primaryCalls++
+                    throw IOException("connection reset by DPI")
+                }
+                "https://mirror1.test" -> {
+                    mirrorCalls++
+                    jsonResponse(request, 200, mirrorSuccessJson())
+                }
+                else -> error("Unexpected URL: ${request.url}")
+            }
+        }
+        val splitClient = buildClient { request ->
+            splitCalls++
+            jsonResponse(request, 200, cloudflareSuccessJson())
+        }
+
+        val apiClient = WarpApiClient(
+            client = client,
+            cloudflareRegUrl = "https://mock.cloudflare.test/reg",
+            mirrorEndpoints = listOf("https://mirror1.test"),
+            tlsSplitClient = splitClient
+        )
+
+        val creds = apiClient.fetchWarpConfig(onProgress = { progress += it })
+        assertEquals(WarpKeySource.LOCAL_CLOUDFLARE, creds.source)
+        assertEquals(1, primaryCalls)
+        assertEquals(1, splitCalls)
+        assertEquals(0, mirrorCalls)
+        assertTrue(progress.any { it.contains("TLS-split") })
+    }
+
+    @Test
+    fun `HTTP 403 skips TLS-split retry and falls back directly to mirrors`() = runTest {
+        var splitCalls = 0
+        val client = buildClient { request ->
+            when (request.url.toString().trimEnd('/')) {
+                "https://mock.cloudflare.test/reg" -> jsonResponse(request, 403, """{"error":"forbidden"}""")
+                "https://mirror1.test" -> jsonResponse(request, 200, mirrorSuccessJson())
+                else -> error("Unexpected URL: ${request.url}")
+            }
+        }
+        val splitClient = buildClient { request ->
+            splitCalls++
+            jsonResponse(request, 200, cloudflareSuccessJson())
+        }
+
+        val apiClient = WarpApiClient(
+            client = client,
+            cloudflareRegUrl = "https://mock.cloudflare.test/reg",
+            mirrorEndpoints = listOf("https://mirror1.test"),
+            tlsSplitClient = splitClient
         )
 
         val creds = apiClient.fetchWarpConfig()
         assertEquals(WarpKeySource.MIRROR, creds.source)
-        assertEquals("mirror_priv_key=", creds.privKey)
+        assertEquals(0, splitCalls)
+    }
+
+    @Test
+    fun `retries mirror request with TLS-split client on network error and succeeds`() = runTest {
+        val progress = mutableListOf<String>()
+        var mirror1PrimaryCalls = 0
+        var mirror2PrimaryCalls = 0
+        var mirrorSplitCalls = 0
+
+        val client = buildClient { request ->
+            when (request.url.toString().trimEnd('/')) {
+                "https://mock.cloudflare.test/reg" -> jsonResponse(request, 403, """{"error":"forbidden"}""")
+                "https://mirror1.test" -> {
+                    mirror1PrimaryCalls++
+                    throw IOException("mirror reset by DPI")
+                }
+                "https://mirror2.test" -> {
+                    mirror2PrimaryCalls++
+                    jsonResponse(request, 200, mirrorSuccessJson())
+                }
+                else -> error("Unexpected URL: ${request.url}")
+            }
+        }
+        val splitClient = buildClient { request ->
+            mirrorSplitCalls++
+            assertEquals("https://mirror1.test", request.url.toString().trimEnd('/'))
+            jsonResponse(request, 200, mirrorSuccessJson())
+        }
+
+        val apiClient = WarpApiClient(
+            client = client,
+            cloudflareRegUrl = "https://mock.cloudflare.test/reg",
+            mirrorEndpoints = listOf("https://mirror1.test", "https://mirror2.test"),
+            tlsSplitClient = splitClient
+        )
+
+        val creds = apiClient.fetchWarpConfig(onProgress = { progress += it })
+        assertEquals(WarpKeySource.MIRROR, creds.source)
+        assertEquals(1, mirror1PrimaryCalls)
+        assertEquals(1, mirrorSplitCalls)
+        assertEquals(0, mirror2PrimaryCalls)
+        assertTrue(progress.any { it.contains("TLS-split") })
+    }
+
+    @Test
+    fun `HTTP 500 or 403 on mirror skips TLS-split client and moves to next mirror`() = runTest {
+        for (statusCode in listOf(500, 403)) {
+            var mirror1PrimaryCalls = 0
+            var mirror2PrimaryCalls = 0
+            var mirrorSplitCalls = 0
+
+            val client = buildClient { request ->
+                when (request.url.toString().trimEnd('/')) {
+                    "https://mock.cloudflare.test/reg" -> jsonResponse(request, 403, """{"error":"forbidden"}""")
+                    "https://mirror1.test" -> {
+                        mirror1PrimaryCalls++
+                        jsonResponse(request, statusCode, "mirror error")
+                    }
+                    "https://mirror2.test" -> {
+                        mirror2PrimaryCalls++
+                        jsonResponse(request, 200, mirrorSuccessJson())
+                    }
+                    else -> error("Unexpected URL: ${request.url}")
+                }
+            }
+            val splitClient = buildClient { request ->
+                mirrorSplitCalls++
+                jsonResponse(request, 200, mirrorSuccessJson())
+            }
+
+            val apiClient = WarpApiClient(
+                client = client,
+                cloudflareRegUrl = "https://mock.cloudflare.test/reg",
+                mirrorEndpoints = listOf("https://mirror1.test", "https://mirror2.test"),
+                tlsSplitClient = splitClient
+            )
+
+            val creds = apiClient.fetchWarpConfig()
+            assertEquals(WarpKeySource.MIRROR, creds.source)
+            assertEquals(1, mirror1PrimaryCalls)
+            assertEquals(0, mirrorSplitCalls)
+            assertEquals(1, mirror2PrimaryCalls)
+        }
+    }
+
+    @Test
+    fun `falls back from mirror 1 to mirror 2 when both primary and TLS-split fail with IOException`() = runTest {
+        val logs = mutableListOf<Pair<String, String?>>()
+        var mirror1PrimaryCalls = 0
+        var mirror1SplitCalls = 0
+        var mirror2PrimaryCalls = 0
+
+        val client = buildClient { request ->
+            when (request.url.toString().trimEnd('/')) {
+                "https://mock.cloudflare.test/reg" -> jsonResponse(request, 403, """{"error":"forbidden"}""")
+                "https://mirror1.test" -> {
+                    mirror1PrimaryCalls++
+                    throw IOException("mirror1 reset")
+                }
+                "https://mirror2.test" -> {
+                    mirror2PrimaryCalls++
+                    jsonResponse(request, 200, mirrorSuccessJson())
+                }
+                else -> error("Unexpected URL: ${request.url}")
+            }
+        }
+        val splitClient = buildClient { request ->
+            mirror1SplitCalls++
+            throw IOException("mirror1 split reset")
+        }
+
+        val apiClient = WarpApiClient(
+            client = client,
+            cloudflareRegUrl = "https://mock.cloudflare.test/reg",
+            mirrorEndpoints = listOf("https://mirror1.test", "https://mirror2.test"),
+            tlsSplitClient = splitClient,
+            onLog = { title, detail -> logs += title to detail }
+        )
+
+        val creds = apiClient.fetchWarpConfig()
+        assertEquals(WarpKeySource.MIRROR, creds.source)
+        assertEquals(1, mirror1PrimaryCalls)
+        assertEquals(1, mirror1SplitCalls)
+        assertEquals(1, mirror2PrimaryCalls)
+        assertTrue(logs.any { (it.second ?: "").contains("mirror1 reset") && (it.second ?: "").contains("mirror1 split reset") })
+    }
+
+    @Test
+    fun `default mirror list excludes dead warp-sub and prioritizes fastest live mirrors`() {
+        assertFalse(WarpApiClient.WARP_ENDPOINTS.any { it.contains("warp-sub.warp-api.cfd") })
+        assertEquals(
+            listOf(
+                "https://warp-vercel-murex.warp-api.cfd",
+                "https://warp-netlify.warp-api.cfd",
+                "https://warp-vercel-chi.warp-api.cfd",
+                "https://warp-workers.warp-api.cfd"
+            ),
+            WarpApiClient.WARP_ENDPOINTS
+        )
+        assertEquals(4L, WarpApiClient.DIRECT_CF_TIMEOUT_SECONDS)
     }
 
     @Test

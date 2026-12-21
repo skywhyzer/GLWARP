@@ -170,6 +170,91 @@ class TunnelHealthTrackerTest {
     }
 
     @Test
+    fun `triggers stale handshake recovery only past threshold while respecting offline cooldown and cap`() {
+        val tracker = TunnelHealthTracker(
+            connectStartedAtMillis = 0L,
+            staleHandshakeTimeoutMs = 200_000L,
+            rxStallTimeoutMs = 300_000L,
+            recoveryCooldownMs = 20_000L,
+            maxConsecutiveRecoveries = 2
+        )
+
+        // Exactly at 200s -> still healthy (strictly greater than threshold)
+        assertEquals(
+            TunnelHealthDecision.HEALTHY,
+            tracker.onTick(
+                nowMillis = 201_000L,
+                rxBytes = 0L,
+                txBytes = 0L,
+                latestHandshakeMillis = 1_000L,
+                hasUnderlyingNetwork = true
+            )
+        )
+
+        // Past 200s while offline -> suppressed
+        assertEquals(
+            TunnelHealthDecision.HEALTHY,
+            tracker.onTick(
+                nowMillis = 210_000L,
+                rxBytes = 0L,
+                txBytes = 0L,
+                latestHandshakeMillis = 1_000L,
+                hasUnderlyingNetwork = false
+            )
+        )
+
+        // Past 200s with network -> triggers RECOVER_STALE_HANDSHAKE
+        assertEquals(
+            TunnelHealthDecision.RECOVER_STALE_HANDSHAKE,
+            tracker.onTick(
+                nowMillis = 210_000L,
+                rxBytes = 0L,
+                txBytes = 0L,
+                latestHandshakeMillis = 1_000L,
+                hasUnderlyingNetwork = true
+            )
+        )
+        assertEquals(1, tracker.consecutiveRecoveries)
+
+        // Within recoveryCooldownMs (20s) -> suppressed
+        assertEquals(
+            TunnelHealthDecision.HEALTHY,
+            tracker.onTick(
+                nowMillis = 225_000L,
+                rxBytes = 0L,
+                txBytes = 0L,
+                latestHandshakeMillis = 1_000L,
+                hasUnderlyingNetwork = true
+            )
+        )
+
+        // After cooldown -> second recovery
+        assertEquals(
+            TunnelHealthDecision.RECOVER_STALE_HANDSHAKE,
+            tracker.onTick(
+                nowMillis = 231_000L,
+                rxBytes = 0L,
+                txBytes = 0L,
+                latestHandshakeMillis = 1_000L,
+                hasUnderlyingNetwork = true
+            )
+        )
+        assertEquals(2, tracker.consecutiveRecoveries)
+
+        // Max consecutive recoveries reached -> suppressed
+        assertEquals(
+            TunnelHealthDecision.HEALTHY,
+            tracker.onTick(
+                nowMillis = 300_000L,
+                rxBytes = 0L,
+                txBytes = 0L,
+                latestHandshakeMillis = 1_000L,
+                hasUnderlyingNetwork = true
+            )
+        )
+    }
+
+    @Test
     fun `auto recovery backoff uses 15 30 60 120 seconds then pauses for 10 to 15 minutes and resets`() {
         val backoff = AutoRecoveryBackoff()
         assertEquals(15_000L, (backoff.nextDecision(nowMillis = 1_000L) as AutoRecoveryDecision.Delay).delayMs)
@@ -202,6 +287,84 @@ class TunnelHealthTrackerTest {
         assertEquals("15s first after manual reset", 15_000L, backoff.delayForAttempt(1))
         assertEquals(120_000L, backoff.delayForAttempt(4))
         assertEquals(null, backoff.delayForAttempt(5))
+    }
+
+    @Test
+    fun `manual connect fast recovery burst then continues progressive ladder`() {
+        val backoff = AutoRecoveryBackoff()
+        backoff.armFastFirstRecovery()
+
+        for (expectedAttempt in 1..AutoRecoveryBackoff.DEFAULT_FAST_ATTEMPTS) {
+            val fast = backoff.nextDecision(nowMillis = 1_000L) as AutoRecoveryDecision.Delay
+            assertEquals(AutoRecoveryBackoff.DEFAULT_FAST_FIRST_DELAY_MS, fast.delayMs)
+            assertTrue(fast.delayMs in 2_000L..3_000L)
+            assertEquals(expectedAttempt, fast.attemptNumber)
+        }
+
+        // Once the fast burst is consumed, the ladder continues at 30s instead of restarting at 15s.
+        assertEquals(
+            30_000L,
+            (backoff.nextDecision(nowMillis = 1_000L) as AutoRecoveryDecision.Delay).delayMs
+        )
+        assertEquals(
+            60_000L,
+            (backoff.nextDecision(nowMillis = 1_000L) as AutoRecoveryDecision.Delay).delayMs
+        )
+        assertEquals(
+            120_000L,
+            (backoff.nextDecision(nowMillis = 1_000L) as AutoRecoveryDecision.Delay).delayMs
+        )
+        val paused = backoff.nextDecision(nowMillis = 1_000L) as AutoRecoveryDecision.Paused
+        assertTrue(paused.justStarted)
+        assertEquals(1_000L + backoff.pauseDurationMs, paused.pauseUntilMillis)
+    }
+
+    @Test
+    fun `fast recovery burst is consumed cleanly and reset restores normal ladder`() {
+        val backoff = AutoRecoveryBackoff()
+        backoff.armFastFirstRecovery()
+        repeat(AutoRecoveryBackoff.DEFAULT_FAST_ATTEMPTS) {
+            assertEquals(
+                AutoRecoveryBackoff.DEFAULT_FAST_FIRST_DELAY_MS,
+                (backoff.nextDecision(nowMillis = 0L) as AutoRecoveryDecision.Delay).delayMs
+            )
+        }
+        // Consuming the fast burst must not re-arm it.
+        assertEquals(
+            30_000L,
+            (backoff.nextDecision(nowMillis = 0L) as AutoRecoveryDecision.Delay).delayMs
+        )
+
+        // Successful verification / disconnect / network change reset the ladder and the arm.
+        backoff.reset()
+        assertEquals(
+            15_000L,
+            (backoff.nextDecision(nowMillis = 0L) as AutoRecoveryDecision.Delay).delayMs
+        )
+
+        // A later manual connect can arm the fast burst again.
+        backoff.armFastFirstRecovery(attempts = 1)
+        assertEquals(
+            AutoRecoveryBackoff.DEFAULT_FAST_FIRST_DELAY_MS,
+            (backoff.nextDecision(nowMillis = 0L) as AutoRecoveryDecision.Delay).delayMs
+        )
+        assertEquals(
+            30_000L,
+            (backoff.nextDecision(nowMillis = 0L) as AutoRecoveryDecision.Delay).delayMs
+        )
+    }
+
+    @Test
+    fun `reset discards an armed fast first recovery so network change stays on the normal ladder`() {
+        val backoff = AutoRecoveryBackoff()
+        backoff.armFastFirstRecovery()
+
+        // Network-change recovery resets the backoff state before reconnecting immediately (0ms).
+        backoff.reset()
+
+        val afterNetworkChange = backoff.nextDecision(nowMillis = 5_000L) as AutoRecoveryDecision.Delay
+        assertEquals(15_000L, afterNetworkChange.delayMs)
+        assertEquals(1, afterNetworkChange.attemptNumber)
     }
 
     @Test
@@ -261,7 +424,7 @@ class TunnelHealthTrackerTest {
     }
 
     @Test
-    fun `proton recovery keeps configured endpoint and port instead of rotating remote ports`() {
+    fun `proton recovery rotates remote port away from blocked port while keeping AWG 3_1 on early attempt`() {
         val base = """
             [Interface]
             PrivateKey = abc
@@ -272,7 +435,7 @@ class TunnelHealthTrackerTest {
 
             [Peer]
             PublicKey = def
-            Endpoint = 185.107.56.28:500
+            Endpoint = 185.107.56.28:51820
         """.trimIndent()
 
         val mutation = GlwarpVpnManager.buildProtonRecoveryMutation(
@@ -282,8 +445,8 @@ class TunnelHealthTrackerTest {
             currentLocalPort = null
         )
 
-        assertEquals("185.107.56.28:500", AwgConfigSanitizer.extractEndpoint(mutation.configText))
-        assertEquals(500, AwgConfigSanitizer.extractEndpointPort(mutation.configText))
+        assertEquals("185.107.56.28:443", AwgConfigSanitizer.extractEndpoint(mutation.configText))
+        assertEquals(443, AwgConfigSanitizer.extractEndpointPort(mutation.configText))
         assertTrue(mutation.configText.contains("ContentPaddingAddition = 16-64"))
         assertTrue(mutation.configText.contains("RekeyAfterTime = 110-140"))
         assertTrue(mutation.configText.contains("KeepaliveTimeout = 8-14"))
