@@ -254,4 +254,67 @@ class SelfHostedServerModelsTest {
         assertFalse(sanitized.contains("priv_key_secret=="))
         assertTrue(sanitized.contains("=[скрыто]"))
     }
+
+    @Test
+    fun `resolveAiProxyVerdict handles all 6 cases accurately without false Gemini error`() {
+        val ruDirectOk = AiProxyCheckResult(
+            needsAiProxy = false,
+            direct = AiProxyDirectCheck(ip = "198.51.100.1", googleCountry = "RU", geminiOk = true)
+        )
+        val activeProxy = AiProxyStatus(
+            installed = true,
+            enabled = true,
+            country = "NL",
+            psiphonStatus = "active",
+            singboxStatus = "active",
+            tproxyStatus = "active",
+            exitIp = "185.100.87.5",
+            exitCountry = "NL"
+        )
+        val working = resolveAiProxyVerdict(activeProxy, ruDirectOk)
+        assertEquals(AiProxyVerdictKind.ACTIVE_WORKING, working.kind)
+        assertTrue(working.title.contains("NL"))
+        assertTrue(working.secondaryNote?.contains("RU") == true)
+
+        val degraded = resolveAiProxyVerdict(
+            activeProxy.copy(psiphonStatus = "inactive"),
+            ruDirectOk
+        )
+        assertEquals(AiProxyVerdictKind.ACTIVE_DEGRADED, degraded.kind)
+
+        val directOkGeoMismatch = resolveAiProxyVerdict(null, ruDirectOk)
+        assertEquals(AiProxyVerdictKind.DIRECT_OK_GEO_MISMATCH, directOkGeoMismatch.kind)
+        assertTrue(directOkGeoMismatch.title.contains("работает напрямую"))
+
+        val directOk = resolveAiProxyVerdict(
+            null,
+            AiProxyCheckResult(direct = AiProxyDirectCheck(googleCountry = "DE", geminiOk = true))
+        )
+        assertEquals(AiProxyVerdictKind.DIRECT_OK, directOk.kind)
+
+        val blocked = resolveAiProxyVerdict(
+            null,
+            AiProxyCheckResult(direct = AiProxyDirectCheck(googleCountry = "RU", geminiOk = false))
+        )
+        assertEquals(AiProxyVerdictKind.DIRECT_BLOCKED, blocked.kind)
+
+        val unknown = resolveAiProxyVerdict(null, null)
+        assertEquals(AiProxyVerdictKind.UNKNOWN, unknown.kind)
+    }
+
+    @Test
+    fun `hasApiUpdate sshPort round-trip and formatCompactServerMetrics work`() {
+        val v2 = ServerStatusSnapshot(
+            apiVersion = 2,
+            server = ServerInfo(externalIp = "203.0.113.10", listenPort = 443, hoppingRange = "20000-25000", uptimeSeconds = 3_600L, sshPort = 2222),
+            traffic = ServerTrafficInfo(rxMonth = 1024L * 1024L, txMonth = 2L * 1024L * 1024L)
+        )
+        assertTrue(v2.hasApiUpdate)
+        val restored = ServerStatusSnapshot.fromJson(v2.toJson())
+        assertEquals(2222, restored.server.sshPort)
+        assertEquals("↓ 1.0 МБ / ↑ 2.0 МБ · 0 пиров · порт 20000-25000 · 1 ч.", formatCompactServerMetrics(v2))
+
+        val v3 = v2.copy(apiVersion = LATEST_SERVER_API_VERSION)
+        assertFalse(v3.hasApiUpdate)
+    }
 }

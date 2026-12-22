@@ -6,15 +6,19 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.HealthAndSafety
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Public
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.CenterAlignedTopAppBar
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -51,13 +55,13 @@ import com.glwarp.app.ui.components.HelpBottomSheet
 import com.glwarp.app.ui.components.HelpTopic
 import com.glwarp.app.ui.components.ImportConfigSheet
 import com.glwarp.app.ui.components.ProjectsBottomSheet
-import com.glwarp.app.ui.components.SelfHostedServerBottomSheet
 import com.glwarp.app.ui.components.TopBarLogPill
 import com.glwarp.app.ui.components.VpnLogBottomSheet
 import com.glwarp.app.ui.screens.AppSplitTunnelScreen
 import com.glwarp.app.ui.screens.ConnectScreen
 import com.glwarp.app.ui.screens.DiagnosticsScreen
 import com.glwarp.app.ui.screens.LocationsScreen
+import com.glwarp.app.ui.screens.SelfHostedServerScreen
 import com.glwarp.app.ui.screens.SettingsScreen
 import com.glwarp.app.ui.screens.SettingsTunerScreen
 import com.glwarp.app.ui.screens.VpsDeployScreen
@@ -98,7 +102,6 @@ fun GlwarpApp(
     var showProjectsSheet by remember { mutableStateOf(false) }
     var showDiagnosticsSheet by remember { mutableStateOf(false) }
     var showLogSheet by remember { mutableStateOf(false) }
-    var showSelfHostedSheet by remember { mutableStateOf(false) }
 
     val diagnosticReport by viewModel.diagnosticReport.collectAsState()
     val installedApps by viewModel.installedApps.collectAsState()
@@ -231,9 +234,10 @@ fun GlwarpApp(
     val selectedAwgConfig = uiState.selectedAwgConfig
     val isOnConnectWithSelfHosted = uiState.currentRoute == AppRoute.CONNECT &&
         (selectedAwgConfig?.provider ?: uiState.settings.provider) == VpnProvider.SELF_HOSTED
+    val isOnMyServer = uiState.currentRoute == AppRoute.MY_SERVER
 
-    LaunchedEffect(showSelfHostedSheet) {
-        if (showSelfHostedSheet) {
+    LaunchedEffect(isOnMyServer, selfHostedServerState.isConfigured) {
+        if (isOnMyServer && selfHostedServerState.isConfigured) {
             viewModel.onRefreshSelfHostedStatus(force = false)
         }
     }
@@ -248,6 +252,7 @@ fun GlwarpApp(
     val isVpnTransitioning = uiState.vpnStatus.state == VpnConnectionState.CONNECTING ||
         uiState.vpnStatus.state == VpnConnectionState.DISCONNECTING
     val isRootBottomTab = uiState.currentRoute == AppRoute.CONNECT ||
+        uiState.currentRoute == AppRoute.MY_SERVER ||
         uiState.currentRoute == AppRoute.CONFIGS ||
         uiState.currentRoute == AppRoute.SETTINGS
 
@@ -292,6 +297,7 @@ fun GlwarpApp(
                     } else {
                         val titleText = when (uiState.currentRoute) {
                             AppRoute.CONNECT -> "GLWARP"
+                            AppRoute.MY_SERVER -> "Мой сервер"
                             AppRoute.CONFIGS, AppRoute.GENERATOR -> "Локации"
                             AppRoute.SETTINGS -> "Настройки"
                             AppRoute.DIAGNOSTICS -> "Диагностика"
@@ -314,6 +320,23 @@ fun GlwarpApp(
                                 contentDescription = "Диагностика"
                             )
                         }
+                    } else if (uiState.currentRoute == AppRoute.MY_SERVER && selfHostedServerState.isConfigured) {
+                        IconButton(
+                            onClick = { viewModel.onRefreshSelfHostedStatus(force = true) },
+                            enabled = !selfHostedServerState.isLoading && !selfHostedServerState.isMutating
+                        ) {
+                            if (selfHostedServerState.isLoading) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    strokeWidth = 2.dp
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Rounded.Refresh,
+                                    contentDescription = "Обновить"
+                                )
+                            }
+                        }
                     }
                 },
                 colors = TopAppBarDefaults.centerAlignedTopAppBarColors(
@@ -333,6 +356,17 @@ fun GlwarpApp(
                         )
                     },
                     label = { Text("Подключение") }
+                )
+                NavigationBarItem(
+                    selected = uiState.activeBottomTab == AppRoute.MY_SERVER,
+                    onClick = { viewModel.onSelectBottomTab(AppRoute.MY_SERVER) },
+                    icon = {
+                        Icon(
+                            imageVector = Icons.Rounded.Dns,
+                            contentDescription = null
+                        )
+                    },
+                    label = { Text("Сервер") }
                 )
                 NavigationBarItem(
                     selected = uiState.activeBottomTab == AppRoute.CONFIGS,
@@ -415,7 +449,7 @@ fun GlwarpApp(
                 },
                 onOpenVpsDeploy = viewModel::onOpenVpsDeploy,
                 selfHostedServerState = selfHostedServerState,
-                onOpenSelfHostedSheet = { showSelfHostedSheet = true },
+                onOpenMyServer = { tab -> viewModel.onOpenMyServer(tab) },
                 onImportProfile = { showImportSheet = true },
                 onRunDiagnostics = viewModel::onRunDiagnostics,
                 onStartAutoRecovery = handleAutoPickPort,
@@ -437,6 +471,50 @@ fun GlwarpApp(
                     viewModel.onApplyQuickSni(domain)
                 },
                 onRerollSni = handleRerollSni,
+                modifier = contentModifier
+            )
+
+            AppRoute.MY_SERVER -> SelfHostedServerScreen(
+                state = selfHostedServerState,
+                onSelectTab = viewModel::onSelectSelfHostedTab,
+                onRefresh = { viewModel.onRefreshSelfHostedStatus(force = true) },
+                onSaveApiConfig = viewModel::onSaveSelfHostedApiConfig,
+                onClearApiConfig = viewModel::onClearSelfHostedApiConfig,
+                onSetMonthlyLimit = viewModel::onSetSelfHostedMonthlyLimit,
+                onCreateClient = viewModel::onCreateSelfHostedClient,
+                onClearCreatedClient = viewModel::onClearLastCreatedSelfHostedClient,
+                onImportCreatedClient = viewModel::onImportCreatedSelfHostedClient,
+                onCopyText = onCopyText,
+                onShareConf = { fileName, conf ->
+                    onShareConfig(
+                        GeneratedConfig(
+                            id = "share-${UUID.randomUUID()}",
+                            fileName = fileName,
+                            content = conf,
+                            target = GeneratorTarget.IMPORTED,
+                            createdAtMillis = System.currentTimeMillis(),
+                            summary = "Свой сервер · $fileName",
+                            provider = VpnProvider.SELF_HOSTED
+                        )
+                    )
+                },
+                onRenamePeer = viewModel::onRenameSelfHostedPeer,
+                onDeletePeer = viewModel::onDeleteSelfHostedPeer,
+                onRotatePort = viewModel::onRotateSelfHostedPort,
+                onOpenServerDiagnostics = {
+                    viewModel.navigateTo(AppRoute.DIAGNOSTICS)
+                    viewModel.onRunDiagnostics()
+                },
+                onOpenVpsDeploy = viewModel::onOpenVpsDeploy,
+                onCheckAiProxy = { viewModel.onCheckServerAiProxy(silent = false) },
+                onInstallAiProxy = viewModel::onInstallServerAiProxy,
+                onToggleAiProxy = viewModel::onToggleServerAiProxy,
+                onUpdateAiProxyConfig = viewModel::onUpdateServerAiProxyConfig,
+                onRotateAiProxyIp = viewModel::onRotateServerAiProxyIp,
+                onDismissAiProxyError = viewModel::onDismissSelfHostedAiProxyError,
+                onStartServerApiUpdate = viewModel::onStartServerApiUpdate,
+                onCancelServerApiUpdate = viewModel::onCancelServerApiUpdate,
+                onResetServerApiUpdate = viewModel::onResetServerApiUpdate,
                 modifier = contentModifier
             )
 
@@ -478,7 +556,7 @@ fun GlwarpApp(
                 },
                 onOpenVpsDeploy = viewModel::onOpenVpsDeploy,
                 selfHostedServerState = selfHostedServerState,
-                onOpenSelfHostedSheet = { showSelfHostedSheet = true },
+                onOpenMyServer = { tab -> viewModel.onOpenMyServer(tab) },
                 modifier = contentModifier
             )
 
@@ -530,8 +608,7 @@ fun GlwarpApp(
                 },
                 onResetSettings = viewModel::onResetSettings,
                 selfHostedServerState = selfHostedServerState,
-                onSaveSelfHostedApiConfig = viewModel::onSaveSelfHostedApiConfig,
-                onClearSelfHostedApiConfig = viewModel::onClearSelfHostedApiConfig,
+                onOpenMyServer = { tab -> viewModel.onOpenMyServer(tab) },
                 modifier = contentModifier
             )
 
@@ -641,6 +718,7 @@ fun GlwarpApp(
                 onInstallAiProxyAfterDeploy = { country ->
                     viewModel.onInstallServerAiProxy(country = country)
                 },
+                onOpenMyServer = { viewModel.onOpenMyServer(null) },
                 modifier = contentModifier
             )
         }
@@ -703,52 +781,6 @@ fun GlwarpApp(
                 viewModel.notifyMessage("Журнал скопирован в буфер обмена")
             },
             onDismiss = { showLogSheet = false }
-        )
-    }
-
-    if (showSelfHostedSheet) {
-        SelfHostedServerBottomSheet(
-            state = selfHostedServerState,
-            onDismiss = { showSelfHostedSheet = false },
-            onRefresh = { viewModel.onRefreshSelfHostedStatus(force = true) },
-            onSaveApiConfig = viewModel::onSaveSelfHostedApiConfig,
-            onSetMonthlyLimit = viewModel::onSetSelfHostedMonthlyLimit,
-            onCreateClient = viewModel::onCreateSelfHostedClient,
-            onClearCreatedClient = viewModel::onClearLastCreatedSelfHostedClient,
-            onImportCreatedClient = { result ->
-                showSelfHostedSheet = false
-                viewModel.onImportCreatedSelfHostedClient(result)
-            },
-            onCopyText = onCopyText,
-            onShareConf = { fileName, conf ->
-                onShareConfig(
-                    GeneratedConfig(
-                        id = "share-${UUID.randomUUID()}",
-                        fileName = fileName,
-                        content = conf,
-                        target = GeneratorTarget.IMPORTED,
-                        createdAtMillis = System.currentTimeMillis(),
-                        summary = "Свой сервер · $fileName",
-                        provider = VpnProvider.SELF_HOSTED
-                    )
-                )
-            },
-            onRenamePeer = viewModel::onRenameSelfHostedPeer,
-            onDeletePeer = viewModel::onDeleteSelfHostedPeer,
-            onRotatePort = viewModel::onRotateSelfHostedPort,
-            onOpenServerDiagnostics = {
-                showSelfHostedSheet = false
-                viewModel.navigateTo(AppRoute.DIAGNOSTICS)
-                viewModel.onRunDiagnostics()
-            },
-            onCheckAiProxy = { viewModel.onCheckServerAiProxy(silent = false) },
-            onInstallAiProxy = viewModel::onInstallServerAiProxy,
-            onToggleAiProxy = viewModel::onToggleServerAiProxy,
-            onUpdateAiProxyConfig = viewModel::onUpdateServerAiProxyConfig,
-            onRotateAiProxyIp = viewModel::onRotateServerAiProxyIp,
-            onStartServerApiUpdate = viewModel::onStartServerApiUpdate,
-            onCancelServerApiUpdate = viewModel::onCancelServerApiUpdate,
-            onResetServerApiUpdate = viewModel::onResetServerApiUpdate
         )
     }
 }

@@ -80,6 +80,7 @@ import com.glwarp.app.model.GeneratedConfig
 import com.glwarp.app.model.GeneratorSettings
 import com.glwarp.app.model.GeneratorTarget
 import com.glwarp.app.model.ProtonServer
+import com.glwarp.app.model.SelfHostedServerTab
 import com.glwarp.app.model.SelfHostedServerUiState
 import com.glwarp.app.model.VpnConnectionState
 import com.glwarp.app.model.VpnProvider
@@ -126,7 +127,7 @@ fun LocationsScreen(
     onGenerateAndConnectProton: () -> Unit,
     onOpenVpsDeploy: () -> Unit = {},
     selfHostedServerState: SelfHostedServerUiState = SelfHostedServerUiState(),
-    onOpenSelfHostedSheet: () -> Unit = {},
+    onOpenMyServer: (SelfHostedServerTab?) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var showNewWarpSheet by remember { mutableStateOf(false) }
@@ -225,7 +226,7 @@ fun LocationsScreen(
                 onOpenVpsDeploy = onOpenVpsDeploy,
                 onImportConfigClick = onImportConfigClick,
                 selfHostedServerState = selfHostedServerState,
-                onOpenSelfHostedSheet = onOpenSelfHostedSheet
+                onOpenMyServer = onOpenMyServer
             )
         }
     }
@@ -1339,7 +1340,7 @@ private fun SelfHostedLocationsTab(
     onOpenVpsDeploy: () -> Unit,
     onImportConfigClick: () -> Unit,
     selfHostedServerState: SelfHostedServerUiState = SelfHostedServerUiState(),
-    onOpenSelfHostedSheet: () -> Unit = {}
+    onOpenMyServer: (SelfHostedServerTab?) -> Unit = {}
 ) {
     val selfHostedConfigs = remember(history) {
         history.filter { it.provider == VpnProvider.SELF_HOSTED }
@@ -1399,7 +1400,8 @@ private fun SelfHostedLocationsTab(
         item(key = "self_hosted_server_mgmt") {
             CompactSelfHostedSummaryRow(
                 state = selfHostedServerState,
-                onClick = onOpenSelfHostedSheet
+                onClick = { onOpenMyServer(null) },
+                onAiProxyClick = { onOpenMyServer(SelfHostedServerTab.AI_PROXY) }
             )
         }
 

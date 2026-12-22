@@ -23,6 +23,15 @@ data class SelfHostedServerConfig(
             ")"
 }
 
+const val LATEST_SERVER_API_VERSION = 3
+
+enum class SelfHostedServerTab(val label: String) {
+    OVERVIEW("Обзор"),
+    AI_PROXY("AI-прокси"),
+    PEERS("Устройства"),
+    SETTINGS("Настройки")
+}
+
 data class ServerInfo(
     val externalIp: String = "",
     val listenPort: Int = 443,
@@ -32,7 +41,8 @@ data class ServerInfo(
     val loadAverage: String = "",
     val nginxStatus: String = "unknown",
     val awgStatus: String = "unknown",
-    val blocklistStatus: String = "unknown"
+    val blocklistStatus: String = "unknown",
+    val sshPort: Int = 22
 )
 
 data class ServerTrafficInfo(
@@ -190,8 +200,112 @@ data class AiProxyTunnelCheck(
     val googleStatus: Int = 0,
     val googleSorry: Boolean = false,
     val youtubeCountry: String = "",
-    val ok: Boolean = false
+    val ok: Boolean = false,
+    val geminiStatus: Int = 0,
+    val geminiOk: Boolean? = null,
+    val chatgptOk: Boolean? = null,
+    val claudeOk: Boolean? = null
 )
+
+private val RESTRICTED_GEO_COUNTRIES = setOf("RU", "BY", "CN", "IR", "KP", "SY")
+
+enum class AiProxyVerdictKind {
+    ACTIVE_WORKING,
+    ACTIVE_DEGRADED,
+    DIRECT_OK,
+    DIRECT_OK_GEO_MISMATCH,
+    DIRECT_BLOCKED,
+    UNKNOWN
+}
+
+data class AiProxyVerdict(
+    val kind: AiProxyVerdictKind,
+    val title: String,
+    val description: String,
+    val secondaryNote: String? = null
+)
+
+fun resolveAiProxyVerdict(
+    aiProxy: AiProxyStatus?,
+    check: AiProxyCheckResult?
+): AiProxyVerdict {
+    val active = aiProxy?.enabled == true
+    val psiphon = check?.psiphon
+    val direct = check?.direct
+    val directCountry = direct?.googleCountry?.trim()?.uppercase(Locale.US).orEmpty()
+    val directCountryLabel = directCountry.ifBlank { "не определена" }
+
+    if (active) {
+        val psiphonActive = aiProxy.psiphonStatus == "active"
+        val exitIp = psiphon?.exitIp?.ifBlank { aiProxy.exitIp } ?: aiProxy.exitIp
+        val exitCountry = psiphon?.exitCountry?.ifBlank { aiProxy.exitCountry } ?: aiProxy.exitCountry
+        val countryLabel = exitCountry.trim().uppercase(Locale.US).ifBlank { aiProxy.country }
+        val degraded = !psiphonActive || (psiphon != null && psiphon.geminiOk == false)
+        if (degraded) {
+            val reason = if (!psiphonActive) {
+                "Служба Psiphon не активна — AI-трафик сейчас не проходит через прокси."
+            } else {
+                "Gemini не отвечает через текущий выход ($countryLabel). Попробуйте сменить IP или страну."
+            }
+            return AiProxyVerdict(
+                kind = AiProxyVerdictKind.ACTIVE_DEGRADED,
+                title = "AI-прокси требует внимания",
+                description = reason
+            )
+        }
+        val secondaryNote = if (direct != null && directCountry in RESTRICTED_GEO_COUNTRIES && direct.ip.isNotBlank()) {
+            "Прямой IP сервера (${direct.ip}) определяется как $directCountry — AI-прокси успешно это обходит."
+        } else {
+            null
+        }
+        val desc = if (exitIp.isNotBlank()) {
+            "Трафик ИИ-сервисов идёт через выход $exitIp ($countryLabel)."
+        } else {
+            "Трафик ИИ-сервисов направляется через защищённый выход ($countryLabel)."
+        }
+        return AiProxyVerdict(
+            kind = AiProxyVerdictKind.ACTIVE_WORKING,
+            title = "AI-прокси работает · $countryLabel",
+            description = desc,
+            secondaryNote = secondaryNote
+        )
+    }
+
+    if (check == null || direct == null) {
+        return AiProxyVerdict(
+            kind = AiProxyVerdictKind.UNKNOWN,
+            title = "Проверка ещё не выполнялась",
+            description = "Проверьте доступность Gemini, ChatGPT и Claude с этого сервера."
+        )
+    }
+
+    if (direct.geminiOk) {
+        return if (directCountry in RESTRICTED_GEO_COUNTRIES) {
+            AiProxyVerdict(
+                kind = AiProxyVerdictKind.DIRECT_OK_GEO_MISMATCH,
+                title = "Gemini работает напрямую",
+                description = "Гео-база относит IP к $directCountryLabel, но Gemini доступен напрямую. AI-прокси можно включить при необходимости."
+            )
+        } else {
+            AiProxyVerdict(
+                kind = AiProxyVerdictKind.DIRECT_OK,
+                title = "ИИ-сервисы доступны напрямую",
+                description = if (directCountry.isNotBlank()) {
+                    "Регион выхода: $directCountryLabel. AI-прокси сейчас не требуется."
+                } else {
+                    "Gemini отвечает с сервера без ограничений. AI-прокси сейчас не требуется."
+                }
+            )
+        }
+    }
+
+    val blockedLabel = if (directCountry.isNotBlank()) " ($directCountryLabel)" else ""
+    return AiProxyVerdict(
+        kind = AiProxyVerdictKind.DIRECT_BLOCKED,
+        title = "Gemini ограничен напрямую$blockedLabel",
+        description = "Прямой доступ к Gemini с IP сервера заблокирован. Рекомендуется включить AI-прокси."
+    )
+}
 
 data class AiProxyCheckResult(
     val needsAiProxy: Boolean = false,
@@ -251,6 +365,9 @@ data class ServerStatusSnapshot(
     val supportsAiProxy: Boolean
         get() = apiVersion >= 2 || aiProxy != null
 
+    val hasApiUpdate: Boolean
+        get() = apiVersion < LATEST_SERVER_API_VERSION
+
     val activePeerCount: Int
         get() = peers.count { it.active }
 
@@ -272,6 +389,7 @@ data class ServerStatusSnapshot(
                 put("nginxStatus", server.nginxStatus)
                 put("awgStatus", server.awgStatus)
                 put("blocklistStatus", server.blocklistStatus)
+                put("sshPort", server.sshPort)
             }
         )
         put(
@@ -372,7 +490,8 @@ data class ServerStatusSnapshot(
                     loadAverage = serverObj.optSafeString("loadAverage"),
                     nginxStatus = serverObj.optSafeString("nginxStatus", "unknown"),
                     awgStatus = serverObj.optSafeString("awgStatus", "unknown"),
-                    blocklistStatus = serverObj.optSafeString("blocklistStatus", "unknown")
+                    blocklistStatus = serverObj.optSafeString("blocklistStatus", "unknown"),
+                    sshPort = serverObj.optInt("sshPort", serverObj.optInt("ssh_port", 22)).coerceIn(1, 65535)
                 ),
                 traffic = ServerTrafficInfo(
                     rxBytes = trafficObj.optLong("rxBytes", 0L).coerceAtLeast(0L),
@@ -447,7 +566,10 @@ data class SelfHostedServerUiState(
     val isCheckingAiProxy: Boolean = false,
     val isAiProxyMutating: Boolean = false,
     val aiProxyErrorMessage: String? = null,
-    val apiUpdateState: ServerApiUpdateUiState = ServerApiUpdateUiState()
+    val apiUpdateState: ServerApiUpdateUiState = ServerApiUpdateUiState(),
+    val selectedTab: SelfHostedServerTab = SelfHostedServerTab.OVERVIEW,
+    val currentDevicePublicKeyPrefix: String? = null,
+    val currentDeviceAddressIp: String? = null
 )
 
 interface SelfHostedServerStore {
@@ -528,6 +650,21 @@ fun formatCompactServerSummary(snapshot: ServerStatusSnapshot): String {
     val peersLabel = pluralizePeersRu(peersCount)
     val uptimeLabel = formatServerUptime(snapshot.server.uptimeSeconds)
     return "Мой сервер · ↓ ${formatTrafficBytes(rx)} / ↑ ${formatTrafficBytes(tx)} · $peersCount $peersLabel · $uptimeLabel"
+}
+
+fun formatCompactServerMetrics(snapshot: ServerStatusSnapshot): String {
+    val useMonthly = snapshot.traffic.rxMonth > 0L || snapshot.traffic.txMonth > 0L
+    val rx = if (useMonthly) snapshot.traffic.rxMonth else snapshot.traffic.rxBytes
+    val tx = if (useMonthly) snapshot.traffic.txMonth else snapshot.traffic.txBytes
+    val peersCount = snapshot.totalPeerCount
+    val peersLabel = pluralizePeersRu(peersCount)
+    val uptimeLabel = formatServerUptime(snapshot.server.uptimeSeconds)
+    val portLabel = if (snapshot.server.hoppingRange.isNotBlank()) {
+        snapshot.server.hoppingRange
+    } else {
+        "${snapshot.server.listenPort}"
+    }
+    return "↓ ${formatTrafficBytes(rx)} / ↑ ${formatTrafficBytes(tx)} · $peersCount $peersLabel · порт $portLabel · $uptimeLabel"
 }
 
 fun staleAgeMinutes(fetchedAtMillis: Long, nowMillis: Long = System.currentTimeMillis()): Long {

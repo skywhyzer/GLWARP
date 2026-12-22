@@ -14,19 +14,28 @@ import com.glwarp.app.model.ServerPeerInfo
 import com.glwarp.app.model.ServerRotatePortResult
 import com.glwarp.app.model.ServerStatusSnapshot
 import com.glwarp.app.model.ServerTrafficInfo
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.Dns
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
 import java.io.IOException
 import java.net.ConnectException
+import java.net.Inet4Address
+import java.net.Inet6Address
+import java.net.InetAddress
 import java.net.NoRouteToHostException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
@@ -41,6 +50,8 @@ import javax.net.ssl.SSLException
 import javax.net.ssl.SSLPeerUnverifiedException
 import javax.net.ssl.TrustManager
 import javax.net.ssl.X509TrustManager
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 class ServerApiException(
     val httpCode: Int? = null,
@@ -57,11 +68,18 @@ class ServerApiClient(
     baseClient: OkHttpClient? = null
 ) {
     private val defaultClient: OkHttpClient = (baseClient?.newBuilder() ?: OkHttpClient.Builder())
+        .dns(ipv4FirstDns)
         .connectTimeout(CONNECT_TIMEOUT_SEC, TimeUnit.SECONDS)
         .readTimeout(READ_TIMEOUT_SEC, TimeUnit.SECONDS)
         .writeTimeout(WRITE_TIMEOUT_SEC, TimeUnit.SECONDS)
         .callTimeout(CALL_TIMEOUT_SEC, TimeUnit.SECONDS)
         .retryOnConnectionFailure(false)
+        .build()
+
+    private val mutationClient: OkHttpClient = defaultClient.newBuilder()
+        .readTimeout(MUTATION_READ_TIMEOUT_SEC, TimeUnit.SECONDS)
+        .writeTimeout(MUTATION_READ_TIMEOUT_SEC, TimeUnit.SECONDS)
+        .callTimeout(MUTATION_CALL_TIMEOUT_SEC, TimeUnit.SECONDS)
         .build()
 
     private val pinnedClientsLock = Any()
@@ -72,6 +90,19 @@ class ServerApiClient(
     ) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, OkHttpClient>?): Boolean =
             size > MAX_PINNED_CLIENTS
+    }
+
+    /**
+     * Evicts idle pooled connections across default, mutation, and pinned clients (e.g. after VPN
+     * state changes so subsequent requests do not stall on stale sockets).
+     */
+    fun evictConnectionPools() {
+        runCatching { defaultClient.connectionPool.evictAll() }
+        runCatching { mutationClient.connectionPool.evictAll() }
+        val pinned = synchronized(pinnedClientsLock) { pinnedClients.values.toList() }
+        for (client in pinned) {
+            runCatching { client.connectionPool.evictAll() }
+        }
     }
 
     suspend fun fetchStatus(
@@ -106,7 +137,7 @@ class ServerApiClient(
             if (clientName.isEmpty()) {
                 throw ServerApiException(message = "Укажите имя клиента.")
             }
-            val client = resolveClient(config.certSha256Pin)
+            val client = resolveMutationClient(config.certSha256Pin)
             val url = baseUrl.newBuilder().addPathSegment("clients").build()
             val payload = JSONObject().apply {
                 put("name", clientName)
@@ -148,7 +179,7 @@ class ServerApiClient(
             if (cleanName.isEmpty()) {
                 throw ServerApiException(message = "Укажите новое имя клиента.")
             }
-            val client = resolveClient(config.certSha256Pin)
+            val client = resolveMutationClient(config.certSha256Pin)
             val url = baseUrl.newBuilder()
                 .addPathSegment("clients")
                 .addPathSegment(cleanPeerId)
@@ -180,7 +211,7 @@ class ServerApiClient(
             if (cleanPeerId.isEmpty()) {
                 throw ServerApiException(message = "Не указан идентификатор пира.")
             }
-            val client = resolveClient(config.certSha256Pin)
+            val client = resolveMutationClient(config.certSha256Pin)
             val url = baseUrl.newBuilder()
                 .addPathSegment("clients")
                 .addPathSegment(cleanPeerId)
@@ -207,7 +238,7 @@ class ServerApiClient(
         runCatchingApi {
             val baseUrl = validateAndParseBaseUrl(config)
             val token = config.apiToken.trim()
-            val client = resolveClient(config.certSha256Pin)
+            val client = resolveMutationClient(config.certSha256Pin)
             val url = baseUrl.newBuilder().addPathSegment("rotate-port").build()
             val payload = JSONObject().apply {
                 if (port != null) {
@@ -362,6 +393,17 @@ class ServerApiClient(
         }
     }
 
+    private fun resolveMutationClient(rawPin: String): OkHttpClient =
+        if (rawPin.isBlank()) {
+            mutationClient
+        } else {
+            resolveClient(rawPin).newBuilder()
+                .readTimeout(MUTATION_READ_TIMEOUT_SEC, TimeUnit.SECONDS)
+                .writeTimeout(MUTATION_READ_TIMEOUT_SEC, TimeUnit.SECONDS)
+                .callTimeout(MUTATION_CALL_TIMEOUT_SEC, TimeUnit.SECONDS)
+                .build()
+        }
+
     private fun resolveClientWithTimeout(rawPin: String, timeoutSec: Long): OkHttpClient =
         resolveClient(rawPin).newBuilder()
             .readTimeout(timeoutSec, TimeUnit.SECONDS)
@@ -369,8 +411,10 @@ class ServerApiClient(
             .callTimeout(timeoutSec, TimeUnit.SECONDS)
             .build()
 
-    private inline fun <T> runCatchingApi(block: () -> T): Result<T> = try {
+    internal inline fun <T> runCatchingApi(block: () -> T): Result<T> = try {
         Result.success(block())
+    } catch (e: CancellationException) {
+        throw e
     } catch (e: ServerApiException) {
         Result.failure(e)
     } catch (e: Throwable) {
@@ -440,7 +484,7 @@ class ServerApiClient(
             .build()
     }
 
-    private fun executeWithOptionalRetry(
+    private suspend fun executeWithOptionalRetry(
         client: OkHttpClient,
         request: Request,
         allowSingleRetry: Boolean
@@ -449,16 +493,9 @@ class ServerApiClient(
         var lastError: IOException? = null
         for (attempt in 1..maxAttempts) {
             try {
-                client.newCall(request).execute().use { response ->
-                    val bodyText = response.body.string()
-                    if (!response.isSuccessful) {
-                        throw ServerApiException(
-                            httpCode = response.code,
-                            message = mapHttpError(response.code, bodyText)
-                        )
-                    }
-                    return bodyText
-                }
+                return executeCancellable(client, request)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: ServerApiException) {
                 throw e
             } catch (e: SSLException) {
@@ -468,22 +505,71 @@ class ServerApiClient(
                 if (attempt >= maxAttempts) {
                     throw e
                 }
+                evictConnectionPools()
             }
         }
         throw lastError ?: IOException("Не удалось выполнить запрос к серверу.")
     }
+
+    private suspend fun executeCancellable(client: OkHttpClient, request: Request): String =
+        suspendCancellableCoroutine { continuation ->
+            val call = client.newCall(request)
+            continuation.invokeOnCancellation {
+                call.cancel()
+            }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (!continuation.isActive) return
+                    continuation.resumeWithException(e)
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    try {
+                        val bodyText = response.use { resp ->
+                            val text = resp.body.string()
+                            if (!resp.isSuccessful) {
+                                throw ServerApiException(
+                                    httpCode = resp.code,
+                                    message = mapHttpError(resp.code, text)
+                                )
+                            }
+                            text
+                        }
+                        if (continuation.isActive) {
+                            continuation.resume(bodyText)
+                        }
+                    } catch (e: Throwable) {
+                        if (continuation.isActive) {
+                            continuation.resumeWithException(e)
+                        }
+                    }
+                }
+            })
+        }
 
     companion object {
         private const val CONNECT_TIMEOUT_SEC = 5L
         private const val READ_TIMEOUT_SEC = 8L
         private const val WRITE_TIMEOUT_SEC = 8L
         private const val CALL_TIMEOUT_SEC = 8L
+        private const val MUTATION_READ_TIMEOUT_SEC = 30L
+        private const val MUTATION_CALL_TIMEOUT_SEC = 35L
         private const val AI_PROXY_CHECK_TIMEOUT_SEC = 35L
         private const val AI_PROXY_ACTION_TIMEOUT_SEC = 65L
         private const val AI_PROXY_INSTALL_TIMEOUT_SEC = 180L
         private const val MAX_PINNED_CLIENTS = 8
         private const val DEFAULT_API_PATH = "/api/glwarp"
         private const val PIN_MISMATCH_MESSAGE = "Несовпадение TLS-сертификата сервера"
+
+        private val ipv4FirstDns = Dns { hostname ->
+            InetAddress.getAllByName(hostname).sortedBy { addr ->
+                when (addr) {
+                    is Inet4Address -> 0
+                    is Inet6Address -> 2
+                    else -> 1
+                }
+            }
+        }
 
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private val HEX_64_REGEX = Regex("^[0-9a-f]{64}$")
@@ -548,7 +634,8 @@ class ServerApiClient(
                 loadAverage = parseLoadAverage(serverObj),
                 nginxStatus = serverObj.optFirstString("nginx_status", "nginxStatus", default = "unknown"),
                 awgStatus = serverObj.optFirstString("awg_status", "awgStatus", default = "unknown"),
-                blocklistStatus = serverObj.optFirstString("blocklist_status", "blocklistStatus", default = "unknown")
+                blocklistStatus = serverObj.optFirstString("blocklist_status", "blocklistStatus", default = "unknown"),
+                sshPort = serverObj.optInt("ssh_port", serverObj.optInt("sshPort", 22)).coerceIn(1, 65535)
             )
 
             val traffic = ServerTrafficInfo(
@@ -689,7 +776,11 @@ class ServerApiClient(
                     googleStatus = p.optFirstInt("google_status", "googleStatus", default = 0),
                     googleSorry = p.optFlexibleBoolean("google_sorry", "googleSorry"),
                     youtubeCountry = p.optFirstString("youtube_country", "youtubeCountry").uppercase(Locale.US),
-                    ok = p.optFlexibleBoolean("ok")
+                    ok = p.optFlexibleBoolean("ok"),
+                    geminiStatus = p.optFirstInt("gemini_status", "geminiStatus", default = 0),
+                    geminiOk = p.optNullableFlexibleBoolean("gemini_ok", "geminiOk"),
+                    chatgptOk = p.optNullableFlexibleBoolean("chatgpt_ok", "chatgptOk"),
+                    claudeOk = p.optNullableFlexibleBoolean("claude_ok", "claudeOk")
                 )
             }
 
@@ -852,7 +943,10 @@ class ServerApiClient(
             return 0L
         }
 
-        private fun JSONObject.optFlexibleBoolean(vararg keys: String): Boolean {
+        private fun JSONObject.optFlexibleBoolean(vararg keys: String): Boolean =
+            optNullableFlexibleBoolean(*keys) ?: false
+
+        private fun JSONObject.optNullableFlexibleBoolean(vararg keys: String): Boolean? {
             for (key in keys) {
                 if (has(key) && !isNull(key)) {
                     val raw = opt(key)
@@ -868,7 +962,7 @@ class ServerApiClient(
                     }
                 }
             }
-            return false
+            return null
         }
     }
 }

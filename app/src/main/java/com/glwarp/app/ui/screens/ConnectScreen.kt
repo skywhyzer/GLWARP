@@ -102,6 +102,7 @@ import com.glwarp.app.model.GeneratedConfig
 import com.glwarp.app.model.GeneratorSettings
 import com.glwarp.app.model.JunkPreset
 import com.glwarp.app.model.ProtonDefaults
+import com.glwarp.app.model.SelfHostedServerTab
 import com.glwarp.app.model.SelfHostedServerUiState
 import com.glwarp.app.model.TunnelVerificationState
 import com.glwarp.app.model.VpnConnectionState
@@ -140,7 +141,7 @@ fun ConnectScreen(
     onSelectSelfHostedProvider: () -> Unit = {},
     onOpenVpsDeploy: () -> Unit = {},
     selfHostedServerState: SelfHostedServerUiState = SelfHostedServerUiState(),
-    onOpenSelfHostedSheet: () -> Unit = {},
+    onOpenMyServer: (SelfHostedServerTab?) -> Unit = {},
     onImportProfile: () -> Unit,
     onRunDiagnostics: () -> Unit,
     onStartAutoRecovery: () -> Unit,
@@ -272,7 +273,8 @@ fun ConnectScreen(
             if (isSelfHosted) {
                 CompactSelfHostedSummaryRow(
                     state = selfHostedServerState,
-                    onClick = onOpenSelfHostedSheet
+                    onClick = { onOpenMyServer(null) },
+                    onAiProxyClick = { onOpenMyServer(SelfHostedServerTab.AI_PROXY) }
                 )
             }
 

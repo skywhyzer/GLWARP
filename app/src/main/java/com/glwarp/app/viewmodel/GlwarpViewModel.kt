@@ -62,6 +62,7 @@ import com.glwarp.app.model.SavedNetworkRecipe
 import com.glwarp.app.model.DEFAULT_AI_PROXY_COUNTRY
 import com.glwarp.app.model.SelfHostedServerConfig
 import com.glwarp.app.model.SelfHostedServerStore
+import com.glwarp.app.model.SelfHostedServerTab
 import com.glwarp.app.model.SelfHostedServerUiState
 import com.glwarp.app.model.ServerApiUpdatePhase
 import com.glwarp.app.model.ServerApiUpdateRequest
@@ -158,7 +159,9 @@ data class GlwarpUiState(
     val activeBottomTab: AppRoute
         get() = when (currentRoute) {
             AppRoute.CONNECT, AppRoute.DIAGNOSTICS, AppRoute.SETTINGS_TUNER, AppRoute.WARP_SCANNER -> AppRoute.CONNECT
-            AppRoute.CONFIGS, AppRoute.GENERATOR, AppRoute.VPS_DEPLOY -> AppRoute.CONFIGS
+            AppRoute.MY_SERVER -> AppRoute.MY_SERVER
+            AppRoute.VPS_DEPLOY -> if (AppRoute.MY_SERVER in backStack) AppRoute.MY_SERVER else AppRoute.CONFIGS
+            AppRoute.CONFIGS, AppRoute.GENERATOR -> AppRoute.CONFIGS
             AppRoute.SETTINGS, AppRoute.APP_SPLIT_TUNNEL -> AppRoute.SETTINGS
         }
 
@@ -324,8 +327,12 @@ class GlwarpViewModel(
     private var aiProxyCheckJob: Job? = null
     private var aiProxyMutationJob: Job? = null
     private var serverApiUpdateJob: Job? = null
+    @Volatile
     private var autoCheckedAiProxyApiUrl: String? = null
+    @Volatile
     private var lastSelfHostedRefreshAttemptMillis: Long = 0L
+    private var geoIpLoadJob: Job? = null
+    private var lastVpnStateForPoolEviction: VpnConnectionState? = null
 
     init {
         viewModelScope.launch {
@@ -336,10 +343,51 @@ class GlwarpViewModel(
         viewModelScope.launch {
             historyRepo.history.collect { history ->
                 _uiState.update { it.copy(history = history) }
+                refreshCurrentDevicePeerHints()
+            }
+        }
+        (selfHostedServerStore as? SelfHostedServerRepository)?.let { repo ->
+            viewModelScope.launch {
+                repo.configFlow.collect { cfg ->
+                    val status = repo.currentCachedStatus()
+                    _selfHostedServerState.update { state ->
+                        buildSelfHostedUiState(
+                            cfg = cfg,
+                            status = state.status ?: status,
+                            isLoading = state.isLoading,
+                            isMutating = state.isMutating,
+                            errorMessage = state.errorMessage,
+                            lastCreatedClient = state.lastCreatedClient,
+                            previous = state
+                        )
+                    }
+                    refreshCurrentDevicePeerHints()
+                }
+            }
+            viewModelScope.launch {
+                repo.cachedStatusFlow.collect { cached ->
+                    if (cached != null) {
+                        _selfHostedServerState.update { state ->
+                            if (state.status == null && state.isConfigured) {
+                                state.copy(status = cached)
+                            } else {
+                                state
+                            }
+                        }
+                        refreshCurrentDevicePeerHints()
+                    }
+                }
             }
         }
         viewModelScope.launch {
             vpnManager.vpnStatus.collect { status ->
+                val prevState = lastVpnStateForPoolEviction
+                lastVpnStateForPoolEviction = status.state
+                if (prevState != null && prevState != status.state &&
+                    (status.state == VpnConnectionState.CONNECTED || status.state == VpnConnectionState.DISCONNECTED)
+                ) {
+                    serverApiClient.evictConnectionPools()
+                }
                 _uiState.update { it.copy(vpnStatus = status) }
                 val active = status.activeConfig
                 if (active != null) {
@@ -353,49 +401,68 @@ class GlwarpViewModel(
                     if (tunnelHealth != null && tunnelHealth != existing) {
                         updateConfigHealth(tunnelHealth)
                     }
-                    if (status.state == VpnConnectionState.CONNECTED &&
-                        active.provider == VpnProvider.SELF_HOSTED
-                    ) {
-                        val detectedCountry = com.glwarp.app.model.CountryCatalog.normalizeCode(status.exitCountryCode)
-                        if (detectedCountry != null && active.countryCode != detectedCountry) {
-                            val stored = historyRepo.history.value.firstOrNull { it.id == active.id }
-                            if (stored != null && stored.countryCode != detectedCountry) {
-                                val updated = stored.copy(countryCode = detectedCountry)
-                                historyRepo.update(updated)
-                                vpnManager.updateActiveConfigMetadata(updated)
+                }
+                val detectedSelfHostedCountry = if (
+                    status.state == VpnConnectionState.CONNECTED &&
+                    active != null &&
+                    active.provider == VpnProvider.SELF_HOSTED
+                ) {
+                    val resolved = DiagnosticsEngine.resolveExitCountryForProvider(
+                        provider = VpnProvider.SELF_HOSTED,
+                        loc = status.exitCountryCode,
+                        colo = status.exitColo
+                    )
+                    com.glwarp.app.model.CountryCatalog.normalizeCode(resolved)
+                } else {
+                    null
+                }
+                val isVerifiedConnect = status.state == VpnConnectionState.CONNECTED &&
+                    status.verificationState == TunnelVerificationState.VERIFIED &&
+                    active != null
+                val contentKey = if (active != null) {
+                    "${active.id}:${active.usedSniDomain}:${active.content}:${detectedSelfHostedCountry.orEmpty()}"
+                } else {
+                    null
+                }
+                if (active != null && contentKey != null &&
+                    (isVerifiedConnect || (detectedSelfHostedCountry != null && active.countryCode != detectedSelfHostedCountry)) &&
+                    contentKey != lastPersistedVerifiedConfigKey
+                ) {
+                    lastPersistedVerifiedConfigKey = contentKey
+                    val activeSnapshot = active
+                    viewModelScope.launch(Dispatchers.IO) {
+                        historyRepo.awaitLoaded()
+                        val stored = historyRepo.history.value.firstOrNull { it.id == activeSnapshot.id }
+                        if (stored != null) {
+                            val cleanActive = if (isVerifiedConnect) {
+                                cleanVerifiedConfigForPersistence(activeSnapshot)
+                            } else {
+                                stored
+                            }
+                            val mergedCountry = detectedSelfHostedCountry ?: stored.countryCode
+                            val merged = cleanActive.copy(
+                                customTitle = stored.customTitle,
+                                countryCode = mergedCountry
+                            )
+                            if (stored.content != merged.content || stored.countryCode != merged.countryCode) {
+                                historyRepo.update(merged)
+                                if (detectedSelfHostedCountry != null &&
+                                    activeSnapshot.countryCode != detectedSelfHostedCountry
+                                ) {
+                                    vpnManager.updateActiveConfigMetadata(merged)
+                                }
+                            }
+                            if (isVerifiedConnect &&
+                                settingsRepo.settings.value.selectedConfigId != activeSnapshot.id &&
+                                historyRepo.history.value.any { it.id == activeSnapshot.id }
+                            ) {
+                                settingsRepo.update { it.copy(selectedConfigId = activeSnapshot.id) }
                             }
                         }
                     }
                 }
-                if (status.state == VpnConnectionState.CONNECTED &&
-                    status.verificationState == TunnelVerificationState.VERIFIED &&
-                    active != null
-                ) {
-                    // Persist the verified working profile (Proton SNI/local port or WARP
-                    // endpoint/SNI rotated during auto-recovery) so the next connect reuses it.
-                    // The full content keeps the key collision-safe (hashCode is only 32-bit).
-                    val key = "${active.id}:${active.usedSniDomain}:${active.content}"
-                    if (key != lastPersistedVerifiedConfigKey) {
-                        lastPersistedVerifiedConfigKey = key
-                        viewModelScope.launch(Dispatchers.IO) {
-                            historyRepo.awaitLoaded()
-                            val stored = historyRepo.history.value.firstOrNull { it.id == active.id }
-                            // A deleted profile must not be recreated from a stale status event.
-                            if (stored != null) {
-                                val cleanActive = cleanVerifiedConfigForPersistence(active)
-                                val currentStored = historyRepo.history.value
-                                    .firstOrNull { it.id == active.id }
-                                if (currentStored != null && currentStored.content != cleanActive.content) {
-                                    historyRepo.update(cleanActive)
-                                }
-                                if (settingsRepo.settings.value.selectedConfigId != active.id &&
-                                    historyRepo.history.value.any { it.id == active.id }
-                                ) {
-                                    settingsRepo.update { it.copy(selectedConfigId = active.id) }
-                                }
-                            }
-                        }
-                    }
+                if (active != null && active.provider == VpnProvider.SELF_HOSTED) {
+                    refreshCurrentDevicePeerHints()
                 }
             }
         }
@@ -1927,6 +1994,20 @@ class GlwarpViewModel(
         if (_tunerState.value.isRunning) return
         cancelAutoPortPickerInternal(disconnectIfNoHandshake = false)
         if (!checkSplitTunnelReady()) return
+        val permIntent = vpnManager.prepareVpnIntent(appContext)
+        if (permIntent != null) {
+            pendingQuickConnect = false
+            pendingForceGenerateNew = false
+            pendingQuickConnectSuccessMessage = null
+            pendingAutoPortPicker = false
+            pendingGenerateWarpAndAutoPickTarget = null
+            pendingStartTuner = false
+            pendingTunerIgnoreWhitelist = false
+            pendingConnectSavedRecipe = false
+            pendingConnectConfig = candidate.config
+            _events.tryEmit(UiEvent.RequestVpnPermission(permIntent))
+            return
+        }
         val settingsSnapshot = settingsRepo.settings.value
         val identity = _tunerState.value.networkIdentity
         _tunerState.update { current ->
@@ -2490,17 +2571,27 @@ class GlwarpViewModel(
     ) {
         val prevPicker = autoPortPickerJob ?: cancellingPickerJob
         val prevCancelling = cancellingPickerJob
+        val prevTuner = tunerJob ?: cancellingTunerJob
+        val prevCancellingTuner = cancellingTunerJob
         val prevAction = vpnActionJob
         autoPortPickerJob = null
         cancellingPickerJob = null
+        tunerJob = null
+        cancellingTunerJob = null
         prevPicker?.cancel()
         prevCancelling?.cancel()
+        prevTuner?.cancel()
+        prevCancellingTuner?.cancel()
         prevAction?.cancel()
         vpnActionJob = viewModelScope.launch {
             try {
                 prevPicker?.cancelAndJoin()
                 if (prevCancelling !== prevPicker) {
                     prevCancelling?.cancelAndJoin()
+                }
+                prevTuner?.cancelAndJoin()
+                if (prevCancellingTuner !== prevTuner) {
+                    prevCancellingTuner?.cancelAndJoin()
                 }
                 prevAction?.cancelAndJoin()
                 val preparation = withContext(Dispatchers.IO) {
@@ -2652,11 +2743,17 @@ class GlwarpViewModel(
     ) {
         val prevPicker = autoPortPickerJob ?: cancellingPickerJob
         val prevCancelling = cancellingPickerJob
+        val prevTuner = tunerJob ?: cancellingTunerJob
+        val prevCancellingTuner = cancellingTunerJob
         val prevAction = vpnActionJob
         autoPortPickerJob = null
         cancellingPickerJob = null
+        tunerJob = null
+        cancellingTunerJob = null
         prevPicker?.cancel()
         prevCancelling?.cancel()
+        prevTuner?.cancel()
+        prevCancellingTuner?.cancel()
         prevAction?.cancel()
         if (dismissActiveResult) {
             _uiState.update {
@@ -2672,6 +2769,10 @@ class GlwarpViewModel(
                 prevPicker?.cancelAndJoin()
                 if (prevCancelling !== prevPicker) {
                     prevCancelling?.cancelAndJoin()
+                }
+                prevTuner?.cancelAndJoin()
+                if (prevCancellingTuner !== prevTuner) {
+                    prevCancellingTuner?.cancelAndJoin()
                 }
                 prevAction?.cancelAndJoin()
                 val result = withContext(Dispatchers.IO) {
@@ -2847,6 +2948,80 @@ class GlwarpViewModel(
         navigateTo(AppRoute.VPS_DEPLOY)
     }
 
+    fun onOpenMyServer(tab: SelfHostedServerTab? = null) {
+        if (tab != null) {
+            _selfHostedServerState.update { it.copy(selectedTab = tab) }
+        }
+        onSelectBottomTab(AppRoute.MY_SERVER)
+    }
+
+    fun onSelectSelfHostedTab(tab: SelfHostedServerTab) {
+        _selfHostedServerState.update { it.copy(selectedTab = tab) }
+    }
+
+    fun onDismissSelfHostedAiProxyError() {
+        _selfHostedServerState.update { it.copy(aiProxyErrorMessage = null) }
+    }
+
+    private fun extractApiHostForMatch(url: String): String {
+        val clean = url.trim()
+            .removePrefix("https://")
+            .removePrefix("http://")
+            .substringBefore('/')
+        return if (clean.startsWith("[")) {
+            clean.substringAfter("[").substringBefore("]")
+        } else {
+            clean.substringBefore(':')
+        }
+    }
+
+    private fun extractEndpointHostForMatch(content: String): String {
+        val ep = AwgConfigSanitizer.extractEndpoint(content)?.trim().orEmpty()
+        return if (ep.startsWith("[")) {
+            ep.substringAfter("[").substringBefore("]")
+        } else if (ep.count { it == ':' } > 1) {
+            ep
+        } else {
+            ep.substringBefore(':')
+        }
+    }
+
+    private fun refreshCurrentDevicePeerHints() {
+        val state = _selfHostedServerState.value
+        val serverIp = state.status?.server?.externalIp?.takeIf { it.isNotBlank() }
+            ?: extractApiHostForMatch(state.apiBaseUrl)
+        val candidates = historyRepo.history.value.filter { it.provider == VpnProvider.SELF_HOSTED }
+        val active = vpnManager.vpnStatus.value.activeConfig?.takeIf { it.provider == VpnProvider.SELF_HOSTED }
+        val matched = listOfNotNull(active)
+            .plus(candidates)
+            .firstOrNull { cfg ->
+                serverIp.isNotBlank() && extractEndpointHostForMatch(cfg.content).equals(serverIp, ignoreCase = true)
+            } ?: active ?: candidates.firstOrNull { it.id == settingsRepo.settings.value.selectedConfigId }
+        val pubPrefix = matched?.let { AwgConfigSanitizer.derivePublicKeyPrefix(it.content, 8) }
+        val addrIp = matched?.let { AwgConfigSanitizer.extractInterfaceAddressIp(it.content) }
+        if (pubPrefix != state.currentDevicePublicKeyPrefix || addrIp != state.currentDeviceAddressIp) {
+            _selfHostedServerState.update {
+                it.copy(
+                    currentDevicePublicKeyPrefix = pubPrefix,
+                    currentDeviceAddressIp = addrIp
+                )
+            }
+        }
+    }
+
+    private fun cancelAllSelfHostedJobs() {
+        selfHostedRefreshJob?.cancel()
+        selfHostedRefreshJob = null
+        selfHostedMutationJob?.cancel()
+        selfHostedMutationJob = null
+        aiProxyCheckJob?.cancel()
+        aiProxyCheckJob = null
+        aiProxyMutationJob?.cancel()
+        aiProxyMutationJob = null
+        serverApiUpdateJob?.cancel()
+        serverApiUpdateJob = null
+    }
+
     fun onSelectSelfHostedProvider() {
         val history = _uiState.value.history
         val selfHostedConfig = history.firstOrNull {
@@ -2904,7 +3079,10 @@ class GlwarpViewModel(
         isCheckingAiProxy = previous?.isCheckingAiProxy ?: false,
         isAiProxyMutating = previous?.isAiProxyMutating ?: false,
         aiProxyErrorMessage = previous?.aiProxyErrorMessage,
-        apiUpdateState = previous?.apiUpdateState ?: ServerApiUpdateUiState()
+        apiUpdateState = previous?.apiUpdateState ?: ServerApiUpdateUiState(),
+        selectedTab = previous?.selectedTab ?: SelfHostedServerTab.OVERVIEW,
+        currentDevicePublicKeyPrefix = previous?.currentDevicePublicKeyPrefix,
+        currentDeviceAddressIp = previous?.currentDeviceAddressIp
     )
 
     fun onRefreshSelfHostedStatus(force: Boolean = false) {
@@ -2915,11 +3093,12 @@ class GlwarpViewModel(
             _selfHostedServerState.update { current ->
                 buildSelfHostedUiState(
                     cfg = cfg,
-                    status = selfHostedServerStore.currentCachedStatus(),
+                    status = null,
                     isLoading = false,
                     isMutating = current.isMutating,
                     errorMessage = null,
-                    lastCreatedClient = current.lastCreatedClient
+                    lastCreatedClient = current.lastCreatedClient,
+                    previous = current
                 )
             }
             return
@@ -2929,7 +3108,9 @@ class GlwarpViewModel(
         val current = _selfHostedServerState.value
         if (!force) {
             if (selfHostedRefreshJob?.isActive == true) return
-            if (lastSelfHostedRefreshAttemptMillis > 0L &&
+            val hasErrorOrNoStatus = current.errorMessage != null || current.status == null
+            if (!hasErrorOrNoStatus &&
+                lastSelfHostedRefreshAttemptMillis > 0L &&
                 now - lastSelfHostedRefreshAttemptMillis < SELF_HOSTED_REFRESH_DEBOUNCE_MS
             ) {
                 return
@@ -2958,7 +3139,7 @@ class GlwarpViewModel(
             )
         }
 
-        selfHostedRefreshJob = viewModelScope.launch {
+        val job = viewModelScope.launch {
             try {
                 serverApiClient.fetchStatus(cfg, nowMillis = System.currentTimeMillis())
                     .onSuccess { snapshot ->
@@ -2972,14 +3153,14 @@ class GlwarpViewModel(
                                 isMutating = state.isMutating,
                                 errorMessage = null,
                                 lastCreatedClient = state.lastCreatedClient,
-                                previous = state
+                                previous = state.copy(aiProxyErrorMessage = null)
                             )
                         }
+                        refreshCurrentDevicePeerHints()
                         if (snapshot.supportsAiProxy &&
                             latestCfg.apiBaseUrl.isNotBlank() &&
                             autoCheckedAiProxyApiUrl != latestCfg.apiBaseUrl
                         ) {
-                            autoCheckedAiProxyApiUrl = latestCfg.apiBaseUrl
                             onCheckServerAiProxy(silent = true)
                         }
                     }
@@ -3001,9 +3182,12 @@ class GlwarpViewModel(
             } catch (e: CancellationException) {
                 throw e
             } finally {
-                selfHostedRefreshJob = null
+                if (selfHostedRefreshJob === coroutineContext[Job]) {
+                    selfHostedRefreshJob = null
+                }
             }
         }
+        selfHostedRefreshJob = job
     }
 
     fun onSaveSelfHostedApiConfig(
@@ -3019,6 +3203,15 @@ class GlwarpViewModel(
         }
 
         val existing = selfHostedServerStore.currentConfig()
+        val existingHost = extractApiHostForMatch(existing.apiBaseUrl)
+        val newHost = extractApiHostForMatch(normalizedUrl)
+        val hostChanged = existingHost.isNotBlank() && !newHost.equals(existingHost, ignoreCase = true)
+        val urlChanged = existing.apiBaseUrl.isNotBlank() && !normalizedUrl.equals(existing.apiBaseUrl, ignoreCase = true)
+
+        if (hostChanged && apiToken.trim().isBlank()) {
+            notifyMessage("Для нового сервера укажите токен API.", isError = true)
+            return
+        }
         val effectiveToken = apiToken.trim().ifBlank { existing.apiToken }
         if (effectiveToken.isBlank()) {
             notifyMessage("Введите токен API.", isError = true)
@@ -3034,6 +3227,13 @@ class GlwarpViewModel(
             return
         }
 
+        if (urlChanged) {
+            cancelAllSelfHostedJobs()
+            selfHostedServerStore.saveCachedStatus(null)
+            autoCheckedAiProxyApiUrl = null
+            lastSelfHostedRefreshAttemptMillis = 0L
+        }
+
         selfHostedServerStore.updateConfig { current ->
             current.copy(
                 apiBaseUrl = normalizedUrl,
@@ -3042,32 +3242,28 @@ class GlwarpViewModel(
             )
         }
         val savedCfg = selfHostedServerStore.currentConfig()
-        autoCheckedAiProxyApiUrl = null
         _selfHostedServerState.update { state ->
             buildSelfHostedUiState(
                 cfg = savedCfg,
-                status = state.status,
-                isLoading = state.isLoading,
-                isMutating = state.isMutating,
+                status = if (urlChanged) null else state.status,
+                isLoading = false,
+                isMutating = false,
                 errorMessage = null,
-                lastCreatedClient = state.lastCreatedClient
+                lastCreatedClient = if (urlChanged) null else state.lastCreatedClient,
+                previous = if (urlChanged) {
+                    SelfHostedServerUiState(selectedTab = state.selectedTab)
+                } else {
+                    state.copy(aiProxyErrorMessage = null)
+                }
             )
         }
+        refreshCurrentDevicePeerHints()
         notifyMessage("Настройки API сервера сохранены")
         onRefreshSelfHostedStatus(force = true)
     }
 
     fun onClearSelfHostedApiConfig() {
-        selfHostedRefreshJob?.cancel()
-        selfHostedRefreshJob = null
-        selfHostedMutationJob?.cancel()
-        selfHostedMutationJob = null
-        aiProxyCheckJob?.cancel()
-        aiProxyCheckJob = null
-        aiProxyMutationJob?.cancel()
-        aiProxyMutationJob = null
-        serverApiUpdateJob?.cancel()
-        serverApiUpdateJob = null
+        cancelAllSelfHostedJobs()
         autoCheckedAiProxyApiUrl = null
         lastSelfHostedRefreshAttemptMillis = 0L
         selfHostedServerStore.updateConfig { SelfHostedServerConfig() }
@@ -3093,15 +3289,14 @@ class GlwarpViewModel(
         }
         if (selfHostedMutationJob?.isActive == true) return
         _selfHostedServerState.update { it.copy(isMutating = true, errorMessage = null) }
-        selfHostedMutationJob = viewModelScope.launch {
+        val job = viewModelScope.launch {
             try {
                 serverApiClient.createClient(cfg, request)
                     .onSuccess { result ->
                         _selfHostedServerState.update {
                             it.copy(
                                 isMutating = false,
-                                lastCreatedClient = result,
-                                errorMessage = null
+                                lastCreatedClient = result
                             )
                         }
                         notifyMessage("Устройство «${result.name}» создано")
@@ -3110,15 +3305,18 @@ class GlwarpViewModel(
                     .onFailure { err ->
                         if (err is CancellationException) throw err
                         val msg = err.message ?: "Не удалось создать устройство."
-                        _selfHostedServerState.update { it.copy(isMutating = false, errorMessage = msg) }
+                        _selfHostedServerState.update { it.copy(isMutating = false) }
                         notifyMessage(msg, isError = true)
                     }
             } catch (e: CancellationException) {
                 throw e
             } finally {
-                selfHostedMutationJob = null
+                if (selfHostedMutationJob === coroutineContext[Job]) {
+                    selfHostedMutationJob = null
+                }
             }
         }
+        selfHostedMutationJob = job
     }
 
     fun onClearLastCreatedSelfHostedClient() {
@@ -3142,26 +3340,29 @@ class GlwarpViewModel(
         }
         if (selfHostedMutationJob?.isActive == true) return
         _selfHostedServerState.update { it.copy(isMutating = true, errorMessage = null) }
-        selfHostedMutationJob = viewModelScope.launch {
+        val job = viewModelScope.launch {
             try {
                 serverApiClient.renameClient(cfg, peerId, newName)
                     .onSuccess {
-                        _selfHostedServerState.update { it.copy(isMutating = false, errorMessage = null) }
-                        notifyMessage("Пир переименован")
+                        _selfHostedServerState.update { it.copy(isMutating = false) }
+                        notifyMessage("Устройство переименовано")
                         onRefreshSelfHostedStatus(force = true)
                     }
                     .onFailure { err ->
                         if (err is CancellationException) throw err
-                        val msg = err.message ?: "Не удалось переименовать пир."
-                        _selfHostedServerState.update { it.copy(isMutating = false, errorMessage = msg) }
+                        val msg = err.message ?: "Не удалось переименовать устройство."
+                        _selfHostedServerState.update { it.copy(isMutating = false) }
                         notifyMessage(msg, isError = true)
                     }
             } catch (e: CancellationException) {
                 throw e
             } finally {
-                selfHostedMutationJob = null
+                if (selfHostedMutationJob === coroutineContext[Job]) {
+                    selfHostedMutationJob = null
+                }
             }
         }
+        selfHostedMutationJob = job
     }
 
     fun onDeleteSelfHostedPeer(peerId: String) {
@@ -3172,26 +3373,29 @@ class GlwarpViewModel(
         }
         if (selfHostedMutationJob?.isActive == true) return
         _selfHostedServerState.update { it.copy(isMutating = true, errorMessage = null) }
-        selfHostedMutationJob = viewModelScope.launch {
+        val job = viewModelScope.launch {
             try {
                 serverApiClient.deleteClient(cfg, peerId)
                     .onSuccess {
-                        _selfHostedServerState.update { it.copy(isMutating = false, errorMessage = null) }
-                        notifyMessage("Пир удалён")
+                        _selfHostedServerState.update { it.copy(isMutating = false) }
+                        notifyMessage("Устройство удалено")
                         onRefreshSelfHostedStatus(force = true)
                     }
                     .onFailure { err ->
                         if (err is CancellationException) throw err
-                        val msg = err.message ?: "Не удалось удалить пир."
-                        _selfHostedServerState.update { it.copy(isMutating = false, errorMessage = msg) }
+                        val msg = err.message ?: "Не удалось удалить устройство."
+                        _selfHostedServerState.update { it.copy(isMutating = false) }
                         notifyMessage(msg, isError = true)
                     }
             } catch (e: CancellationException) {
                 throw e
             } finally {
-                selfHostedMutationJob = null
+                if (selfHostedMutationJob === coroutineContext[Job]) {
+                    selfHostedMutationJob = null
+                }
             }
         }
+        selfHostedMutationJob = job
     }
 
     fun onRotateSelfHostedPort(port: Int?, hoppingRange: String?, random: Boolean) {
@@ -3202,7 +3406,7 @@ class GlwarpViewModel(
         }
         if (selfHostedMutationJob?.isActive == true) return
         _selfHostedServerState.update { it.copy(isMutating = true, errorMessage = null) }
-        selfHostedMutationJob = viewModelScope.launch {
+        val job = viewModelScope.launch {
             try {
                 serverApiClient.rotatePort(
                     config = cfg,
@@ -3211,29 +3415,69 @@ class GlwarpViewModel(
                     random = random
                 )
                     .onSuccess { rotateResult ->
-                        _selfHostedServerState.update { it.copy(isMutating = false, errorMessage = null) }
-                        val msg = rotateResult.message.ifBlank {
-                            if (rotateResult.hoppingRange.isNotBlank()) {
-                                "Порт обновлён: ${rotateResult.listenPort} (диапазон ${rotateResult.hoppingRange})"
-                            } else {
-                                "Порт сервера обновлён: ${rotateResult.listenPort}"
+                        _selfHostedServerState.update { it.copy(isMutating = false) }
+                        val serverHost = _selfHostedServerState.value.status?.server?.externalIp
+                            ?.takeIf { it.isNotBlank() }
+                            ?: extractApiHostForMatch(cfg.apiBaseUrl)
+                        val syncPort = if (rotateResult.hoppingRange.isNotBlank()) {
+                            rotateResult.hoppingRange.substringBefore('-').trim().toIntOrNull()
+                                ?: rotateResult.listenPort
+                        } else {
+                            rotateResult.listenPort
+                        }
+                        var syncedCount = 0
+                        var updatedActiveConfig: GeneratedConfig? = null
+                        if (serverHost.isNotBlank() && syncPort in 1..65535) {
+                            val activeId = vpnManager.vpnStatus.value.activeConfig?.id
+                            val matching = historyRepo.history.value.filter {
+                                it.provider == VpnProvider.SELF_HOSTED &&
+                                    extractEndpointHostForMatch(it.content).equals(serverHost, ignoreCase = true)
+                            }
+                            matching.forEach { profile ->
+                                val newContent = AwgConfigSanitizer.replaceEndpointPort(profile.content, syncPort)
+                                if (newContent != profile.content) {
+                                    val updated = profile.copy(content = newContent)
+                                    historyRepo.update(updated)
+                                    syncedCount++
+                                    if (profile.id == activeId) {
+                                        updatedActiveConfig = updated
+                                    }
+                                }
                             }
                         }
+                        val portSummary = if (rotateResult.hoppingRange.isNotBlank()) {
+                            "${rotateResult.listenPort} (hop ${rotateResult.hoppingRange})"
+                        } else {
+                            "${rotateResult.listenPort}"
+                        }
+                        val msg = if (syncedCount > 0) {
+                            "Порт сервера обновлён ($portSummary), локальный профиль синхронизирован"
+                        } else {
+                            rotateResult.message.ifBlank { "Порт сервера обновлён: $portSummary" }
+                        }
                         notifyMessage(msg)
+                        updatedActiveConfig?.let { cfgToReconnect ->
+                            if (vpnManager.vpnStatus.value.state == VpnConnectionState.CONNECTED) {
+                                onConnectConfig(cfgToReconnect)
+                            }
+                        }
                         onRefreshSelfHostedStatus(force = true)
                     }
                     .onFailure { err ->
                         if (err is CancellationException) throw err
                         val msg = err.message ?: "Не удалось сменить порт сервера."
-                        _selfHostedServerState.update { it.copy(isMutating = false, errorMessage = msg) }
+                        _selfHostedServerState.update { it.copy(isMutating = false) }
                         notifyMessage(msg, isError = true)
                     }
             } catch (e: CancellationException) {
                 throw e
             } finally {
-                selfHostedMutationJob = null
+                if (selfHostedMutationJob === coroutineContext[Job]) {
+                    selfHostedMutationJob = null
+                }
             }
         }
+        selfHostedMutationJob = job
     }
 
     fun onCheckServerAiProxy(silent: Boolean = false) {
@@ -3246,34 +3490,34 @@ class GlwarpViewModel(
         _selfHostedServerState.update {
             it.copy(isCheckingAiProxy = true, aiProxyErrorMessage = null)
         }
-        aiProxyCheckJob = viewModelScope.launch {
+        val job = viewModelScope.launch {
             try {
                 serverApiClient.checkAiProxy(cfg, nowMillis = System.currentTimeMillis())
                     .onSuccess { checkResult ->
+                        autoCheckedAiProxyApiUrl = cfg.apiBaseUrl
+                        var snapshotToPersist: ServerStatusSnapshot? = null
                         _selfHostedServerState.update { state ->
                             val updatedSnapshot = if (checkResult.aiProxy != null && state.status != null) {
                                 state.status.copy(aiProxy = checkResult.aiProxy)
                             } else {
                                 state.status
                             }
-                            if (updatedSnapshot != null) {
-                                selfHostedServerStore.saveCachedStatus(updatedSnapshot)
-                            }
+                            snapshotToPersist = updatedSnapshot
                             state.copy(
                                 status = updatedSnapshot,
                                 aiProxyCheck = checkResult,
                                 isCheckingAiProxy = false,
-                                aiProxyErrorMessage = null
+                                aiProxyErrorMessage = null,
+                                errorMessage = null
                             )
                         }
+                        snapshotToPersist?.let { selfHostedServerStore.saveCachedStatus(it) }
                         if (!silent) {
-                            val country = checkResult.direct.googleCountry.ifBlank { "не определено" }
-                            val msg = if (checkResult.needsAiProxy) {
-                                "Google видит сервер как $country — рекомендуется AI-прокси"
-                            } else {
-                                "Сервер ($country) имеет прямой доступ к ИИ"
-                            }
-                            notifyMessage(msg)
+                            val verdict = com.glwarp.app.model.resolveAiProxyVerdict(
+                                aiProxy = checkResult.aiProxy ?: _selfHostedServerState.value.status?.aiProxy,
+                                check = checkResult
+                            )
+                            notifyMessage(verdict.title)
                         }
                     }
                     .onFailure { err ->
@@ -3287,9 +3531,12 @@ class GlwarpViewModel(
             } catch (e: CancellationException) {
                 throw e
             } finally {
-                aiProxyCheckJob = null
+                if (aiProxyCheckJob === coroutineContext[Job]) {
+                    aiProxyCheckJob = null
+                }
             }
         }
+        aiProxyCheckJob = job
     }
 
     fun onInstallServerAiProxy(
@@ -3306,20 +3553,24 @@ class GlwarpViewModel(
         _selfHostedServerState.update {
             it.copy(isAiProxyMutating = true, aiProxyErrorMessage = null)
         }
-        aiProxyMutationJob = viewModelScope.launch {
+        val job = viewModelScope.launch {
             try {
                 serverApiClient.installAiProxy(cfg, country, presets, customDomains)
                     .onSuccess { aiStatus ->
+                        var snapshotToPersist: ServerStatusSnapshot? = null
                         _selfHostedServerState.update { state ->
                             val updatedSnapshot = state.status?.copy(aiProxy = aiStatus)
-                            if (updatedSnapshot != null) {
-                                selfHostedServerStore.saveCachedStatus(updatedSnapshot)
-                            }
+                            snapshotToPersist = updatedSnapshot
                             state.copy(
                                 status = updatedSnapshot,
                                 isAiProxyMutating = false,
-                                aiProxyErrorMessage = null
+                                aiProxyErrorMessage = null,
+                                errorMessage = null
                             )
+                        }
+                        snapshotToPersist?.let { selfHostedServerStore.saveCachedStatus(it) }
+                        if (snapshotToPersist == null) {
+                            onRefreshSelfHostedStatus(force = true)
                         }
                         notifyMessage("AI-прокси (${aiStatus.country}) установлен и включён")
                         onCheckServerAiProxy(silent = true)
@@ -3335,9 +3586,12 @@ class GlwarpViewModel(
             } catch (e: CancellationException) {
                 throw e
             } finally {
-                aiProxyMutationJob = null
+                if (aiProxyMutationJob === coroutineContext[Job]) {
+                    aiProxyMutationJob = null
+                }
             }
         }
+        aiProxyMutationJob = job
     }
 
     fun onToggleServerAiProxy(enabled: Boolean) {
@@ -3350,20 +3604,24 @@ class GlwarpViewModel(
         _selfHostedServerState.update {
             it.copy(isAiProxyMutating = true, aiProxyErrorMessage = null)
         }
-        aiProxyMutationJob = viewModelScope.launch {
+        val job = viewModelScope.launch {
             try {
                 serverApiClient.toggleAiProxy(cfg, enabled)
                     .onSuccess { aiStatus ->
+                        var snapshotToPersist: ServerStatusSnapshot? = null
                         _selfHostedServerState.update { state ->
                             val updatedSnapshot = state.status?.copy(aiProxy = aiStatus)
-                            if (updatedSnapshot != null) {
-                                selfHostedServerStore.saveCachedStatus(updatedSnapshot)
-                            }
+                            snapshotToPersist = updatedSnapshot
                             state.copy(
                                 status = updatedSnapshot,
                                 isAiProxyMutating = false,
-                                aiProxyErrorMessage = null
+                                aiProxyErrorMessage = null,
+                                errorMessage = null
                             )
+                        }
+                        snapshotToPersist?.let { selfHostedServerStore.saveCachedStatus(it) }
+                        if (snapshotToPersist == null) {
+                            onRefreshSelfHostedStatus(force = true)
                         }
                         notifyMessage(if (enabled) "AI-прокси включён" else "AI-прокси выключен")
                     }
@@ -3378,9 +3636,12 @@ class GlwarpViewModel(
             } catch (e: CancellationException) {
                 throw e
             } finally {
-                aiProxyMutationJob = null
+                if (aiProxyMutationJob === coroutineContext[Job]) {
+                    aiProxyMutationJob = null
+                }
             }
         }
+        aiProxyMutationJob = job
     }
 
     fun onUpdateServerAiProxyConfig(
@@ -3397,20 +3658,24 @@ class GlwarpViewModel(
         _selfHostedServerState.update {
             it.copy(isAiProxyMutating = true, aiProxyErrorMessage = null)
         }
-        aiProxyMutationJob = viewModelScope.launch {
+        val job = viewModelScope.launch {
             try {
                 serverApiClient.updateAiProxyConfig(cfg, country, presets, customDomains)
                     .onSuccess { aiStatus ->
+                        var snapshotToPersist: ServerStatusSnapshot? = null
                         _selfHostedServerState.update { state ->
                             val updatedSnapshot = state.status?.copy(aiProxy = aiStatus)
-                            if (updatedSnapshot != null) {
-                                selfHostedServerStore.saveCachedStatus(updatedSnapshot)
-                            }
+                            snapshotToPersist = updatedSnapshot
                             state.copy(
                                 status = updatedSnapshot,
                                 isAiProxyMutating = false,
-                                aiProxyErrorMessage = null
+                                aiProxyErrorMessage = null,
+                                errorMessage = null
                             )
+                        }
+                        snapshotToPersist?.let { selfHostedServerStore.saveCachedStatus(it) }
+                        if (snapshotToPersist == null) {
+                            onRefreshSelfHostedStatus(force = true)
                         }
                         notifyMessage("Настройки AI-прокси применены (${aiStatus.country})")
                     }
@@ -3425,9 +3690,12 @@ class GlwarpViewModel(
             } catch (e: CancellationException) {
                 throw e
             } finally {
-                aiProxyMutationJob = null
+                if (aiProxyMutationJob === coroutineContext[Job]) {
+                    aiProxyMutationJob = null
+                }
             }
         }
+        aiProxyMutationJob = job
     }
 
     fun onRotateServerAiProxyIp() {
@@ -3440,20 +3708,24 @@ class GlwarpViewModel(
         _selfHostedServerState.update {
             it.copy(isAiProxyMutating = true, aiProxyErrorMessage = null)
         }
-        aiProxyMutationJob = viewModelScope.launch {
+        val job = viewModelScope.launch {
             try {
                 serverApiClient.rotateAiProxyIp(cfg)
                     .onSuccess { aiStatus ->
+                        var snapshotToPersist: ServerStatusSnapshot? = null
                         _selfHostedServerState.update { state ->
                             val updatedSnapshot = state.status?.copy(aiProxy = aiStatus)
-                            if (updatedSnapshot != null) {
-                                selfHostedServerStore.saveCachedStatus(updatedSnapshot)
-                            }
+                            snapshotToPersist = updatedSnapshot
                             state.copy(
                                 status = updatedSnapshot,
                                 isAiProxyMutating = false,
-                                aiProxyErrorMessage = null
+                                aiProxyErrorMessage = null,
+                                errorMessage = null
                             )
+                        }
+                        snapshotToPersist?.let { selfHostedServerStore.saveCachedStatus(it) }
+                        if (snapshotToPersist == null) {
+                            onRefreshSelfHostedStatus(force = true)
                         }
                         val detail = if (aiStatus.exitIp.isNotBlank()) {
                             "Новый выход Psiphon: ${aiStatus.exitIp} (${aiStatus.exitCountry.ifBlank { aiStatus.country }})"
@@ -3473,9 +3745,12 @@ class GlwarpViewModel(
             } catch (e: CancellationException) {
                 throw e
             } finally {
-                aiProxyMutationJob = null
+                if (aiProxyMutationJob === coroutineContext[Job]) {
+                    aiProxyMutationJob = null
+                }
             }
         }
+        aiProxyMutationJob = job
     }
 
     fun onStartServerApiUpdate(request: ServerApiUpdateRequest) {
@@ -3549,7 +3824,9 @@ class GlwarpViewModel(
             } catch (e: CancellationException) {
                 throw e
             } finally {
-                serverApiUpdateJob = null
+                if (serverApiUpdateJob === coroutineContext[Job]) {
+                    serverApiUpdateJob = null
+                }
             }
         }
     }
@@ -3571,29 +3848,35 @@ class GlwarpViewModel(
 
     fun onStartVpsDeploy(request: VpsDeployRequest) {
         if (vpsDeployJob?.isActive == true || vpsDeployEngine.state.value.isRunning) return
-        vpsDeployJob = viewModelScope.launch {
+        val job = viewModelScope.launch {
             try {
                 vpsDeployEngine.deploy(
                     request = request,
                     onApiCredentialsExtracted = { apiConfig ->
-                        selfHostedServerStore.updateConfig { existing ->
-                            apiConfig.copy(
-                                monthlyLimitGb = apiConfig.monthlyLimitGb ?: existing.monthlyLimitGb
-                            )
+                        viewModelScope.launch {
+                            cancelAllSelfHostedJobs()
+                            selfHostedServerStore.saveCachedStatus(null)
+                            selfHostedServerStore.updateConfig { existing ->
+                                apiConfig.copy(
+                                    monthlyLimitGb = apiConfig.monthlyLimitGb ?: existing.monthlyLimitGb
+                                )
+                            }
+                            val savedCfg = selfHostedServerStore.currentConfig()
+                            autoCheckedAiProxyApiUrl = null
+                            lastSelfHostedRefreshAttemptMillis = 0L
+                            _selfHostedServerState.update { current ->
+                                buildSelfHostedUiState(
+                                    cfg = savedCfg,
+                                    status = null,
+                                    isLoading = false,
+                                    isMutating = false,
+                                    errorMessage = null,
+                                    lastCreatedClient = null,
+                                    previous = SelfHostedServerUiState(selectedTab = current.selectedTab)
+                                )
+                            }
+                            onRefreshSelfHostedStatus(force = true)
                         }
-                        val savedCfg = selfHostedServerStore.currentConfig()
-                        autoCheckedAiProxyApiUrl = null
-                        _selfHostedServerState.update { current ->
-                            buildSelfHostedUiState(
-                                cfg = savedCfg,
-                                status = current.status,
-                                isLoading = current.isLoading,
-                                isMutating = current.isMutating,
-                                errorMessage = null,
-                                lastCreatedClient = current.lastCreatedClient
-                            )
-                        }
-                        onRefreshSelfHostedStatus(force = true)
                     }
                 )
                     .onSuccess { config ->
@@ -3605,6 +3888,7 @@ class GlwarpViewModel(
                                 provider = VpnProvider.SELF_HOSTED
                             )
                         }
+                        refreshCurrentDevicePeerHints()
                         notifyMessage("Сервер AWG 3.1 развёрнут и сохранён!")
                     }
                     .onFailure { err ->
@@ -3617,9 +3901,12 @@ class GlwarpViewModel(
             } catch (e: CancellationException) {
                 throw e
             } finally {
-                vpsDeployJob = null
+                if (vpsDeployJob === coroutineContext[Job]) {
+                    vpsDeployJob = null
+                }
             }
         }
+        vpsDeployJob = job
     }
 
     fun onCancelVpsDeploy() {
@@ -4544,6 +4831,20 @@ class GlwarpViewModel(
     }
 
     fun onGeoIpBypassModeChanged(mode: GeoIpBypassMode) {
+        if (mode != GeoIpBypassMode.OFF && android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.TIRAMISU) {
+            settingsRepo.update { it.copy(geoIpBypassMode = GeoIpBypassMode.OFF) }
+            geoIpLoadJob?.cancel()
+            geoIpLoadJob = null
+            _events.tryEmit(
+                UiEvent.ShowSnackbar(
+                    message = "Обход РФ по GeoIP доступен только на Android 13 и выше",
+                    isError = true
+                )
+            )
+            return
+        }
+        geoIpLoadJob?.cancel()
+        geoIpLoadJob = null
         settingsRepo.update { it.copy(geoIpBypassMode = mode) }
         if (mode == GeoIpBypassMode.OFF) {
             if (_uiState.value.vpnStatus.state == VpnConnectionState.CONNECTED) {
@@ -4551,7 +4852,7 @@ class GlwarpViewModel(
             }
             return
         }
-        viewModelScope.launch {
+        geoIpLoadJob = viewModelScope.launch {
             val result = geoIpRepo.ensureLoaded(mode)
             result.onSuccess { meta ->
                 val suffix = if (_uiState.value.vpnStatus.state == VpnConnectionState.CONNECTED) {
@@ -4563,6 +4864,7 @@ class GlwarpViewModel(
                     UiEvent.ShowSnackbar("roscomvpn-geoip (${mode.shortLabel}): ${meta.activeRouteCount} подсетей$suffix")
                 )
             }.onFailure { err ->
+                if (err is CancellationException) throw err
                 _events.tryEmit(
                     UiEvent.ShowSnackbar(
                         message = err.message ?: "Не удалось загрузить базу roscomvpn-geoip",
@@ -4907,7 +5209,33 @@ class GlwarpViewModel(
     }
 
     private suspend fun connectAndVerifyConfigHealth(config: GeneratedConfig): ConfigHealthStatus {
+        if (!checkSplitTunnelReady()) {
+            return ConfigHealthStatus(
+                configId = config.id,
+                state = ConfigHealthState.FAILED,
+                message = "Не выбраны приложения для раздельного туннелирования"
+            )
+        }
+        val permIntent = vpnManager.prepareVpnIntent(appContext)
+        if (permIntent != null) {
+            _events.tryEmit(UiEvent.RequestVpnPermission(permIntent))
+            return ConfigHealthStatus(
+                configId = config.id,
+                state = ConfigHealthState.FAILED,
+                message = "Требуется разрешение VPN"
+            )
+        }
         val settingsSnapshot = settingsRepo.settings.value
+        val verificationSplitMode = if (settingsSnapshot.appSplitMode == AppSplitMode.INCLUDE) {
+            AppSplitMode.ALL
+        } else {
+            settingsSnapshot.appSplitMode
+        }
+        val verificationSplitPackages = if (settingsSnapshot.appSplitMode == AppSplitMode.INCLUDE) {
+            emptySet()
+        } else {
+            settingsSnapshot.splitAppPackages
+        }
         val before = vpnManager.vpnStatus.value
         val previousSessionId = vpnManager.vpnTrafficStats.value.sessionId
         val fallbacks = withContext(Dispatchers.IO) {
@@ -4930,8 +5258,8 @@ class GlwarpViewModel(
             val connectResult = withContext(Dispatchers.IO) {
                 vpnManager.connect(
                     config = syncProtonPrivateKey(config),
-                    appSplitMode = settingsSnapshot.appSplitMode,
-                    splitAppPackages = settingsSnapshot.splitAppPackages,
+                    appSplitMode = verificationSplitMode,
+                    splitAppPackages = verificationSplitPackages,
                     enableAutoRecovery = false,
                     fallbackConfigs = emptyList(),
                     verifyAfterConnect = false
@@ -5094,6 +5422,14 @@ class GlwarpViewModel(
             return
         }
         if (!checkSplitTunnelReady()) return
+        val permIntent = vpnManager.prepareVpnIntent(appContext)
+        if (permIntent != null) {
+            pendingConnectConfig = target.copy(
+                content = AwgConfigSanitizer.replaceEndpointPort(target.content, port)
+            )
+            _events.tryEmit(UiEvent.RequestVpnPermission(permIntent))
+            return
+        }
         val currentPort = AwgConfigSanitizer.extractEndpointPort(target.content)
             ?: status.endpoint.substringAfterLast(':', "").toIntOrNull()
         if (currentPort == port) {
@@ -5119,7 +5455,7 @@ class GlwarpViewModel(
                 content = AwgConfigSanitizer.replaceEndpointPort(target.content, port)
             ),
             dismissActiveResult = false,
-            addToHistory = true,
+            addToHistory = false,
             customSuccessMessage = "Порт изменён на $port",
             applyProtonPreflight = false
         )
@@ -5133,6 +5469,12 @@ class GlwarpViewModel(
             return
         }
         if (!checkSplitTunnelReady()) return
+        val permIntent = vpnManager.prepareVpnIntent(appContext)
+        if (permIntent != null) {
+            pendingConnectConfig = target
+            _events.tryEmit(UiEvent.RequestVpnPermission(permIntent))
+            return
+        }
         if (target.provider != VpnProvider.CLOUDFLARE_WARP) {
             val bucket = NetworkBucketResolver.currentBucket(appContext)
             val rerolled = rerollProtonSocketAndSni(

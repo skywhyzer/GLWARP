@@ -348,10 +348,69 @@ object AwgConfigSanitizer {
         return result.joinToString(lineSeparator)
     }
 
+    fun extractInterfacePrivateKey(content: String): String? {
+        var inInterface = false
+        for (rawLine in content.lineSequence()) {
+            val trimmed = rawLine.trim()
+            if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+                inInterface = trimmed.equals("[Interface]", ignoreCase = true)
+                continue
+            }
+            if (!inInterface || trimmed.isEmpty() || trimmed.startsWith("#") || trimmed.startsWith(";")) {
+                continue
+            }
+            val eqIndex = trimmed.indexOf('=')
+            if (eqIndex <= 0) continue
+            if (trimmed.substring(0, eqIndex).trim().equals("PrivateKey", ignoreCase = true)) {
+                return trimmed.substring(eqIndex + 1).trim().takeIf { it.isNotEmpty() }
+            }
+        }
+        return null
+    }
+
+    fun extractInterfaceAddressIp(content: String): String? {
+        var inInterface = false
+        for (rawLine in content.lineSequence()) {
+            val trimmed = rawLine.trim()
+            if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+                inInterface = trimmed.equals("[Interface]", ignoreCase = true)
+                continue
+            }
+            if (!inInterface || trimmed.isEmpty() || trimmed.startsWith("#") || trimmed.startsWith(";")) {
+                continue
+            }
+            val eqIndex = trimmed.indexOf('=')
+            if (eqIndex <= 0) continue
+            if (trimmed.substring(0, eqIndex).trim().equals("Address", ignoreCase = true)) {
+                val tokens = trimmed.substring(eqIndex + 1)
+                    .split(',')
+                    .map { it.trim().substringBefore('/').trim() }
+                    .filter { it.isNotEmpty() }
+                if (tokens.isEmpty()) return null
+                return tokens.firstOrNull { !it.contains(':') && it.contains('.') } ?: tokens.first()
+            }
+        }
+        return null
+    }
+
+    fun derivePublicKeyPrefix(content: String, length: Int = 8): String? {
+        if (length <= 0) return null
+        val privateKeyBase64 = extractInterfacePrivateKey(content) ?: return null
+        return runCatching {
+            val key = org.amnezia.awg.crypto.Key.fromBase64(privateKeyBase64)
+            org.amnezia.awg.crypto.KeyPair(key).publicKey.toBase64().take(length)
+        }.getOrNull()
+    }
+
     fun extractEndpoint(rawConfig: String): String {
+        var inPeer = false
         for (rawLine in rawConfig.lineSequence()) {
             val trimmed = rawLine.trim()
-            if (trimmed.isEmpty() || trimmed.startsWith("#") || trimmed.startsWith(";")) {
+            if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+                inPeer = trimmed.equals("[Peer]", ignoreCase = true)
+                continue
+            }
+            if (!inPeer || trimmed.isEmpty() || trimmed.startsWith("#") || trimmed.startsWith(";")) {
                 continue
             }
             val eqIndex = trimmed.indexOf('=')
@@ -366,25 +425,27 @@ object AwgConfigSanitizer {
     }
 
     /**
-     * Rewrites the remote `Endpoint` line while preserving all other sections, AWG 3.1/junk
-     * parameters, MTU, split-tunneling lines, and line endings.
+     * Rewrites the remote `Endpoint` line inside `[Peer]` while preserving all other sections,
+     * AWG 3.1/junk parameters, MTU, split-tunneling lines, and line endings.
      */
     fun replaceEndpoint(rawConfig: String, newEndpoint: String): String {
         val clean = newEndpoint.trim()
         if (clean.isEmpty()) return rawConfig
         val lineSeparator = if (rawConfig.contains("\r\n")) "\r\n" else "\n"
         val lines = rawConfig.split("\n").map { it.removeSuffix("\r") }.toMutableList()
+        var inPeer = false
         var replaced = false
         var peerHeaderIndex = -1
         for (index in lines.indices) {
             val trimmed = lines[index].trim()
             if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
-                if (trimmed.equals("[Peer]", ignoreCase = true) && peerHeaderIndex < 0) {
+                inPeer = trimmed.equals("[Peer]", ignoreCase = true)
+                if (inPeer && peerHeaderIndex < 0) {
                     peerHeaderIndex = index
                 }
                 continue
             }
-            if (replaced || trimmed.isEmpty() || trimmed.startsWith("#") || trimmed.startsWith(";")) {
+            if (!inPeer || replaced || trimmed.isEmpty() || trimmed.startsWith("#") || trimmed.startsWith(";")) {
                 continue
             }
             val eqIndex = trimmed.indexOf('=')
@@ -404,27 +465,38 @@ object AwgConfigSanitizer {
     fun extractEndpointPort(rawConfig: String): Int? {
         val ep = extractEndpoint(rawConfig)
         if (ep.isBlank()) return null
+        if (!ep.startsWith("[") && ep.count { it == ':' } > 1) return null
         val colonIdx = ep.lastIndexOf(':')
         if (colonIdx <= 0 || colonIdx == ep.lastIndex) return null
-        return ep.substring(colonIdx + 1).trim().toIntOrNull()
+        if (ep.startsWith("[") && ep.getOrNull(colonIdx - 1) != ']') return null
+        return ep.substring(colonIdx + 1).trim().toIntOrNull()?.takeIf { it in 1..65535 }
     }
 
     fun replaceEndpointPort(rawConfig: String, newPort: Int): String {
         val lineSeparator = if (rawConfig.contains("\r\n")) "\r\n" else "\n"
         val lines = rawConfig.split("\n").map { it.removeSuffix("\r") }
+        var inPeer = false
         var replaced = false
         val updated = lines.map { line ->
             val trimmed = line.trim()
-            if (!replaced && trimmed.isNotEmpty() && !trimmed.startsWith("#") && !trimmed.startsWith(";")) {
+            if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+                inPeer = trimmed.equals("[Peer]", ignoreCase = true)
+                line
+            } else if (inPeer && !replaced && trimmed.isNotEmpty() && !trimmed.startsWith("#") && !trimmed.startsWith(";")) {
                 val eqIndex = trimmed.indexOf('=')
                 if (eqIndex > 0 && trimmed.substring(0, eqIndex).trim().equals("Endpoint", ignoreCase = true)) {
                     val value = trimmed.substring(eqIndex + 1).trim()
-                    val colonIdx = value.lastIndexOf(':')
-                    if (colonIdx > 0) {
-                        replaced = true
-                        "Endpoint = ${value.substring(0, colonIdx)}:$newPort"
-                    } else {
+                    if (!value.startsWith("[") && value.count { it == ':' } > 1) {
                         line
+                    } else {
+                        val colonIdx = value.lastIndexOf(':')
+                        val validBracket = !value.startsWith("[") || (colonIdx > 0 && value[colonIdx - 1] == ']')
+                        if (colonIdx > 0 && validBracket) {
+                            replaced = true
+                            "Endpoint = ${value.substring(0, colonIdx)}:$newPort"
+                        } else {
+                            line
+                        }
                     }
                 } else {
                     line
@@ -670,26 +742,38 @@ object AwgConfigSanitizer {
         val cleanDns = newDns.trim()
         if (cleanDns.isEmpty()) return rawConfig
         val lineSeparator = if (rawConfig.contains("\r\n")) "\r\n" else "\n"
-        val lines = rawConfig.split("\n").map { it.removeSuffix("\r") }.toMutableList()
+        val lines = rawConfig.split("\n").map { it.removeSuffix("\r") }
+        val result = ArrayList<String>(lines.size + 1)
         var inInterface = false
-        var interfaceEndIndex = -1
-        for (i in lines.indices) {
-            val trimmed = lines[i].trim()
+        var replaced = false
+        var inserted = false
+
+        for (line in lines) {
+            val trimmed = line.trim()
             if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
-                if (inInterface && interfaceEndIndex < 0) {
-                    interfaceEndIndex = i
+                if (inInterface && !replaced && !inserted) {
+                    result.add("DNS = $cleanDns")
+                    inserted = true
                 }
                 inInterface = trimmed.equals("[Interface]", ignoreCase = true)
-            } else if (inInterface && trimmed.isNotEmpty() && !trimmed.startsWith("#") && !trimmed.startsWith(";")) {
+                result.add(line)
+                continue
+            }
+            if (inInterface && trimmed.isNotEmpty() && !trimmed.startsWith("#") && !trimmed.startsWith(";")) {
                 val eqIndex = trimmed.indexOf('=')
                 if (eqIndex > 0 && trimmed.substring(0, eqIndex).trim().equals("DNS", ignoreCase = true)) {
-                    lines[i] = "DNS = $cleanDns"
-                    return lines.joinToString(lineSeparator)
+                    if (!replaced) {
+                        result.add("DNS = $cleanDns")
+                        replaced = true
+                    }
+                    continue
                 }
             }
+            result.add(line)
         }
-        val insertAt = if (interfaceEndIndex >= 0) interfaceEndIndex else lines.size
-        lines.add(insertAt, "DNS = $cleanDns")
-        return lines.joinToString(lineSeparator)
+        if (!replaced && !inserted) {
+            result.add("DNS = $cleanDns")
+        }
+        return result.joinToString(lineSeparator)
     }
 }

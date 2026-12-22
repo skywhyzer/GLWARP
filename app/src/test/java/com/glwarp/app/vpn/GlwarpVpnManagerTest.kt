@@ -130,16 +130,31 @@ class GlwarpVpnManagerTest {
 
     @Test
     fun `max recoveries and stall timeouts are conservative for Proton`() {
-        assertEquals(5, GlwarpVpnManager.maxRecoveriesForProvider(VpnProvider.PROTON_VPN, 2))
-        assertEquals(5, GlwarpVpnManager.maxRecoveriesForProvider(VpnProvider.PROTON_VPN, 1))
-        assertEquals(
-            GlwarpVpnManager.SAME_SERVER_MAX_ROTATIONS + 1,
-            GlwarpVpnManager.maxRecoveriesForProvider(VpnProvider.CLOUDFLARE_WARP, 1)
-        )
+        assertEquals(3, GlwarpVpnManager.maxRecoveriesForProvider(VpnProvider.PROTON_VPN, 0))
+        assertEquals(7, GlwarpVpnManager.maxRecoveriesForProvider(VpnProvider.PROTON_VPN, 1))
+        assertEquals(11, GlwarpVpnManager.maxRecoveriesForProvider(VpnProvider.PROTON_VPN, 2))
+        assertEquals(5, GlwarpVpnManager.maxRecoveriesForProvider(VpnProvider.CLOUDFLARE_WARP, 0))
+        assertEquals(11, GlwarpVpnManager.maxRecoveriesForProvider(VpnProvider.CLOUDFLARE_WARP, 1))
+        assertEquals(17, GlwarpVpnManager.maxRecoveriesForProvider(VpnProvider.CLOUDFLARE_WARP, 2))
         assertEquals(8_000L, GlwarpVpnManager.handshakeStallTimeoutMsForProvider(VpnProvider.PROTON_VPN))
         assertEquals(7_000L, GlwarpVpnManager.handshakeStallTimeoutMsForProvider(VpnProvider.CLOUDFLARE_WARP))
         assertEquals(30_000L, GlwarpVpnManager.rxStallTimeoutMsForProvider(VpnProvider.PROTON_VPN))
         assertEquals(15_000L, GlwarpVpnManager.rxStallTimeoutMsForProvider(VpnProvider.CLOUDFLARE_WARP))
+    }
+
+    @Test
+    fun `currentAttemptFor matches provider sameServerMax and fallback multiplier`() {
+        assertEquals(2, GlwarpVpnManager.currentAttemptFor(VpnProvider.CLOUDFLARE_WARP, fallbackIndex = 0, serverAttempt = 2))
+        assertEquals(6, GlwarpVpnManager.currentAttemptFor(VpnProvider.CLOUDFLARE_WARP, fallbackIndex = 1, serverAttempt = 0))
+        assertEquals(9, GlwarpVpnManager.currentAttemptFor(VpnProvider.CLOUDFLARE_WARP, fallbackIndex = 1, serverAttempt = 3))
+
+        assertEquals(2, GlwarpVpnManager.currentAttemptFor(VpnProvider.SELF_HOSTED, fallbackIndex = 0, serverAttempt = 2))
+        assertEquals(5, GlwarpVpnManager.currentAttemptFor(VpnProvider.SELF_HOSTED, fallbackIndex = 1, serverAttempt = 0))
+        assertEquals(9, GlwarpVpnManager.currentAttemptFor(VpnProvider.SELF_HOSTED, fallbackIndex = 1, serverAttempt = 4))
+
+        assertEquals(3, GlwarpVpnManager.currentAttemptFor(VpnProvider.PROTON_VPN, fallbackIndex = 0, serverAttempt = 3))
+        assertEquals(4, GlwarpVpnManager.currentAttemptFor(VpnProvider.PROTON_VPN, fallbackIndex = 1, serverAttempt = 0))
+        assertEquals(9, GlwarpVpnManager.currentAttemptFor(VpnProvider.PROTON_VPN, fallbackIndex = 2, serverAttempt = 1))
     }
 
     @Test
@@ -723,12 +738,9 @@ class GlwarpVpnManagerTest {
 
     @Test
     fun `max recoveries and stall timeouts for SELF_HOSTED are conservative`() {
-        assertEquals(5, GlwarpVpnManager.maxRecoveriesForProvider(VpnProvider.SELF_HOSTED, 0))
-        assertEquals(5, GlwarpVpnManager.maxRecoveriesForProvider(VpnProvider.SELF_HOSTED, 1))
-        assertEquals(
-            GlwarpVpnManager.SELF_HOSTED_MAX_SAME_SERVER_RETRIES + 2,
-            GlwarpVpnManager.maxRecoveriesForProvider(VpnProvider.SELF_HOSTED, 2)
-        )
+        assertEquals(4, GlwarpVpnManager.maxRecoveriesForProvider(VpnProvider.SELF_HOSTED, 0))
+        assertEquals(9, GlwarpVpnManager.maxRecoveriesForProvider(VpnProvider.SELF_HOSTED, 1))
+        assertEquals(14, GlwarpVpnManager.maxRecoveriesForProvider(VpnProvider.SELF_HOSTED, 2))
         assertEquals(8_000L, GlwarpVpnManager.handshakeStallTimeoutMsForProvider(VpnProvider.SELF_HOSTED))
         assertEquals(30_000L, GlwarpVpnManager.rxStallTimeoutMsForProvider(VpnProvider.SELF_HOSTED))
     }

@@ -53,10 +53,14 @@ class HistoryRepository internal constructor(
                         } else {
                             loaded.filterNot { it.id in removedIdsBeforeLoad }
                         }
+                        val removedFromDisk = filteredLoaded.size != loaded.size
                         val merged = (_history.value + filteredLoaded)
                             .distinctBy { it.id }
                             .take(MAX_ENTRIES)
                         _history.value = merged
+                        if (removedFromDisk) {
+                            scheduleSave()
+                        }
                     }
                     removedIdsBeforeLoad.clear()
                 }

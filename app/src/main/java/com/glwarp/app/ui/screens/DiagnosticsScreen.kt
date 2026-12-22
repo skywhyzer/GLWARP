@@ -56,6 +56,7 @@ import com.glwarp.app.model.DiagnosticCheckItem
 import com.glwarp.app.model.DiagnosticCheckStatus
 import com.glwarp.app.model.DiagnosticReport
 import com.glwarp.app.model.VpnConnectionState
+import com.glwarp.app.model.VpnProvider
 import com.glwarp.app.model.VpnStatus
 import com.glwarp.app.ui.components.CompactInfoChip
 import com.glwarp.app.ui.components.GlwarpHelpTopics
@@ -109,6 +110,7 @@ fun DiagnosticsScreen(
         item(key = "summary_card") {
             DiagnosticsSummaryCard(
                 report = report,
+                vpnStatus = vpnStatus,
                 okGreen = okGreen,
                 warnAmber = warnAmber,
                 onShowHelp = { onShowHelp(GlwarpHelpTopics.diagnosticsOverview) }
@@ -338,6 +340,7 @@ fun DiagnosticsScreen(
 @Composable
 private fun DiagnosticsSummaryCard(
     report: DiagnosticReport,
+    vpnStatus: VpnStatus,
     okGreen: Color,
     warnAmber: Color,
     onShowHelp: () -> Unit
@@ -345,8 +348,21 @@ private fun DiagnosticsSummaryCard(
     val headerTitle = report.summaryTitle.ifBlank {
         if (report.isRunning) "Выполняется диагностика…" else "Готово к проверке"
     }
+    val activeProvider = vpnStatus.activeConfig?.provider
+        ?.takeIf { vpnStatus.state == VpnConnectionState.CONNECTED }
     val warpNormalized = report.warpState?.trim()?.lowercase(Locale.US)
     val isWarpActive = warpNormalized == "on" || warpNormalized == "plus"
+    val resolvedCountryCode = if (activeProvider != null) {
+        DiagnosticsEngine.resolveExitCountryForProvider(
+            provider = activeProvider,
+            loc = report.exitCountryCode,
+            colo = report.exitColo
+        )
+    } else {
+        report.exitCountryCode
+    }
+    val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
+    val tealAccent = if (isDark) Color(0xFF5EEAD4) else Color(0xFF0F766E)
 
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -436,7 +452,7 @@ private fun DiagnosticsSummaryCard(
                             modifier = Modifier.align(Alignment.CenterVertically)
                         )
                         Text(
-                            text = DiagnosticsEngine.formatCountry(report.exitCountryCode),
+                            text = DiagnosticsEngine.formatCountry(resolvedCountryCode),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.align(Alignment.CenterVertically)
@@ -449,19 +465,33 @@ private fun DiagnosticsSummaryCard(
                                 modifier = Modifier.align(Alignment.CenterVertically)
                             )
                         }
-                        CompactInfoChip(
-                            text = if (isWarpActive) "WARP активен" else "Без WARP",
-                            modifier = Modifier.align(Alignment.CenterVertically),
-                            containerColor = if (isWarpActive) {
-                                okGreen.copy(alpha = 0.16f)
-                            } else {
-                                MaterialTheme.colorScheme.surfaceContainerHighest
-                            },
-                            contentColor = if (isWarpActive) {
+                        val (chipText, chipBg, chipFg) = when {
+                            activeProvider == VpnProvider.SELF_HOSTED -> Triple(
+                                "Свой VPS",
+                                tealAccent.copy(alpha = 0.16f),
+                                tealAccent
+                            )
+                            activeProvider == VpnProvider.PROTON_VPN -> Triple(
+                                "Proton VPN",
+                                okGreen.copy(alpha = 0.16f),
                                 okGreen
-                            } else {
+                            )
+                            isWarpActive -> Triple(
+                                "WARP активен",
+                                okGreen.copy(alpha = 0.16f),
+                                okGreen
+                            )
+                            else -> Triple(
+                                "Без WARP",
+                                MaterialTheme.colorScheme.surfaceContainerHighest,
                                 MaterialTheme.colorScheme.onSurfaceVariant
-                            }
+                            )
+                        }
+                        CompactInfoChip(
+                            text = chipText,
+                            modifier = Modifier.align(Alignment.CenterVertically),
+                            containerColor = chipBg,
+                            contentColor = chipFg
                         )
                     }
                 }

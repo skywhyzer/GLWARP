@@ -9,6 +9,7 @@ import com.glwarp.app.model.DiagnosticReport
 import com.glwarp.app.model.GeneratedConfig
 import com.glwarp.app.model.TunerGoal
 import com.glwarp.app.model.VpnConnectionState
+import com.glwarp.app.model.VpnProvider
 import com.glwarp.app.model.VpnStatus
 import com.glwarp.app.model.VpnTrafficStats
 import com.glwarp.app.model.extractEndpoint
@@ -1111,6 +1112,37 @@ class DiagnosticsEngine(
                 normalizedLoc ?: coloCountryCode
             }
         }
+
+        /**
+         * Resolves the real exit country for a specific VPN [provider]:
+         * - [VpnProvider.CLOUDFLARE_WARP] prefers Cloudflare edge `colo` over trace `loc`.
+         * - [VpnProvider.PROTON_VPN] prefers trace `loc` over `colo`.
+         * - [VpnProvider.SELF_HOSTED] uses trace `loc`, except when `loc` is RU/BY while `colo`
+         *   points to a foreign edge datacenter (common geo-database lag on fresh VPS IPs).
+         */
+        fun resolveExitCountryForProvider(
+            provider: VpnProvider,
+            loc: String?,
+            colo: String?
+        ): String? = when (provider) {
+            VpnProvider.CLOUDFLARE_WARP -> resolveExitCountry(loc, colo, preferColo = true)
+            VpnProvider.PROTON_VPN -> resolveExitCountry(loc, colo, preferColo = false)
+            VpnProvider.SELF_HOSTED -> {
+                val normalizedLoc = loc?.trim()?.uppercase(Locale.US)
+                    ?.takeIf { it.length == 2 && it != "XX" && it != "T1" }
+                val coloCountryCode = coloCountry(colo)
+                if (normalizedLoc in RU_BY_COUNTRY_CODES &&
+                    coloCountryCode != null &&
+                    coloCountryCode !in RU_BY_COUNTRY_CODES
+                ) {
+                    coloCountryCode
+                } else {
+                    normalizedLoc ?: coloCountryCode
+                }
+            }
+        }
+
+        private val RU_BY_COUNTRY_CODES = setOf("RU", "BY")
 
         private val CLOUDFLARE_COLO_COUNTRIES = mapOf(
             // Europe

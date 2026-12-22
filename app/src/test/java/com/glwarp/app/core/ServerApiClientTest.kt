@@ -1,9 +1,11 @@
 package com.glwarp.app.core
 
 import com.glwarp.app.model.SelfHostedServerConfig
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
@@ -444,5 +446,86 @@ class ServerApiClientTest {
         assertEquals(200, ps.googleStatus)
         assertEquals("DE", ps.youtubeCountry)
         assertEquals("DE", res.aiProxy?.country)
+        // Legacy v2 psiphon response without per-service flags must yield null rather than false.
+        assertEquals(0, ps.geminiStatus)
+        assertNull(ps.geminiOk)
+        assertNull(ps.chatgptOk)
+        assertNull(ps.claudeOk)
+    }
+
+    @Test
+    fun `parseStatusJson parses api_version 3 and server ssh_port`() {
+        val json = """
+            {
+              "api_version": 3,
+              "server": {
+                "external_ip": "203.0.113.77",
+                "listen_port": 443,
+                "ssh_port": 2222,
+                "awg_status": "active"
+              },
+              "peers": []
+            }
+        """.trimIndent()
+
+        val snapshot = ServerApiClient.parseStatusJson(json, fetchedAtMillis = 300L)
+        assertEquals(3, snapshot.apiVersion)
+        assertFalse(snapshot.hasApiUpdate)
+        assertEquals(2222, snapshot.server.sshPort)
+
+        val legacyV2 = ServerApiClient.parseStatusJson(
+            """{"api_version": 2, "server": {"external_ip": "203.0.113.77"}}""",
+            fetchedAtMillis = 301L
+        )
+        assertEquals(2, legacyV2.apiVersion)
+        assertTrue(legacyV2.hasApiUpdate)
+        assertEquals(22, legacyV2.server.sshPort)
+    }
+
+    @Test
+    fun `parseAiProxyCheckJson parses v3 psiphon per-service flags when present`() {
+        val json = """
+            {
+              "needs_ai_proxy": true,
+              "direct": {
+                "ip": "203.0.113.55",
+                "google_country": "RU",
+                "gemini_ok": false
+              },
+              "psiphon": {
+                "active": true,
+                "exit_ip": "185.100.87.9",
+                "exit_country": "NL",
+                "google_status": 200,
+                "google_sorry": false,
+                "youtube_country": "NL",
+                "ok": true,
+                "gemini_status": 200,
+                "gemini_ok": true,
+                "chatgpt_ok": false,
+                "claude_ok": 1
+              }
+            }
+        """.trimIndent()
+
+        val res = ServerApiClient.parseAiProxyCheckJson(json, checkedAtMillis = 600L)
+        val ps = res.psiphon!!
+        assertEquals(200, ps.geminiStatus)
+        assertEquals(true, ps.geminiOk)
+        assertEquals(false, ps.chatgptOk)
+        assertEquals(true, ps.claudeOk)
+    }
+
+    @Test
+    fun `runCatchingApi rethrows CancellationException instead of wrapping it`() {
+        val client = ServerApiClient()
+        try {
+            client.runCatchingApi<Unit> {
+                throw CancellationException("cancelled")
+            }
+            fail("Expected CancellationException to be rethrown")
+        } catch (_: CancellationException) {
+            // expected
+        }
     }
 }

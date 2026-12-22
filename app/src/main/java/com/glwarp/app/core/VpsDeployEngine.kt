@@ -56,7 +56,11 @@ class VpsDeployEngine(
     private val _state = MutableStateFlow(VpsDeployUiState())
     val state: StateFlow<VpsDeployUiState> = _state.asStateFlow()
 
+    @Volatile
+    private var activeDeployCancelled: AtomicBoolean? = null
+
     fun reset() {
+        activeDeployCancelled?.set(true)
         _state.value = VpsDeployUiState()
     }
 
@@ -65,9 +69,12 @@ class VpsDeployEngine(
         onApiCredentialsExtracted: ((SelfHostedServerConfig) -> Unit)? = null
     ): Result<GeneratedConfig> =
         withContext(Dispatchers.IO) {
+            val cancelled = AtomicBoolean(false)
+            activeDeployCancelled = cancelled
+
             val validationError = validateRequest(request)
             if (validationError != null) {
-                return@withContext fail(validationError)
+                return@withContext fail(validationError, cancelled = cancelled)
             }
 
             val cleanScriptUrl = installScriptUrl.trim()
@@ -75,7 +82,10 @@ class VpsDeployEngine(
                 !cleanScriptUrl.startsWith("https://") ||
                 cleanScriptUrl.any { it.isWhitespace() || it.code < 0x20 || it.code == 0x7F }
             ) {
-                return@withContext fail("Некорректный URL скрипта установки (требуется https://).")
+                return@withContext fail(
+                    "Некорректный URL скрипта установки (требуется https://).",
+                    cancelled = cancelled
+                )
             }
 
             val host = request.host.trim()
@@ -95,7 +105,7 @@ class VpsDeployEngine(
                     totalSteps = 7,
                     statusText = "Подключение к $host:${request.sshPort}..."
                 )
-                appendLog("Подключение по SSH к $username@$host:${request.sshPort}...")
+                appendLog("Подключение по SSH к $username@$host:${request.sshPort}...", cancelled)
 
                 val jsch = JSch()
                 if (request.authMethod == VpsAuthMethod.SSH_KEY) {
@@ -260,6 +270,7 @@ class VpsDeployEngine(
                     command = installCommand,
                     stdinBytes = sudoStdinBytes,
                     secrets = secrets,
+                    cancelled = cancelled,
                     onChannelChanged = { activeChannel = it }
                 )
 
@@ -297,11 +308,6 @@ class VpsDeployEngine(
                 }
 
                 val rawClientConf = extractConfigFromOutput(execResult.fullStdout)
-                val apiCredentials = extractApiCredentialsFromOutput(execResult.fullStdout)
-                if (apiCredentials != null && apiCredentials.isConfigured) {
-                    appendLog("Данные API управления получены.")
-                    onApiCredentialsExtracted?.invoke(apiCredentials)
-                }
                 val deployedConfig = applyClientMaskAndBuildProfile(
                     rawServerClientConf = rawClientConf,
                     maskOption = request.maskOption,
@@ -309,26 +315,56 @@ class VpsDeployEngine(
                     hostLabel = host,
                     profileName = request.profileName
                 )
-
-                appendLog("Профиль ${deployedConfig.fileName} успешно подготовлен.")
-                _state.update {
-                    it.copy(
-                        phase = VpsDeployPhase.SUCCESS,
-                        currentStep = it.totalSteps,
-                        statusText = "Сервер AWG 3.1 успешно развёрнут!",
-                        deployedConfig = deployedConfig,
-                        errorMessage = null
+                val apiCredentials = extractApiCredentialsFromOutput(execResult.fullStdout)
+                if (apiCredentials != null && apiCredentials.isConfigured && !cancelled.get()) {
+                    val normalizedUrl = runCatching {
+                        ServerApiClient.normalizeApiBaseUrl(apiCredentials.apiBaseUrl)
+                    }.getOrElse { apiCredentials.apiBaseUrl.trim() }
+                    val normalizedPin = runCatching {
+                        ServerApiClient.normalizeCertSha256(apiCredentials.certSha256Pin)
+                    }.getOrElse { apiCredentials.certSha256Pin.trim() }
+                    val normalizedCreds = apiCredentials.copy(
+                        apiBaseUrl = normalizedUrl,
+                        certSha256Pin = normalizedPin
                     )
+                    appendLog("Данные API управления получены.", cancelled)
+                    onApiCredentialsExtracted?.invoke(normalizedCreds)
+                }
+
+                if (cancelled.get()) {
+                    throw CancellationException("Операция прервана")
+                }
+
+                appendLog("Профиль ${deployedConfig.fileName} успешно подготовлен.", cancelled)
+                _state.update {
+                    if (cancelled.get()) {
+                        it
+                    } else {
+                        it.copy(
+                            phase = VpsDeployPhase.SUCCESS,
+                            currentStep = it.totalSteps,
+                            statusText = "Сервер AWG 3.1 успешно развёрнут!",
+                            deployedConfig = deployedConfig,
+                            errorMessage = null
+                        )
+                    }
                 }
                 Result.success(deployedConfig)
             } catch (e: CancellationException) {
+                cancelled.set(true)
                 safeDisconnect(activeChannel)
                 safeDisconnect(session)
                 throw e
             } catch (e: Exception) {
+                if (cancelled.get()) {
+                    throw CancellationException("Операция прервана", e)
+                }
                 val message = scrubSecrets(mapDeployError(e, request.authMethod), secrets)
-                fail(message, e)
+                fail(message, e, cancelled = cancelled)
             } finally {
+                if (activeDeployCancelled === cancelled) {
+                    activeDeployCancelled = null
+                }
                 safeDisconnect(activeChannel)
                 safeDisconnect(session)
                 keyBytes?.fill(0)
@@ -374,10 +410,17 @@ class VpsDeployEngine(
         var activeChannel: ChannelExec? = null
         var keyBytes: ByteArray? = null
         var passphraseBytes: ByteArray? = null
+        val cancelled = AtomicBoolean(false)
+        val safeOnStatus: (String) -> Unit = { text ->
+            if (!cancelled.get()) onStatus(text)
+        }
+        val safeOnLog: (String) -> Unit = { line ->
+            if (!cancelled.get()) onLog(line)
+        }
 
         try {
-            onStatus("Подключение по SSH к $host:${request.sshPort}…")
-            onLog("Подключение по SSH к $username@$host:${request.sshPort}...")
+            safeOnStatus("Подключение по SSH к $host:${request.sshPort}…")
+            safeOnLog("Подключение по SSH к $username@$host:${request.sshPort}...")
 
             val jsch = JSch()
             if (request.authMethod == VpsAuthMethod.SSH_KEY) {
@@ -485,16 +528,17 @@ class VpsDeployEngine(
                 }
             }
 
-            onStatus("Обновление glwarp-api без сброса VPN…")
-            onLog("Запуск безопасного обновления API (--update-api-only)...")
+            safeOnStatus("Обновление glwarp-api без сброса VPN…")
+            safeOnLog("Запуск безопасного обновления API (--update-api-only)...")
 
             val execResult = execStreamingCommand(
                 session = createdSession,
                 command = updateCommand,
                 stdinBytes = sudoStdinBytes,
                 secrets = secrets,
-                onStepLine = { _, _, text -> onStatus(text) },
-                onLogLine = onLog,
+                cancelled = cancelled,
+                onStepLine = { _, _, text -> safeOnStatus(text) },
+                onLogLine = safeOnLog,
                 onChannelChanged = { activeChannel = it }
             )
 
@@ -508,16 +552,20 @@ class VpsDeployEngine(
                 return@withContext Result.failure(IllegalStateException(msg))
             }
 
-            onStatus("API сервера успешно обновлён!")
-            onLog("Обновление API успешно завершено.")
+            safeOnStatus("API сервера успешно обновлён!")
+            safeOnLog("Обновление API успешно завершено.")
             Result.success(Unit)
         } catch (e: CancellationException) {
+            cancelled.set(true)
             safeDisconnect(activeChannel)
             safeDisconnect(session)
             throw e
         } catch (e: Exception) {
+            if (cancelled.get()) {
+                throw CancellationException("Операция прервана", e)
+            }
             val message = scrubSecrets(mapDeployError(e, request.authMethod), secrets)
-            onLog("Ошибка: $message")
+            safeOnLog("Ошибка: $message")
             Result.failure(IllegalStateException(message, e))
         } finally {
             safeDisconnect(activeChannel)
@@ -527,28 +575,43 @@ class VpsDeployEngine(
         }
     }
 
-    private fun fail(message: String, cause: Throwable? = null): Result<GeneratedConfig> {
-        appendLog("Ошибка: $message")
-        _state.update {
-            it.copy(
-                phase = VpsDeployPhase.ERROR,
-                statusText = message,
-                errorMessage = message
-            )
+    private fun fail(
+        message: String,
+        cause: Throwable? = null,
+        cancelled: AtomicBoolean? = null
+    ): Result<GeneratedConfig> {
+        if (cancelled?.get() != true) {
+            appendLog("Ошибка: $message", cancelled)
+            _state.update {
+                if (cancelled?.get() == true) {
+                    it
+                } else {
+                    it.copy(
+                        phase = VpsDeployPhase.ERROR,
+                        statusText = message,
+                        errorMessage = message
+                    )
+                }
+            }
         }
         return Result.failure(cause ?: IllegalStateException(message))
     }
 
-    private fun appendLog(line: String) {
+    private fun appendLog(line: String, cancelled: AtomicBoolean? = null) {
+        if (cancelled?.get() == true) return
         val clean = line.trimEnd('\r', '\n')
         if (clean.isEmpty()) return
         _state.update { current ->
-            val updated = if (current.logs.size >= MAX_LOG_LINES) {
-                current.logs.drop(current.logs.size - MAX_LOG_LINES + 1) + clean
+            if (cancelled?.get() == true) {
+                current
             } else {
-                current.logs + clean
+                val updated = if (current.logs.size >= MAX_LOG_LINES) {
+                    current.logs.drop(current.logs.size - MAX_LOG_LINES + 1) + clean
+                } else {
+                    current.logs + clean
+                }
+                current.copy(logs = updated)
             }
-            current.copy(logs = updated)
         }
     }
 
@@ -643,6 +706,7 @@ class VpsDeployEngine(
         command: String,
         stdinBytes: ByteArray?,
         secrets: List<String>,
+        cancelled: AtomicBoolean,
         onStepLine: (Int, Int, String) -> Unit,
         onLogLine: (String) -> Unit,
         onChannelChanged: (ChannelExec?) -> Unit
@@ -675,8 +739,9 @@ class VpsDeployEngine(
             val stdoutThread = Thread({
                 try {
                     stdout.bufferedReader(Charsets.UTF_8).use { reader ->
-                        while (true) {
+                        while (!cancelled.get()) {
                             val line = reader.readLine() ?: break
+                            if (cancelled.get()) break
                             fullStdout.append(line).append('\n')
                             parseStepLine(line)?.let { (step, total, text) ->
                                 onStepLine(step, total, scrubSecrets(text, secrets))
@@ -693,8 +758,9 @@ class VpsDeployEngine(
             val stderrThread = Thread({
                 try {
                     stderr.bufferedReader(Charsets.UTF_8).use { reader ->
-                        while (true) {
+                        while (!cancelled.get()) {
                             val line = reader.readLine() ?: break
+                            if (cancelled.get()) break
                             val scrubbed = scrubSecrets(line, secrets)
                             synchronized(stderrTailLines) {
                                 if (stderrTailLines.size >= MAX_STDERR_TAIL_LINES) {
@@ -741,6 +807,7 @@ class VpsDeployEngine(
         command: String,
         stdinBytes: ByteArray?,
         secrets: List<String>,
+        cancelled: AtomicBoolean,
         onChannelChanged: (ChannelExec?) -> Unit
     ): StreamingExecResult {
         val channel = (session.openChannel("exec") as ChannelExec).apply {
@@ -774,14 +841,15 @@ class VpsDeployEngine(
                 var inApiBlock = false
                 try {
                     stdout.bufferedReader(Charsets.UTF_8).use { reader ->
-                        while (true) {
+                        while (!cancelled.get()) {
                             val line = reader.readLine() ?: break
+                            if (cancelled.get()) break
                             fullStdout.append(line).append('\n')
                             val trimmed = line.trim()
                             when (trimmed) {
                                 CONFIG_BEGIN_MARKER -> {
                                     inConfigBlock = true
-                                    appendLog("Конфиг AWG 3.1 получен (скрыт из лога для безопасности)")
+                                    appendLog("Конфиг AWG 3.1 получен (скрыт из лога для безопасности)", cancelled)
                                     continue
                                 }
                                 CONFIG_END_MARKER -> {
@@ -798,7 +866,7 @@ class VpsDeployEngine(
                                 }
                                 API_BEGIN_MARKER -> {
                                     inApiBlock = true
-                                    appendLog("Данные API управления получены (скрыты из лога для безопасности)")
+                                    appendLog("Данные API управления получены (скрыты из лога для безопасности)", cancelled)
                                     continue
                                 }
                                 API_END_MARKER -> {
@@ -811,14 +879,18 @@ class VpsDeployEngine(
                             parseStepLine(line)?.let { (step, total, text) ->
                                 val scrubbedStatus = scrubSecrets(text, secrets)
                                 _state.update {
-                                    it.copy(
-                                        currentStep = step,
-                                        totalSteps = total,
-                                        statusText = scrubbedStatus
-                                    )
+                                    if (cancelled.get()) {
+                                        it
+                                    } else {
+                                        it.copy(
+                                            currentStep = step,
+                                            totalSteps = total,
+                                            statusText = scrubbedStatus
+                                        )
+                                    }
                                 }
                             }
-                            appendLog(scrubSecrets(line, secrets))
+                            appendLog(scrubSecrets(line, secrets), cancelled)
                         }
                     }
                 } catch (_: IOException) {
@@ -831,8 +903,9 @@ class VpsDeployEngine(
             val stderrThread = Thread({
                 try {
                     stderr.bufferedReader(Charsets.UTF_8).use { reader ->
-                        while (true) {
+                        while (!cancelled.get()) {
                             val line = reader.readLine() ?: break
+                            if (cancelled.get()) break
                             val scrubbed = scrubSecrets(line, secrets)
                             synchronized(stderrTailLines) {
                                 if (stderrTailLines.size >= MAX_STDERR_TAIL_LINES) {
@@ -840,7 +913,7 @@ class VpsDeployEngine(
                                 }
                                 stderrTailLines.addLast(scrubbed)
                             }
-                            appendLog(scrubbed)
+                            appendLog(scrubbed, cancelled)
                         }
                     }
                 } catch (_: IOException) {
@@ -984,6 +1057,8 @@ class VpsDeployEngine(
         private const val MAX_QUICK_OUTPUT_BYTES = 16 * 1024
 
         private val STEP_LINE_REGEX = Regex("""^\[GLWARP-STEP\s+(\d+)/(\d+)]\s*(.+)$""")
+        private val CUSTOM_SNI_DOMAIN_REGEX =
+            Regex("""^(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z0-9-]{2,63}$""")
         private val FORBIDDEN_HOST_CHARS = setOf(
             ';', '&', '|', '$', '`', '\'', '"', '(', ')', '<', '>', '\\', '/', '*', '?'
         )
@@ -1088,12 +1163,14 @@ class VpsDeployEngine(
                     AwgConfigSanitizer.replaceOrAddI1Line(normalizedConf, i1Line) to sni
                 }
                 VpsMaskOption.STUN -> {
+                    val cleaned = AwgConfigSanitizer.removeExtraIPackets(normalizedConf)
                     val i1Line = ProtocolMaskGenerator.generateStunI1Line()
-                    AwgConfigSanitizer.replaceOrAddI1Line(normalizedConf, i1Line) to null
+                    AwgConfigSanitizer.replaceOrAddI1Line(cleaned, i1Line) to null
                 }
                 VpsMaskOption.DNS -> {
+                    val cleaned = AwgConfigSanitizer.removeExtraIPackets(normalizedConf)
                     val i1Line = ProtocolMaskGenerator.generateDnsI1Line()
-                    AwgConfigSanitizer.replaceOrAddI1Line(normalizedConf, i1Line) to null
+                    AwgConfigSanitizer.replaceOrAddI1Line(cleaned, i1Line) to null
                 }
                 VpsMaskOption.NONE -> normalizedConf to null
             }
@@ -1244,6 +1321,10 @@ class VpsDeployEngine(
             }
             if (request.udpPort != null && request.udpPort !in 1..65535) {
                 return "UDP-порт сервера должен быть в диапазоне 1–65535 или случайным."
+            }
+            val customSni = request.customSniDomain.trim()
+            if (customSni.isNotEmpty() && !CUSTOM_SNI_DOMAIN_REGEX.matches(customSni)) {
+                return "Некорректный SNI-домен: используйте только латинские буквы, цифры, точки и дефис."
             }
             return null
         }

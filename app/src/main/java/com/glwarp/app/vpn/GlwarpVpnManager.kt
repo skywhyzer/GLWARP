@@ -37,8 +37,10 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -287,9 +289,8 @@ class GlwarpVpnManager private constructor(private val appContext: Context) {
         replaceExisting: Boolean = false
     ) {
         val existing = autoRecoveryJob
-        if (existing?.isActive == true) {
-            if (!replaceExisting) return
-            existing.cancel()
+        if (existing?.isActive == true && !replaceExisting) {
+            return
         }
         val job = scope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
             try {
@@ -297,7 +298,8 @@ class GlwarpVpnManager private constructor(private val appContext: Context) {
                     expectedGeneration = expectedGeneration,
                     reason = reason,
                     nextConsecutiveRecoveries = nextConsecutiveRecoveries,
-                    lastRecoveryMillis = lastRecoveryMillis
+                    lastRecoveryMillis = lastRecoveryMillis,
+                    allowFromRecovering = replaceExisting
                 )
             } finally {
                 if (autoRecoveryJob === coroutineContext[Job]) {
@@ -306,6 +308,9 @@ class GlwarpVpnManager private constructor(private val appContext: Context) {
             }
         }
         autoRecoveryJob = job
+        if (replaceExisting && existing?.isActive == true) {
+            existing.cancel()
+        }
         job.start()
     }
 
@@ -358,11 +363,10 @@ class GlwarpVpnManager private constructor(private val appContext: Context) {
         verificationJob?.cancel()
         verificationJob = null
         resetAutoRecoveryBackoff()
-        val preferColo = session.originalConfig.provider == VpnProvider.CLOUDFLARE_WARP
-        val resolvedCountry = DiagnosticsEngine.resolveExitCountry(
+        val resolvedCountry = DiagnosticsEngine.resolveExitCountryForProvider(
+            provider = session.originalConfig.provider,
             loc = exitCountryCode,
-            colo = exitColo,
-            preferColo = preferColo
+            colo = exitColo
         )
         updateVerificationState(
             generation = gen,
@@ -810,12 +814,17 @@ class GlwarpVpnManager private constructor(private val appContext: Context) {
         expectedGeneration: Long,
         reason: String,
         nextConsecutiveRecoveries: Int,
-        lastRecoveryMillis: Long
+        lastRecoveryMillis: Long,
+        allowFromRecovering: Boolean = false
     ) {
+        fun isAllowedState(state: VpnConnectionState): Boolean =
+            state == VpnConnectionState.CONNECTED ||
+                (allowFromRecovering && state == VpnConnectionState.RECOVERING && activeSession != null)
+
         val sessionAtEntry = activeSession ?: return
         if (sessionGeneration != expectedGeneration) return
         if (!sessionAtEntry.autoRecoveryEnabled) return
-        if (_vpnStatus.value.state != VpnConnectionState.CONNECTED) return
+        if (!isAllowedState(_vpnStatus.value.state)) return
 
         val isNetworkChange = reason == "Смена сети"
         if (isNetworkChange) {
@@ -862,7 +871,7 @@ class GlwarpVpnManager private constructor(private val appContext: Context) {
             if (sessionGeneration != expectedGeneration ||
                 activeSession !== sessionAtEntry ||
                 !sessionAtEntry.autoRecoveryEnabled ||
-                _vpnStatus.value.state != VpnConnectionState.CONNECTED
+                !isAllowedState(_vpnStatus.value.state)
             ) {
                 return
             }
@@ -891,7 +900,7 @@ class GlwarpVpnManager private constructor(private val appContext: Context) {
             if (sessionGeneration != expectedGeneration ||
                 activeSession !== sessionAtEntry ||
                 !sessionAtEntry.autoRecoveryEnabled ||
-                _vpnStatus.value.state != VpnConnectionState.CONNECTED
+                !isAllowedState(_vpnStatus.value.state)
             ) {
                 return
             }
@@ -902,11 +911,11 @@ class GlwarpVpnManager private constructor(private val appContext: Context) {
             val session = activeSession ?: return
             if (session !== sessionAtEntry) return
             if (!session.autoRecoveryEnabled) return
-            if (_vpnStatus.value.state != VpnConnectionState.CONNECTED) return
+            if (!isAllowedState(_vpnStatus.value.state)) return
 
             Log.i(TAG, "Auto-recovering VPN tunnel ($reason, attempt=$nextConsecutiveRecoveries)")
             _vpnStatus.update { current ->
-                if (current.state == VpnConnectionState.CONNECTED && sessionGeneration == expectedGeneration) {
+                if (isAllowedState(current.state) && sessionGeneration == expectedGeneration) {
                     current.copy(
                         state = VpnConnectionState.RECOVERING,
                         verificationState = TunnelVerificationState.RECOVERING
@@ -997,6 +1006,26 @@ class GlwarpVpnManager private constructor(private val appContext: Context) {
                     rxStallTimeoutMs = rxStallTimeoutMsFor(effectiveSession)
                 )
             } catch (e: CancellationException) {
+                val myJob = currentCoroutineContext()[Job]
+                val isBeingReplaced = autoRecoveryJob?.isActive == true && autoRecoveryJob !== myJob
+                if (!isBeingReplaced &&
+                    sessionGeneration == myGeneration &&
+                    _vpnStatus.value.state == VpnConnectionState.RECOVERING
+                ) {
+                    withContext(NonCancellable) {
+                        val actualState = runCatching { goBackend.getState(tunnel) }.getOrNull()
+                        if (actualState != Tunnel.State.UP) {
+                            stopStatsPolling()
+                            stopNetworkMonitoring()
+                            activeSession = null
+                            tearDownTunnelUnlocked()
+                            stopTunnelService()
+                            _vpnTrafficStats.value = VpnTrafficStats(sessionId = myGeneration)
+                            _vpnStatus.value = VpnStatus(state = VpnConnectionState.DISCONNECTED)
+                            logStore.info("Отключено")
+                        }
+                    }
+                }
                 throw e
             } catch (e: Exception) {
                 Log.w(TAG, "Auto-recovery failed: ${e.message}")
@@ -1081,7 +1110,11 @@ class GlwarpVpnManager private constructor(private val appContext: Context) {
         )
 
     private fun currentAttemptFor(session: ActiveSession): Int =
-        session.fallbackIndex * (SAME_SERVER_MAX_ROTATIONS + 1) + session.serverAttempt
+        currentAttemptFor(
+            provider = session.originalConfig.provider,
+            fallbackIndex = session.fallbackIndex,
+            serverAttempt = session.serverAttempt
+        )
 
     /**
      * Proton endpoints are often plain WireGuard servers behind a slow entry IP, so they get a
@@ -1483,7 +1516,6 @@ class GlwarpVpnManager private constructor(private val appContext: Context) {
                 shouldTrustTunnelTraffic(stats.lastHandshakeMillis, stats.rxBytes) ||
                     (!probeInsideVpn && stats.lastHandshakeMillis > 0L)
                 )
-            val preferColo = provider == VpnProvider.CLOUDFLARE_WARP
             if (telegramUnreachable) {
                 val session = activeSession
                 val latencyMs = result?.latencyMs?.takeIf { it > 0L }
@@ -1494,10 +1526,10 @@ class GlwarpVpnManager private constructor(private val appContext: Context) {
                     state = TunnelVerificationState.TELEGRAM_UNREACHABLE,
                     latencyMs = latencyMs,
                     exitIp = result?.exitIp,
-                    exitCountryCode = DiagnosticsEngine.resolveExitCountry(
+                    exitCountryCode = DiagnosticsEngine.resolveExitCountryForProvider(
+                        provider = provider,
                         loc = result?.exitCountryCode,
-                        colo = result?.exitColo,
-                        preferColo = preferColo
+                        colo = result?.exitColo
                     ),
                     exitColo = result?.exitColo,
                     warpState = result?.warpState
@@ -1553,10 +1585,10 @@ class GlwarpVpnManager private constructor(private val appContext: Context) {
                     state = TunnelVerificationState.VERIFIED,
                     latencyMs = latencyMs,
                     exitIp = result?.exitIp,
-                    exitCountryCode = DiagnosticsEngine.resolveExitCountry(
+                    exitCountryCode = DiagnosticsEngine.resolveExitCountryForProvider(
+                        provider = provider,
                         loc = result?.exitCountryCode,
-                        colo = result?.exitColo,
-                        preferColo = preferColo
+                        colo = result?.exitColo
                     ),
                     exitColo = result?.exitColo,
                     warpState = result?.warpState
@@ -1593,10 +1625,10 @@ class GlwarpVpnManager private constructor(private val appContext: Context) {
                 generation = generation,
                 state = TunnelVerificationState.NO_TRAFFIC,
                 latencyMs = result?.latencyMs,
-                exitCountryCode = DiagnosticsEngine.resolveExitCountry(
+                exitCountryCode = DiagnosticsEngine.resolveExitCountryForProvider(
+                    provider = provider,
                     loc = result?.exitCountryCode,
-                    colo = result?.exitColo,
-                    preferColo = preferColo
+                    colo = result?.exitColo
                 ),
                 exitColo = result?.exitColo
             )
@@ -1804,9 +1836,10 @@ class GlwarpVpnManager private constructor(private val appContext: Context) {
                     lastNotificationUpdateMillis = now
                     lastSubtitle = subtitle
                     runCatching {
+                        val currentLabel = activeSession?.displayLabel ?: displayLabel
                         GlwarpTunnelService.updateNotificationIfRunning(
                             context = appContext,
-                            title = "GLWARP VPN • $displayLabel",
+                            title = "GLWARP VPN • $currentLabel",
                             subtitle = subtitle
                         )
                     }
@@ -1888,7 +1921,6 @@ class GlwarpVpnManager private constructor(private val appContext: Context) {
         internal const val PROTON_MAX_SAME_SERVER_RETRIES = 3
         internal const val SELF_HOSTED_MAX_SAME_SERVER_RETRIES = 4
         internal const val MAX_FALLBACK_PROFILES = 3
-        private const val MIN_AUTO_RECOVERY_CAP = 5
         private const val REASON_TELEGRAM_UNREACHABLE = "Telegram не отвечает"
         internal val RECOVERY_SNI_DOMAINS = listOf(
             "ivi.ru",
@@ -2052,14 +2084,24 @@ class GlwarpVpnManager private constructor(private val appContext: Context) {
             )
         }
 
+        internal fun sameServerMaxForProvider(provider: VpnProvider): Int = when (provider) {
+            VpnProvider.CLOUDFLARE_WARP -> SAME_SERVER_MAX_ROTATIONS
+            VpnProvider.SELF_HOSTED -> SELF_HOSTED_MAX_SAME_SERVER_RETRIES
+            VpnProvider.PROTON_VPN -> PROTON_MAX_SAME_SERVER_RETRIES
+        }
+
+        internal fun currentAttemptFor(
+            provider: VpnProvider,
+            fallbackIndex: Int,
+            serverAttempt: Int
+        ): Int {
+            val sameServerMax = sameServerMaxForProvider(provider)
+            return fallbackIndex * (sameServerMax + 1) + serverAttempt
+        }
+
         internal fun maxRecoveriesForProvider(provider: VpnProvider, fallbackCount: Int): Int {
-            val rotationCap = when (provider) {
-                VpnProvider.PROTON_VPN -> PROTON_MAX_SAME_SERVER_RETRIES + fallbackCount
-                VpnProvider.SELF_HOSTED -> SELF_HOSTED_MAX_SAME_SERVER_RETRIES + fallbackCount
-                VpnProvider.CLOUDFLARE_WARP -> SAME_SERVER_MAX_ROTATIONS + fallbackCount
-            }
-            // Allow the whole 15/30/60/120s ladder plus the pause trigger to be reached.
-            return maxOf(rotationCap, MIN_AUTO_RECOVERY_CAP)
+            val sameServerMax = sameServerMaxForProvider(provider)
+            return sameServerMax + fallbackCount.coerceAtLeast(0) * (sameServerMax + 1)
         }
 
         internal data class WarpRecoveryMutation(

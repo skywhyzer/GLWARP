@@ -32,6 +32,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Key
@@ -87,7 +88,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.glwarp.app.core.VpsDeployEngine
 import com.glwarp.app.model.AI_PROXY_COUNTRIES
+import com.glwarp.app.model.AiProxyVerdictKind
 import com.glwarp.app.model.DEFAULT_AI_PROXY_COUNTRY
+import com.glwarp.app.model.resolveAiProxyVerdict
 import com.glwarp.app.model.GeneratedConfig
 import com.glwarp.app.model.SelfHostedServerUiState
 import com.glwarp.app.model.VpsAuthMethod
@@ -125,6 +128,7 @@ fun VpsDeployScreen(
     onConnectDeployed: (GeneratedConfig) -> Unit,
     onShowConfig: (GeneratedConfig) -> Unit,
     onInstallAiProxyAfterDeploy: (country: String) -> Unit = {},
+    onOpenMyServer: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var activeTab by rememberSaveable { mutableStateOf(VpsDeployTab.AUTO_SSH) }
@@ -332,7 +336,8 @@ fun VpsDeployScreen(
                 },
                 onCopyLog = onCopyLog,
                 onConnectDeployed = onConnectDeployed,
-                onShowConfig = onShowConfig
+                onShowConfig = onShowConfig,
+                onOpenMyServer = onOpenMyServer
             )
 
             VpsDeployTab.MANUAL -> ManualDeployContent(
@@ -393,7 +398,8 @@ private fun AutoSshDeployContent(
     onRetryDeploy: () -> Unit,
     onCopyLog: (String) -> Unit,
     onConnectDeployed: (GeneratedConfig) -> Unit,
-    onShowConfig: (GeneratedConfig) -> Unit
+    onShowConfig: (GeneratedConfig) -> Unit,
+    onOpenMyServer: () -> Unit
 ) {
     val formEnabled = !deployState.isRunning
 
@@ -859,7 +865,8 @@ private fun AutoSshDeployContent(
             aiProxyCountry = aiProxyCountry,
             onConnectDeployed = { onConnectDeployed(deployedConfig) },
             onShowConfig = { onShowConfig(deployedConfig) },
-            onInstallAiProxyAfterDeploy = onInstallAiProxyAfterDeploy
+            onInstallAiProxyAfterDeploy = onInstallAiProxyAfterDeploy,
+            onOpenMyServer = onOpenMyServer
         )
     }
 }
@@ -1086,7 +1093,8 @@ private fun VpsDeploySuccessCard(
     aiProxyCountry: String,
     onConnectDeployed: () -> Unit,
     onShowConfig: () -> Unit,
-    onInstallAiProxyAfterDeploy: () -> Unit
+    onInstallAiProxyAfterDeploy: () -> Unit,
+    onOpenMyServer: () -> Unit
 ) {
     val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
     val accent = if (isDark) Color(0xFF5CE08E) else Color(0xFF1E7E45)
@@ -1136,8 +1144,8 @@ private fun VpsDeploySuccessCard(
                 }
             }
 
-            if (aiCheck != null && aiCheck.needsAiProxy && !aiInstalled) {
-                val countryLabel = aiCheck.direct.googleCountry.ifBlank { "ограниченный регион" }
+            val verdict = resolveAiProxyVerdict(selfHostedServerState.status?.aiProxy, aiCheck)
+            if (verdict.kind == AiProxyVerdictKind.DIRECT_BLOCKED && !aiInstalled) {
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(12.dp),
@@ -1151,7 +1159,7 @@ private fun VpsDeploySuccessCard(
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Text(
-                            text = "Google определяет этот VPS как $countryLabel — Gemini недоступен напрямую. Можно сразу включить AI-прокси ($aiProxyCountry).",
+                            text = "${verdict.title}. Можно сразу включить AI-прокси ($aiProxyCountry).",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurface
                         )
@@ -1191,13 +1199,32 @@ private fun VpsDeploySuccessCard(
                 )
             }
 
-            OutlinedButton(
-                onClick = onShowConfig,
+            Row(
                 modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
-                contentPadding = PaddingValues(vertical = 12.dp)
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text("Показать конфиг")
+                FilledTonalButton(
+                    onClick = onOpenMyServer,
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
+                    contentPadding = PaddingValues(vertical = 12.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Dns,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Управление", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                OutlinedButton(
+                    onClick = onShowConfig,
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
+                    contentPadding = PaddingValues(vertical = 12.dp)
+                ) {
+                    Text("Конфиг", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
             }
         }
     }

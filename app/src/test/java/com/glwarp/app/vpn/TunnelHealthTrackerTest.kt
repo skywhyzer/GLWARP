@@ -170,7 +170,7 @@ class TunnelHealthTrackerTest {
     }
 
     @Test
-    fun `triggers stale handshake recovery only past threshold while respecting offline cooldown and cap`() {
+    fun `triggers stale handshake recovery only when outgoing traffic stalls while respecting offline cooldown and cap`() {
         val tracker = TunnelHealthTracker(
             connectStartedAtMillis = 0L,
             staleHandshakeTimeoutMs = 200_000L,
@@ -191,11 +191,24 @@ class TunnelHealthTrackerTest {
             )
         )
 
-        // Past 200s while offline -> suppressed
+        // Completely idle tunnel (txDelta == 0) past 200s -> MUST stay healthy
         assertEquals(
             TunnelHealthDecision.HEALTHY,
             tracker.onTick(
-                nowMillis = 210_000L,
+                nowMillis = 250_000L,
+                rxBytes = 0L,
+                txBytes = 0L,
+                latestHandshakeMillis = 1_000L,
+                hasUnderlyingNetwork = true
+            )
+        )
+        assertEquals(0, tracker.consecutiveRecoveries)
+
+        // Past 200s with outgoing traffic while offline -> suppressed
+        assertEquals(
+            TunnelHealthDecision.HEALTHY,
+            tracker.onTick(
+                nowMillis = 260_000L,
                 rxBytes = 0L,
                 txBytes = 0L,
                 latestHandshakeMillis = 1_000L,
@@ -203,13 +216,13 @@ class TunnelHealthTrackerTest {
             )
         )
 
-        // Past 200s with network -> triggers RECOVER_STALE_HANDSHAKE
+        // Past 200s with network and active outgoing TX -> triggers RECOVER_STALE_HANDSHAKE
         assertEquals(
             TunnelHealthDecision.RECOVER_STALE_HANDSHAKE,
             tracker.onTick(
-                nowMillis = 210_000L,
+                nowMillis = 270_000L,
                 rxBytes = 0L,
-                txBytes = 0L,
+                txBytes = 512L,
                 latestHandshakeMillis = 1_000L,
                 hasUnderlyingNetwork = true
             )
@@ -220,21 +233,21 @@ class TunnelHealthTrackerTest {
         assertEquals(
             TunnelHealthDecision.HEALTHY,
             tracker.onTick(
-                nowMillis = 225_000L,
+                nowMillis = 285_000L,
                 rxBytes = 0L,
-                txBytes = 0L,
+                txBytes = 1_024L,
                 latestHandshakeMillis = 1_000L,
                 hasUnderlyingNetwork = true
             )
         )
 
-        // After cooldown -> second recovery
+        // After cooldown -> second recovery (even if tx stalled since previous tick)
         assertEquals(
             TunnelHealthDecision.RECOVER_STALE_HANDSHAKE,
             tracker.onTick(
-                nowMillis = 231_000L,
+                nowMillis = 291_000L,
                 rxBytes = 0L,
-                txBytes = 0L,
+                txBytes = 1_024L,
                 latestHandshakeMillis = 1_000L,
                 hasUnderlyingNetwork = true
             )
@@ -245,9 +258,9 @@ class TunnelHealthTrackerTest {
         assertEquals(
             TunnelHealthDecision.HEALTHY,
             tracker.onTick(
-                nowMillis = 300_000L,
+                nowMillis = 360_000L,
                 rxBytes = 0L,
-                txBytes = 0L,
+                txBytes = 2_048L,
                 latestHandshakeMillis = 1_000L,
                 hasUnderlyingNetwork = true
             )

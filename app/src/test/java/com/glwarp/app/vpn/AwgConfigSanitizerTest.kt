@@ -843,4 +843,87 @@ class AwgConfigSanitizerTest {
         """.trimIndent()
         assertFalse(AwgConfigSanitizer.hasServerSideAwgKeys(standardWarp))
     }
+
+    @Test
+    fun `extractInterfacePrivateKey extractInterfaceAddressIp and derivePublicKeyPrefix work accurately`() {
+        val kp = org.amnezia.awg.crypto.KeyPair()
+        val priv = kp.privateKey.toBase64()
+        val expectedPrefix = kp.publicKey.toBase64().take(8)
+        val raw = """
+            [Interface]
+            PrivateKey = $priv
+            Address = 10.66.66.2/32, fd00::2/128
+            DNS = 1.1.1.1
+
+            [Peer]
+            PublicKey = bm90YXJlYWxrZXkxMjM0NTY3ODkwMTIzNDU2Nzg5MDEyMzQ=
+            Endpoint = 203.0.113.10:443
+        """.trimIndent()
+
+        assertEquals(priv, AwgConfigSanitizer.extractInterfacePrivateKey(raw))
+        assertEquals("10.66.66.2", AwgConfigSanitizer.extractInterfaceAddressIp(raw))
+        assertEquals(expectedPrefix, AwgConfigSanitizer.derivePublicKeyPrefix(raw, length = 8))
+
+        val ipv6First = "[Interface]\nAddress = fd00::2/128, 10.66.66.5/24\n"
+        assertEquals("10.66.66.5", AwgConfigSanitizer.extractInterfaceAddressIp(ipv6First))
+
+        val ipv6Only = "[Interface]\nAddress = fd00::2/128\n"
+        assertEquals("fd00::2", AwgConfigSanitizer.extractInterfaceAddressIp(ipv6Only))
+
+        assertNull(AwgConfigSanitizer.derivePublicKeyPrefix("[Interface]\nPrivateKey = not-a-key\n"))
+        assertNull(AwgConfigSanitizer.derivePublicKeyPrefix("[Interface]\nAddress = 10.0.0.2/32\n"))
+    }
+
+    @Test
+    fun `unbracketed IPv6 endpoint is not split as port and Peer section boundary is respected`() {
+        val unbracketedIpv6 = "[Peer]\nEndpoint = 2001:db8::1\n"
+        assertNull(AwgConfigSanitizer.extractEndpointPort(unbracketedIpv6))
+        assertEquals(unbracketedIpv6, AwgConfigSanitizer.replaceEndpointPort(unbracketedIpv6, 443))
+
+        val bracketedIpv6 = "[Peer]\nEndpoint = [2001:db8::1]:51820\n"
+        assertEquals(51820, AwgConfigSanitizer.extractEndpointPort(bracketedIpv6))
+        assertEquals("[Peer]\nEndpoint = [2001:db8::1]:443\n", AwgConfigSanitizer.replaceEndpointPort(bracketedIpv6, 443))
+
+        val endpointOutsidePeer = """
+            [Interface]
+            Endpoint = 1.1.1.1:9999
+            PrivateKey = abc
+
+            [Peer]
+            Endpoint = 203.0.113.10:443
+        """.trimIndent()
+        assertEquals("203.0.113.10:443", AwgConfigSanitizer.extractEndpoint(endpointOutsidePeer))
+        assertEquals(443, AwgConfigSanitizer.extractEndpointPort(endpointOutsidePeer))
+
+        val replaced = AwgConfigSanitizer.replaceEndpoint(endpointOutsidePeer, "198.51.100.7:500")
+        assertTrue(replaced.substringBefore("[Peer]").contains("Endpoint = 1.1.1.1:9999"))
+        assertTrue(replaced.substringAfter("[Peer]").contains("Endpoint = 198.51.100.7:500"))
+    }
+
+    @Test
+    fun `replaceDns replaces first DNS line and removes duplicates in Interface`() {
+        val raw = """
+            [Interface]
+            PrivateKey = abc
+            DNS = 1.1.1.1
+            MTU = 1280
+            DNS = 8.8.8.8
+            dns = 9.9.9.9
+
+            [Peer]
+            PublicKey = def
+            DNS = 77.88.8.8
+            Endpoint = 203.0.113.10:443
+        """.trimIndent()
+
+        val updated = AwgConfigSanitizer.replaceDns(raw, "1.0.0.1, 8.8.4.4")
+        val iface = updated.substringBefore("[Peer]")
+        val peer = updated.substringAfter("[Peer]")
+
+        assertEquals(1, iface.lines().count { it.trim().startsWith("DNS", ignoreCase = true) })
+        assertTrue(iface.contains("DNS = 1.0.0.1, 8.8.4.4"))
+        assertFalse(iface.contains("8.8.8.8"))
+        assertFalse(iface.contains("9.9.9.9"))
+        assertTrue(peer.contains("DNS = 77.88.8.8"))
+    }
 }

@@ -1942,8 +1942,8 @@ table inet warp_tproxy {
         iifname != "${IFACE}" return
         ip daddr { 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4 } return
         ip6 daddr { ::1/128, fc00::/7, fe80::/10, ff00::/8 } return
-        meta l4proto tcp tcp dport { 80, 443 } meta mark set 1 tproxy ip to 127.0.0.1:12345 accept
-        meta l4proto udp udp dport 443 meta mark set 1 tproxy ip to 127.0.0.1:12345 accept
+        meta nfproto ipv4 meta l4proto tcp tcp dport { 80, 443 } meta mark set 1 tproxy ip to 127.0.0.1:12345 accept
+        meta nfproto ipv4 meta l4proto udp udp dport 443 meta mark set 1 tproxy ip to 127.0.0.1:12345 accept
     }
 }
 EOF
@@ -1990,13 +1990,12 @@ EOF
 [Unit]
 Description=GLWARP nftables TPROXY rules for sing-box AI proxy
 After=sing-box.service
-Requires=sing-box.service
-PartOf=sing-box.service
+BindsTo=sing-box.service
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/bin/sh -c 'ip rule del fwmark 1 table 100 2>/dev/null || true; ip rule add fwmark 1 table 100; ip route replace local 0.0.0.0/0 dev lo table 100; nft -f ${TPROXY_NFT}'
+ExecStart=/bin/sh -c 'sysctl -w net.ipv4.conf.all.rp_filter=2 net.ipv4.conf.${IFACE}.rp_filter=2 >/dev/null 2>&1 || true; ip rule del fwmark 1 table 100 2>/dev/null || true; ip rule add fwmark 1 table 100; ip route replace local 0.0.0.0/0 dev lo table 100; nft -f ${TPROXY_NFT}'
 ExecStop=/bin/sh -c 'nft delete table inet warp_tproxy 2>/dev/null || true; ip rule del fwmark 1 table 100 2>/dev/null || true; ip route flush table 100 2>/dev/null || true'
 
 [Install]
@@ -2044,6 +2043,35 @@ PYEOF
     done
     log_info "Psiphon запускается (туннель ещё устанавливается)."
     return 0
+}
+
+clear_ai_proxy_exit_state() {
+    python3 - "${AI_STATE_FILE}" <<'PYEOF'
+import json, os, sys, tempfile
+path = sys.argv[1]
+data = {}
+try:
+    with open(path, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+except Exception:
+    data = {}
+data["exit_ip"] = ""
+data["exit_country"] = ""
+parent = os.path.dirname(path)
+os.makedirs(parent, exist_ok=True)
+fd, tmp = tempfile.mkstemp(dir=parent, prefix=".state.")
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2, ensure_ascii=False)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+except Exception:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+PYEOF
 }
 
 update_state_enabled() {
@@ -2103,6 +2131,25 @@ case "${CMD}" in
         if has_systemd && systemctl is-active --quiet sing-box.service; then
             local_enabled="1"
         fi
+        prev_country="$(python3 - "${AI_STATE_FILE}" "${PSIPHON_CONF}" <<'PYEOF'
+import json, sys
+for path, key in ((sys.argv[1], "country"), (sys.argv[2], "EgressRegion")):
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            val = str(json.load(fh).get(key) or "").strip().upper()
+            if val:
+                print(val)
+                raise SystemExit(0)
+    except SystemExit:
+        raise
+    except Exception:
+        pass
+PYEOF
+)"
+        new_country_upper="${COUNTRY^^}"
+        if [[ -n "${prev_country}" && "${prev_country}" != "${new_country_upper}" ]]; then
+            clear_ai_proxy_exit_state
+        fi
         write_configs_and_state "${COUNTRY}" "${PRESETS}" "${CUSTOM_DOMAINS}" "${local_enabled}"
         if has_systemd && [[ "${local_enabled}" == "1" ]]; then
             systemctl restart psiphon-proxy.service
@@ -2125,6 +2172,7 @@ case "${CMD}" in
         ;;
     disable)
         update_state_enabled "0"
+        clear_ai_proxy_exit_state
         if has_systemd; then
             systemctl stop warp-tproxy.service >/dev/null 2>&1 || true
             systemctl stop sing-box.service >/dev/null 2>&1 || true
@@ -2137,13 +2185,20 @@ case "${CMD}" in
         ;;
     rotate)
         [[ -x "${PSIPHON_BIN}" ]] || die "Psiphon не установлен."
+        clear_ai_proxy_exit_state
         if has_systemd; then
             systemctl restart psiphon-proxy.service
         fi
         wait_psiphon_exit 24
         ;;
+    update-units)
+        write_tproxy_and_units
+        if has_systemd && systemctl is-active --quiet warp-tproxy.service; then
+            systemctl restart warp-tproxy.service >/dev/null 2>&1 || true
+        fi
+        ;;
     *)
-        die "Использование: $0 {install|configure|enable|disable|rotate} [--country CC] [--presets ...] [--custom-domains ...]"
+        die "Использование: $0 {install|configure|enable|disable|rotate|update-units} [--country CC] [--presets ...] [--custom-domains ...]"
         ;;
 esac
 AIEOF
@@ -2178,16 +2233,24 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
-API_VERSION = 2
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+
+API_VERSION = 3
 CONFIG_DIR = "/etc/amnezia/amneziawg"
 CONF_FILE = os.path.join(CONFIG_DIR, "awg0.conf")
 CLIENTS_DIR = os.path.join(CONFIG_DIR, "clients")
 TOKEN_FILE = os.path.join(CONFIG_DIR, "api.token")
 META_FILE = os.path.join(CONFIG_DIR, "server.meta.json")
 TRAFFIC_FILE = os.path.join(CONFIG_DIR, "traffic_state.json")
+TRAFFIC_LOCK_FILE = "/var/lib/glwarp/traffic_state.lock"
 MONITOR_FILE = os.path.join(CONFIG_DIR, "monitor_state.json")
 AI_PROXY_FILE = os.path.join(CONFIG_DIR, "ai_proxy.json")
 INSTALL_SCRIPT = "/usr/local/sbin/glwarp-awg31"
@@ -2325,11 +2388,35 @@ def get_awg_dump(iface_name=IFACE):
     return peers
 
 
+@contextmanager
+def file_lock(lock_path):
+    fh = None
+    try:
+        parent = os.path.dirname(lock_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        if fcntl is not None:
+            fh = open(lock_path, "a+", encoding="utf-8")
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        if fh is not None:
+            try:
+                if fcntl is not None:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                fh.close()
+            except OSError:
+                pass
+
+
 def update_traffic_state(raw_rx, raw_tx):
-    now = datetime.datetime.utcnow()
+    now = datetime.datetime.now(datetime.timezone.utc)
     day_key = now.strftime("%Y-%m-%d")
     month_key = now.strftime("%Y-%m")
-    with STATE_LOCK:
+    with STATE_LOCK, file_lock(TRAFFIC_LOCK_FILE):
         st = read_json_safe(TRAFFIC_FILE, {})
         last_rx = int(st.get("last_rx", raw_rx))
         last_tx = int(st.get("last_tx", raw_tx))
@@ -2417,7 +2504,7 @@ def build_ai_proxy_status():
     psiphon_active = get_service_active("psiphon-proxy")
     singbox_active = get_service_active("sing-box")
     tproxy_active = get_service_active("warp-tproxy")
-    enabled = bool(installed and singbox_active and tproxy_active)
+    enabled = bool(installed and psiphon_active and singbox_active and tproxy_active)
 
     country = str(state.get("country") or psiphon_cfg.get("EgressRegion") or "NL").strip().upper()
     if country not in ALLOWED_AI_COUNTRIES:
@@ -2451,7 +2538,7 @@ def build_ai_proxy_status():
 
 def curl_probe(url, proxy=None, want_body=False, follow=True, timeout=7):
     cmd = [
-        "curl", "-sS",
+        "curl", "-sS", "-4",
         "--connect-timeout", str(min(5, timeout)),
         "--max-time", str(timeout),
         "-A", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36",
@@ -2466,7 +2553,7 @@ def curl_probe(url, proxy=None, want_body=False, follow=True, timeout=7):
         cmd += ["-o", "/dev/null", "-w", "%{http_code} %{url_effective}"]
     cmd.append(url)
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 2, check=False)
+        res = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=timeout + 2, check=False)
         out = res.stdout or ""
         if want_body:
             marker = "\n__GLWARP_META__"
@@ -2506,21 +2593,84 @@ def parse_youtube_country(body):
     return ""
 
 
+def probe_gemini_access(proxy=None, timeout=7):
+    code, _, body = curl_probe(
+        "https://generativelanguage.googleapis.com/v1beta/models",
+        proxy=proxy, want_body=True, follow=False, timeout=timeout,
+    )
+    low = (body or "").lower()
+    if "user location is not supported" in low or "location is not supported" in low:
+        return code, False, True
+    if code in (200, 401, 403):
+        return code, True, False
+
+    g_code, g_url, g_body = curl_probe(
+        "https://gemini.google.com/app",
+        proxy=proxy, want_body=True, follow=True, timeout=timeout,
+    )
+    g_low_url = (g_url or "").lower()
+    g_low_body = (g_body or "").lower()
+    blocked_markers = (
+        "/sorry/",
+        "unsupported",
+        "not available in your country",
+        "gemini isn't currently supported",
+    )
+    if any(m in g_low_url or m in g_low_body for m in blocked_markers):
+        return g_code, False, True
+    if g_code in (200, 301, 302, 307, 308):
+        return g_code, True, False
+    return code or g_code, False, False
+
+
+def probe_openai_access(proxy=None, timeout=7):
+    code, _, body = curl_probe(
+        "https://api.openai.com/v1/models",
+        proxy=proxy, want_body=True, follow=False, timeout=timeout,
+    )
+    low = (body or "").lower()
+    if "unsupported_country_region_territory" in low or "country, region, or territory not supported" in low:
+        return code, False
+    if code in (200, 401):
+        return code, True
+    if code == 403:
+        if "unsupported" in low or "country" in low or "region" in low:
+            return code, False
+        if any(tok in low for tok in ("authentication", "api key", "bearer", "authorization")):
+            return code, True
+        return code, False
+    return code, False
+
+
+def probe_claude_access(proxy=None, timeout=7):
+    code, _, body = curl_probe(
+        "https://api.anthropic.com/v1/messages",
+        proxy=proxy, want_body=True, follow=False, timeout=timeout,
+    )
+    low = (body or "").lower()
+    if code == 403 and any(tok in low for tok in ("unsupported", "not available", "country", "region")):
+        return code, False
+    if code in (200, 400, 401, 405):
+        return code, True
+    return code, False
+
+
 def run_ai_proxy_check():
     psiphon_active = get_service_active("psiphon-proxy")
     proxy_addr = "127.0.0.1:8086"
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
         f_cf = ex.submit(curl_probe, "https://www.cloudflare.com/cdn-cgi/trace", None, True, False, 6)
         f_yt = ex.submit(curl_probe, "https://www.youtube.com/", None, True, True, 7)
-        f_gg = ex.submit(curl_probe, "https://www.google.com/search?q=test", None, False, True, 7)
-        f_gem = ex.submit(curl_probe, "https://gemini.google.com/", None, False, True, 7)
-        f_gpt = ex.submit(curl_probe, "https://chatgpt.com/", None, False, False, 6)
-        f_cld = ex.submit(curl_probe, "https://claude.ai/", None, False, False, 6)
+        f_gem = ex.submit(probe_gemini_access, None, 7)
+        f_gpt = ex.submit(probe_openai_access, None, 7)
+        f_cld = ex.submit(probe_claude_access, None, 7)
 
-        f_p_cf = ex.submit(curl_probe, "https://www.cloudflare.com/cdn-cgi/trace", proxy_addr, True, False, 8) if psiphon_active else None
-        f_p_gg = ex.submit(curl_probe, "https://www.google.com/search?q=test", proxy_addr, False, True, 8) if psiphon_active else None
-        f_p_yt = ex.submit(curl_probe, "https://www.youtube.com/", proxy_addr, True, True, 8) if psiphon_active else None
+        f_p_cf = ex.submit(curl_probe, "https://www.cloudflare.com/cdn-cgi/trace", proxy_addr, True, False, 9) if psiphon_active else None
+        f_p_gem = ex.submit(probe_gemini_access, proxy_addr, 9) if psiphon_active else None
+        f_p_gpt = ex.submit(probe_openai_access, proxy_addr, 9) if psiphon_active else None
+        f_p_cld = ex.submit(probe_claude_access, proxy_addr, 9) if psiphon_active else None
+        f_p_yt = ex.submit(curl_probe, "https://www.youtube.com/", proxy_addr, True, True, 9) if psiphon_active else None
 
         _, _, cf_body = f_cf.result()
         direct_ip, cf_loc = parse_cf_trace(cf_body)
@@ -2528,47 +2678,34 @@ def run_ai_proxy_check():
         _, _, yt_body = f_yt.result()
         yt_country = parse_youtube_country(yt_body)
 
-        gg_code, gg_url, _ = f_gg.result()
-        gg_sorry = "/sorry/" in gg_url.lower()
-
-        gem_code, gem_url, _ = f_gem.result()
-        gem_sorry = "/sorry/" in gem_url.lower() or "unsupported" in gem_url.lower()
-        gem_ok = (gem_code in (200, 301, 302, 307, 308)) and not gem_sorry
-
-        gpt_code, _, _ = f_gpt.result()
-        gpt_ok = gpt_code in (200, 301, 302, 307, 308)
-
-        cld_code, _, _ = f_cld.result()
-        cld_ok = cld_code in (200, 301, 302, 307, 308)
+        direct_gem_code, direct_gem_ok, _ = f_gem.result()
+        direct_gpt_code, direct_gpt_ok = f_gpt.result()
+        direct_cld_code, direct_cld_ok = f_cld.result()
 
         google_country = yt_country or cf_loc
-        needs_ai_proxy = bool(
-            (google_country in RESTRICTED_COUNTRIES)
-            or (not gem_ok)
-            or (gg_code == 429)
-            or gg_sorry
-        )
+        needs_ai_proxy = bool(not direct_gem_ok)
 
         direct_out = {
             "ip": direct_ip,
             "google_country": google_country,
             "youtube_country": yt_country,
-            "google_status": 429 if gg_sorry and gg_code == 200 else gg_code,
-            "google_sorry": gg_sorry,
-            "gemini_status": gem_code,
-            "gemini_ok": gem_ok,
-            "chatgpt_status": gpt_code,
-            "chatgpt_ok": gpt_ok,
-            "claude_status": cld_code,
-            "claude_ok": cld_ok,
+            "google_status": 200 if direct_gem_ok else direct_gem_code,
+            "google_sorry": False,
+            "gemini_status": direct_gem_code,
+            "gemini_ok": direct_gem_ok,
+            "chatgpt_status": direct_gpt_code,
+            "chatgpt_ok": direct_gpt_ok,
+            "claude_status": direct_cld_code,
+            "claude_ok": direct_cld_ok,
         }
 
         psiphon_out = None
-        if psiphon_active and f_p_cf and f_p_gg and f_p_yt:
+        if psiphon_active and f_p_cf and f_p_gem and f_p_gpt and f_p_cld and f_p_yt:
             _, _, p_cf_body = f_p_cf.result()
             p_ip, p_loc = parse_cf_trace(p_cf_body)
-            p_gg_code, p_gg_url, _ = f_p_gg.result()
-            p_gg_sorry = "/sorry/" in p_gg_url.lower()
+            p_gem_code, p_gem_ok, _ = f_p_gem.result()
+            _, p_gpt_ok = f_p_gpt.result()
+            _, p_cld_ok = f_p_cld.result()
             _, _, p_yt_body = f_p_yt.result()
             p_yt_country = parse_youtube_country(p_yt_body)
 
@@ -2576,10 +2713,14 @@ def run_ai_proxy_check():
                 "active": True,
                 "exit_ip": p_ip,
                 "exit_country": p_loc,
-                "google_status": 429 if p_gg_sorry and p_gg_code == 200 else p_gg_code,
-                "google_sorry": p_gg_sorry,
                 "youtube_country": p_yt_country,
-                "ok": bool(p_ip) and (p_gg_code in (200, 301, 302)) and not p_gg_sorry,
+                "google_status": 200 if p_gem_ok else p_gem_code,
+                "google_sorry": False,
+                "gemini_status": p_gem_code,
+                "gemini_ok": p_gem_ok,
+                "chatgpt_ok": p_gpt_ok,
+                "claude_ok": p_cld_ok,
+                "ok": bool(p_ip) and p_gem_ok,
             }
             if p_ip:
                 with STATE_LOCK:
@@ -2649,12 +2790,16 @@ def build_status_payload():
             return default
 
     listen_port = to_int(meta.get("listen_port") or iface_conf.get("listenport"), 443)
+    ssh_port = to_int(meta.get("ssh_port"), 22)
+    if ssh_port < 1 or ssh_port > 65535:
+        ssh_port = 22
     awg_version = read_text_safe(GO_MARKER).strip() or "AWG 3.1"
     return {
         "api_version": API_VERSION,
         "server": {
             "external_ip": str(monitor.get("external_ip") or meta.get("endpoint") or ""),
             "listen_port": listen_port,
+            "ssh_port": ssh_port,
             "hopping_range": str(meta.get("hopping_range") or ""),
             "awg_version": awg_version,
             "uptime_seconds": get_uptime_seconds(),
@@ -2692,37 +2837,54 @@ def rename_peer_in_conf(target_id, new_name):
     with STATE_LOCK:
         with open(CONF_FILE, "r", encoding="utf-8") as fh:
             lines = fh.readlines()
-        new_lines = []
-        matched = False
-        old_name = None
-        i = 0
-        while i < len(lines):
-            stripped = lines[i].strip()
+        peers = []
+        pending_comment_idx = None
+        pending_comment_name = ""
+        for i, raw in enumerate(lines):
+            stripped = raw.strip()
             if stripped.startswith("# GLWARP-CLIENT:"):
-                cname = stripped.split(":", 1)[1].strip()
-                # Check if comment matches target_id or following peer pubkey prefix matches
-                pub_prefix = ""
-                j = i + 1
-                while j < len(lines) and j < i + 6:
-                    s = lines[j].strip()
-                    if s.lower().startswith("publickey") and "=" in s:
-                        pub_prefix = s.split("=", 1)[1].strip()[:10]
-                        break
-                    j += 1
-                if not matched and (cname == target_id or (pub_prefix and pub_prefix == target_id)):
-                    old_name = cname
-                    new_lines.append(f"# GLWARP-CLIENT: {new_name}\n")
-                    matched = True
-                    i += 1
-                    continue
-            new_lines.append(lines[i])
-            i += 1
-        if not matched:
+                pending_comment_idx = i
+                pending_comment_name = stripped.split(":", 1)[1].strip()
+                continue
+            if stripped.startswith("[") and stripped.endswith("]"):
+                sec = stripped[1:-1].strip().lower()
+                if sec == "peer":
+                    pub_prefix = ""
+                    j = i + 1
+                    while j < len(lines):
+                        s = lines[j].strip()
+                        if s.startswith("[") and s.endswith("]"):
+                            break
+                        if s.lower().startswith("publickey") and "=" in s:
+                            pub_prefix = s.split("=", 1)[1].strip()[:10]
+                            break
+                        j += 1
+                    peers.append((i, pending_comment_idx, pending_comment_name, pub_prefix))
+                pending_comment_idx = None
+                pending_comment_name = ""
+
+        target_idx = None
+        for idx, (_, _, cname, pub_prefix) in enumerate(peers):
+            if (cname and cname == target_id) or (pub_prefix and pub_prefix == target_id):
+                target_idx = idx
+                break
+        if target_idx is None:
             return False, "Пир не найден"
+
+        for idx, (_, _, cname, _) in enumerate(peers):
+            if idx != target_idx and cname == new_name:
+                return False, f"Имя клиента '{new_name}' уже существует"
+
+        peer_line_idx, comment_idx, old_name, _ = peers[target_idx]
+        if comment_idx is not None:
+            lines[comment_idx] = f"# GLWARP-CLIENT: {new_name}\n"
+        else:
+            lines.insert(peer_line_idx, f"# GLWARP-CLIENT: {new_name}\n")
+
         fd, tmp = tempfile.mkstemp(dir=CONFIG_DIR, prefix=".awg.")
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.writelines(new_lines)
+                fh.writelines(lines)
             os.chmod(tmp, 0o600)
             os.replace(tmp, CONF_FILE)
         except Exception:
@@ -2836,7 +2998,7 @@ class GlwarpApiHandler(BaseHTTPRequestHandler):
         if not path.startswith(prefix):
             self.send_json(404, {"error": "Not found"})
             return
-        peer_id = path[len(prefix):]
+        peer_id = urllib.parse.unquote(path[len(prefix):])
         if not PEER_ID_RE.match(peer_id):
             self.send_json(400, {"error": "Invalid peer id"})
             return
@@ -2850,7 +3012,13 @@ class GlwarpApiHandler(BaseHTTPRequestHandler):
             return
         ok, err = rename_peer_in_conf(peer_id, new_name)
         if not ok:
-            self.send_json(404 if "не найден" in err else 400, {"error": err})
+            if "не найден" in err:
+                status_code = 404
+            elif "уже существует" in err:
+                status_code = 409
+            else:
+                status_code = 400
+            self.send_json(status_code, {"error": err})
             return
         self.send_json(200, {"id": new_name, "name": new_name})
 
@@ -2862,7 +3030,7 @@ class GlwarpApiHandler(BaseHTTPRequestHandler):
         if not path.startswith(prefix):
             self.send_json(404, {"error": "Not found"})
             return
-        peer_id = path[len(prefix):]
+        peer_id = urllib.parse.unquote(path[len(prefix):])
         if not PEER_ID_RE.match(peer_id):
             self.send_json(400, {"error": "Invalid peer id"})
             return
@@ -3196,9 +3364,16 @@ import tempfile
 import time
 import urllib.parse
 import urllib.request
+from contextlib import contextmanager
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 
 CONFIG_DIR = "/etc/amnezia/amneziawg"
 TRAFFIC_FILE = os.path.join(CONFIG_DIR, "traffic_state.json")
+TRAFFIC_LOCK_FILE = "/var/lib/glwarp/traffic_state.lock"
 MONITOR_FILE = os.path.join(CONFIG_DIR, "monitor_state.json")
 MONITOR_ENV = os.path.join(CONFIG_DIR, "monitor.env")
 LOG_FILE = "/var/log/glwarp-monitor.log"
@@ -3271,6 +3446,30 @@ def soft_blocklist_check(ip):
     return "clean"
 
 
+@contextmanager
+def file_lock(lock_path):
+    fh = None
+    try:
+        parent = os.path.dirname(lock_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        if fcntl is not None:
+            fh = open(lock_path, "a+", encoding="utf-8")
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        if fh is not None:
+            try:
+                if fcntl is not None:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                fh.close()
+            except OSError:
+                pass
+
+
 def update_traffic():
     base = f"/sys/class/net/{IFACE}/statistics"
     try:
@@ -3280,28 +3479,29 @@ def update_traffic():
             raw_tx = int(fh.read().strip() or "0")
     except Exception:
         return
-    now = datetime.datetime.utcnow()
+    now = datetime.datetime.now(datetime.timezone.utc)
     day_key = now.strftime("%Y-%m-%d")
     month_key = now.strftime("%Y-%m")
-    st = read_json(TRAFFIC_FILE)
-    last_rx = int(st.get("last_rx", raw_rx))
-    last_tx = int(st.get("last_tx", raw_tx))
-    delta_rx = raw_rx - last_rx if raw_rx >= last_rx else raw_rx
-    delta_tx = raw_tx - last_tx if raw_tx >= last_tx else raw_tx
-    st.update({
-        "last_rx": raw_rx,
-        "last_tx": raw_tx,
-        "total_rx": max(int(st.get("total_rx", raw_rx)) + delta_rx, raw_rx),
-        "total_tx": max(int(st.get("total_tx", raw_tx)) + delta_tx, raw_tx),
-        "day_key": day_key,
-        "rx_today": (int(st.get("rx_today", 0)) + delta_rx) if st.get("day_key") == day_key else delta_rx,
-        "tx_today": (int(st.get("tx_today", 0)) + delta_tx) if st.get("day_key") == day_key else delta_tx,
-        "month_key": month_key,
-        "rx_month": (int(st.get("rx_month", 0)) + delta_rx) if st.get("month_key") == month_key else delta_rx,
-        "tx_month": (int(st.get("tx_month", 0)) + delta_tx) if st.get("month_key") == month_key else delta_tx,
-        "updated_at": int(time.time()),
-    })
-    write_json(TRAFFIC_FILE, st)
+    with file_lock(TRAFFIC_LOCK_FILE):
+        st = read_json(TRAFFIC_FILE)
+        last_rx = int(st.get("last_rx", raw_rx))
+        last_tx = int(st.get("last_tx", raw_tx))
+        delta_rx = raw_rx - last_rx if raw_rx >= last_rx else raw_rx
+        delta_tx = raw_tx - last_tx if raw_tx >= last_tx else raw_tx
+        st.update({
+            "last_rx": raw_rx,
+            "last_tx": raw_tx,
+            "total_rx": max(int(st.get("total_rx", raw_rx)) + delta_rx, raw_rx),
+            "total_tx": max(int(st.get("total_tx", raw_tx)) + delta_tx, raw_tx),
+            "day_key": day_key,
+            "rx_today": (int(st.get("rx_today", 0)) + delta_rx) if st.get("day_key") == day_key else delta_rx,
+            "tx_today": (int(st.get("tx_today", 0)) + delta_tx) if st.get("day_key") == day_key else delta_tx,
+            "month_key": month_key,
+            "rx_month": (int(st.get("rx_month", 0)) + delta_rx) if st.get("month_key") == month_key else delta_rx,
+            "tx_month": (int(st.get("tx_month", 0)) + delta_tx) if st.get("month_key") == month_key else delta_tx,
+            "updated_at": int(time.time()),
+        })
+        write_json(TRAFFIC_FILE, st)
 
 
 def send_alert(env, text):
@@ -3343,7 +3543,7 @@ def main():
     prev = read_json(MONITOR_FILE)
     ip = get_external_ip() or str(prev.get("external_ip", ""))
     bl_status = soft_blocklist_check(ip)
-    ts = datetime.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
+    ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     cur = {
         "checked_at": int(time.time()),
         "external_ip": ip,
@@ -4392,8 +4592,15 @@ update_api_only_mode() {
     command -v python3 >/dev/null 2>&1 || install_dependencies
     install_self_copy
 
-    step "[GLWARP-STEP 2/3] Обновление glwarp-api и модуля AI-прокси..."
+    step "[GLWARP-STEP 2/3] Обновление glwarp-api, монитора и модуля AI-прокси..."
     install_api_agent
+    install_monitor_timer
+    if [[ -f "/etc/psiphon/config.json" || -f "/etc/sing-box/config.json" ]]; then
+        if [[ -x "${AI_PROXY_SCRIPT}" ]]; then
+            "${AI_PROXY_SCRIPT}" update-units
+            log_info "Обновлены tproxy.nft и systemd-юниты AI-прокси (BindsTo, rp_filter=2, meta nfproto ipv4)."
+        fi
+    fi
 
     step "[GLWARP-STEP 3/3] Проверка таймаута nginx и перезапуск API..."
     if [[ -f "${NGINX_SITE_AVAIL}" ]] && grep -q 'proxy_read_timeout 20s;' "${NGINX_SITE_AVAIL}"; then

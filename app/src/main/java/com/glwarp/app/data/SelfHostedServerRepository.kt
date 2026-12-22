@@ -4,9 +4,11 @@ import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import android.util.Log
 import com.glwarp.app.model.SelfHostedServerConfig
 import com.glwarp.app.model.SelfHostedServerStore
 import com.glwarp.app.model.ServerStatusSnapshot
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -27,26 +29,61 @@ import javax.crypto.spec.GCMParameterSpec
  * in a dedicated SharedPreferences file, and stores non-secret status cache and monthly traffic
  * limit separately. All writes are serialized asynchronously on a single IO dispatcher.
  */
-class SelfHostedServerRepository(context: Context) : SelfHostedServerStore {
+class SelfHostedServerRepository(
+    context: Context,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO.limitedParallelism(1)
+) : SelfHostedServerStore {
 
     private val appContext = context.applicationContext
-    private val securePrefs = appContext.getSharedPreferences(SECURE_PREFS_NAME, Context.MODE_PRIVATE)
-    private val cachePrefs = appContext.getSharedPreferences(CACHE_PREFS_NAME, Context.MODE_PRIVATE)
+    private val securePrefs by lazy {
+        appContext.getSharedPreferences(SECURE_PREFS_NAME, Context.MODE_PRIVATE)
+    }
+    private val cachePrefs by lazy {
+        appContext.getSharedPreferences(CACHE_PREFS_NAME, Context.MODE_PRIVATE)
+    }
     private val lock = Any()
-    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
+    private val ioScope = CoroutineScope(SupervisorJob() + ioDispatcher)
 
-    private val _config = MutableStateFlow(loadConfig())
+    private var configModifiedBeforeLoad = false
+    private var statusModifiedBeforeLoad = false
+
+    private val _config = MutableStateFlow(SelfHostedServerConfig())
     val config: StateFlow<SelfHostedServerConfig> = _config.asStateFlow()
+    val configFlow: StateFlow<SelfHostedServerConfig> get() = config
 
-    private val _cachedStatus = MutableStateFlow(loadCachedStatus())
+    private val _cachedStatus = MutableStateFlow<ServerStatusSnapshot?>(null)
     val cachedStatus: StateFlow<ServerStatusSnapshot?> = _cachedStatus.asStateFlow()
+    val cachedStatusFlow: StateFlow<ServerStatusSnapshot?> get() = cachedStatus
+
+    private val _isLoaded = MutableStateFlow(false)
+    val isLoaded: StateFlow<Boolean> = _isLoaded.asStateFlow()
+
+    init {
+        ioScope.launch {
+            val loadedConfig = loadConfig()
+            val loadedStatus = loadCachedStatus()
+            synchronized(lock) {
+                if (!configModifiedBeforeLoad) {
+                    _config.value = loadedConfig
+                }
+                if (!statusModifiedBeforeLoad) {
+                    _cachedStatus.value = loadedStatus
+                }
+                _isLoaded.value = true
+            }
+        }
+    }
 
     override fun currentConfig(): SelfHostedServerConfig = synchronized(lock) { _config.value }
 
     override fun updateConfig(transform: (SelfHostedServerConfig) -> SelfHostedServerConfig) {
         synchronized(lock) {
             val next = transform(_config.value)
-            if (next != _config.value) {
+            if (!_isLoaded.value) {
+                configModifiedBeforeLoad = true
+                _config.value = next
+                scheduleSaveConfig(next)
+            } else if (next != _config.value) {
                 _config.value = next
                 scheduleSaveConfig(next)
             }
@@ -58,7 +95,11 @@ class SelfHostedServerRepository(context: Context) : SelfHostedServerStore {
 
     override fun saveCachedStatus(snapshot: ServerStatusSnapshot?) {
         synchronized(lock) {
-            if (_cachedStatus.value != snapshot) {
+            if (!_isLoaded.value) {
+                statusModifiedBeforeLoad = true
+                _cachedStatus.value = snapshot
+                scheduleSaveStatus(snapshot)
+            } else if (_cachedStatus.value != snapshot) {
                 _cachedStatus.value = snapshot
                 scheduleSaveStatus(snapshot)
             }
@@ -69,8 +110,8 @@ class SelfHostedServerRepository(context: Context) : SelfHostedServerStore {
         ioScope.launch {
             try {
                 saveConfig(value)
-            } catch (_: Exception) {
-                // Ignore persistence failures; in-memory state remains authoritative.
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to persist self-hosted server config: ${e.javaClass.simpleName}: ${e.message}")
             }
         }
     }
@@ -85,8 +126,8 @@ class SelfHostedServerRepository(context: Context) : SelfHostedServerStore {
                     editor.putString(KEY_CACHED_STATUS_JSON, snapshot.toJson().toString())
                 }
                 editor.apply()
-            } catch (_: Exception) {
-                // Ignore persistence failures; in-memory state remains authoritative.
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to persist cached server status: ${e.javaClass.simpleName}: ${e.message}")
             }
         }
     }
@@ -98,13 +139,15 @@ class SelfHostedServerRepository(context: Context) : SelfHostedServerStore {
             } else {
                 null
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to read monthly traffic limit: ${e.javaClass.simpleName}")
             null
         }
 
         val encryptedPayload = try {
             securePrefs.getString(KEY_ENCRYPTED_CONFIG, null)
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to read encrypted server config: ${e.javaClass.simpleName}")
             null
         }
 
@@ -123,7 +166,8 @@ class SelfHostedServerRepository(context: Context) : SelfHostedServerStore {
                 certSha256Pin = obj.optSafeString("certSha256Pin"),
                 monthlyLimitGb = monthlyLimitGb
             )
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to decrypt self-hosted server config via Keystore: ${e.javaClass.simpleName}: ${e.message}")
             SelfHostedServerConfig(monthlyLimitGb = monthlyLimitGb)
         }
     }
@@ -166,7 +210,8 @@ class SelfHostedServerRepository(context: Context) : SelfHostedServerStore {
 
         return try {
             ServerStatusSnapshot.fromJson(JSONObject(raw))
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to parse cached server status JSON: ${e.javaClass.simpleName}")
             null
         }
     }
@@ -220,6 +265,7 @@ class SelfHostedServerRepository(context: Context) : SelfHostedServerStore {
         if (has(key) && !isNull(key)) optString(key, "") else ""
 
     companion object {
+        private const val TAG = "SelfHostedServerRepo"
         private const val KEY_ALIAS = "glwarp_self_hosted_api_key"
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val TRANSFORMATION = "AES/GCM/NoPadding"

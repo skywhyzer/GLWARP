@@ -4,6 +4,7 @@ import com.glwarp.app.model.DiagnosticCheckItem
 import com.glwarp.app.model.DiagnosticCheckStatus
 import com.glwarp.app.model.DiagnosticReport
 import com.glwarp.app.model.VpnConnectionState
+import com.glwarp.app.model.VpnProvider
 import com.glwarp.app.model.VpnStatus
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -341,6 +342,27 @@ class DiagnosticsEngineTest {
         assertNull(DiagnosticsEngine.resolveExitCountry(loc = "XX", colo = null, preferColo = false))
         assertNull(DiagnosticsEngine.resolveExitCountry(loc = " ", colo = "", preferColo = true))
         assertNull(DiagnosticsEngine.resolveExitCountry(loc = null, colo = null, preferColo = true))
+    }
+
+    @Test
+    fun `resolveExitCountryForProvider handles WARP PROTON and SELF_HOSTED geo mismatches`() {
+        // WARP prefers colo over loc
+        assertEquals("SE", DiagnosticsEngine.resolveExitCountryForProvider(VpnProvider.CLOUDFLARE_WARP, loc = "RU", colo = "ARN"))
+        assertEquals("DE", DiagnosticsEngine.resolveExitCountryForProvider(VpnProvider.CLOUDFLARE_WARP, loc = "DE", colo = null))
+        // Proton prefers loc over colo
+        assertEquals("NL", DiagnosticsEngine.resolveExitCountryForProvider(VpnProvider.PROTON_VPN, loc = "NL", colo = "ARN"))
+        assertEquals("FI", DiagnosticsEngine.resolveExitCountryForProvider(VpnProvider.PROTON_VPN, loc = null, colo = "HEL"))
+        // Self-hosted overrides RU/BY trace loc when Cloudflare colo is foreign
+        assertEquals("NL", DiagnosticsEngine.resolveExitCountryForProvider(VpnProvider.SELF_HOSTED, loc = "RU", colo = "AMS"))
+        assertEquals("NL", DiagnosticsEngine.resolveExitCountryForProvider(VpnProvider.SELF_HOSTED, loc = "by", colo = "ams"))
+        // Self-hosted keeps real non-RU/BY loc even when colo differs
+        assertEquals("DE", DiagnosticsEngine.resolveExitCountryForProvider(VpnProvider.SELF_HOSTED, loc = "DE", colo = "AMS"))
+        // Self-hosted keeps RU when colo is also RU or unknown
+        assertEquals("RU", DiagnosticsEngine.resolveExitCountryForProvider(VpnProvider.SELF_HOSTED, loc = "RU", colo = "DME"))
+        assertEquals("RU", DiagnosticsEngine.resolveExitCountryForProvider(VpnProvider.SELF_HOSTED, loc = "RU", colo = null))
+        // Placeholder loc falls back to colo
+        assertEquals("GB", DiagnosticsEngine.resolveExitCountryForProvider(VpnProvider.SELF_HOSTED, loc = "XX", colo = "LHR"))
+        assertNull(DiagnosticsEngine.resolveExitCountryForProvider(VpnProvider.SELF_HOSTED, loc = "T1", colo = null))
     }
 
     @Test

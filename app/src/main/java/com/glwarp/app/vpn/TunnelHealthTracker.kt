@@ -113,9 +113,11 @@ internal class TunnelHealthTracker(
     initialLastRecoveryMillis: Long = 0L
 ) {
     private var lastRxBytes: Long = 0L
+    private var lastTxBytes: Long = 0L
     private var lastRxProgressMillis: Long = connectStartedAtMillis
     private var txAtLastRxProgress: Long = 0L
     private var lastRecoveryMillis: Long = initialLastRecoveryMillis
+    private var stalledTxTicks: Int = 0
 
     var consecutiveRecoveries: Int = initialConsecutiveRecoveries
         private set
@@ -127,14 +129,22 @@ internal class TunnelHealthTracker(
         latestHandshakeMillis: Long,
         hasUnderlyingNetwork: Boolean
     ): TunnelHealthDecision {
+        val txDelta = (txBytes - lastTxBytes).coerceAtLeast(0L)
+        lastTxBytes = txBytes
+
         if (rxBytes > lastRxBytes) {
             lastRxBytes = rxBytes
             lastRxProgressMillis = nowMillis
             txAtLastRxProgress = txBytes
+            stalledTxTicks = 0
             if (latestHandshakeMillis > 0L) {
                 consecutiveRecoveries = 0
             }
             return TunnelHealthDecision.HEALTHY
+        }
+
+        if (txDelta > 0L) {
+            stalledTxTicks += 1
         }
 
         if (!hasUnderlyingNetwork) {
@@ -161,14 +171,17 @@ internal class TunnelHealthTracker(
             return TunnelHealthDecision.HEALTHY
         }
 
-        val txDelta = txBytes - txAtLastRxProgress
-        if (txDelta >= stallTxDeltaBytes && nowMillis - lastRxProgressMillis >= rxStallTimeoutMs) {
+        val totalTxSinceRx = txBytes - txAtLastRxProgress
+        if (totalTxSinceRx >= stallTxDeltaBytes && nowMillis - lastRxProgressMillis >= rxStallTimeoutMs) {
             consecutiveRecoveries += 1
             lastRecoveryMillis = nowMillis
             return TunnelHealthDecision.RECOVER_RX_STALL
         }
 
-        if (latestHandshakeMillis > 0L && nowMillis - latestHandshakeMillis > staleHandshakeTimeoutMs) {
+        if (latestHandshakeMillis > 0L &&
+            nowMillis - latestHandshakeMillis > staleHandshakeTimeoutMs &&
+            (txDelta > 0L || stalledTxTicks > 0)
+        ) {
             consecutiveRecoveries += 1
             lastRecoveryMillis = nowMillis
             return TunnelHealthDecision.RECOVER_STALE_HANDSHAKE

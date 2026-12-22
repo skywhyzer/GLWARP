@@ -125,6 +125,7 @@ enum class AppThemeMode {
 
 enum class AppRoute {
     CONNECT,
+    MY_SERVER,
     CONFIGS,
     GENERATOR,
     SETTINGS,
@@ -151,12 +152,20 @@ object AppBackStack {
         if (tab == AppRoute.CONNECT) return INITIAL
         val current = safeStack.last()
         if (current == tab) return safeStack
-        if (tab == AppRoute.CONFIGS && current == AppRoute.GENERATOR) {
+        if (tab == AppRoute.CONFIGS && (current == AppRoute.GENERATOR || current == AppRoute.VPS_DEPLOY)) {
             val configsIdx = safeStack.lastIndexOf(AppRoute.CONFIGS)
             return if (configsIdx >= 0) {
                 safeStack.subList(0, configsIdx + 1)
             } else {
                 listOf(AppRoute.CONNECT, AppRoute.CONFIGS)
+            }
+        }
+        if (tab == AppRoute.MY_SERVER && current == AppRoute.VPS_DEPLOY) {
+            val serverIdx = safeStack.lastIndexOf(AppRoute.MY_SERVER)
+            return if (serverIdx >= 0) {
+                safeStack.subList(0, serverIdx + 1)
+            } else {
+                listOf(AppRoute.CONNECT, AppRoute.MY_SERVER)
             }
         }
         return navigateTo(safeStack, tab)

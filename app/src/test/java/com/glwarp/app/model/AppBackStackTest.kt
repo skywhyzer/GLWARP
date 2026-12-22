@@ -148,4 +148,20 @@ class AppBackStackTest {
         fromConfigs = AppBackStack.popBack(fromConfigs)
         assertEquals(listOf(AppRoute.CONNECT, AppRoute.CONFIGS), fromConfigs)
     }
+
+    @Test
+    fun `MY_SERVER tab and VPS_DEPLOY back navigation work cleanly`() {
+        var stack = AppBackStack.selectBottomTab(AppBackStack.INITIAL, AppRoute.MY_SERVER)
+        assertEquals(listOf(AppRoute.CONNECT, AppRoute.MY_SERVER), stack)
+
+        stack = AppBackStack.navigateTo(stack, AppRoute.VPS_DEPLOY)
+        assertEquals(listOf(AppRoute.CONNECT, AppRoute.MY_SERVER, AppRoute.VPS_DEPLOY), stack)
+
+        val poppedToMyServer = AppBackStack.selectBottomTab(stack, AppRoute.MY_SERVER)
+        assertEquals(listOf(AppRoute.CONNECT, AppRoute.MY_SERVER), poppedToMyServer)
+
+        val configsStack = listOf(AppRoute.CONNECT, AppRoute.CONFIGS, AppRoute.VPS_DEPLOY)
+        val poppedToConfigs = AppBackStack.selectBottomTab(configsStack, AppRoute.CONFIGS)
+        assertEquals(listOf(AppRoute.CONNECT, AppRoute.CONFIGS), poppedToConfigs)
+    }
 }
