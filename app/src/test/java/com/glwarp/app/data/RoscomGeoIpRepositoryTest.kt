@@ -54,4 +54,35 @@ class RoscomGeoIpRepositoryTest {
 
         assertTrue(RoscomGeoIpRepository.urlsFor(GeoIpBypassMode.OFF).isEmpty())
     }
+
+    @Test
+    fun defaultExcludeRouteCapStaysSafelyWithinAsyncBinderBudget() {
+        assertTrue(RoscomGeoIpRepository.MAX_TOTAL_EXCLUDE_ROUTES <= 256)
+        assertEquals(
+            RoscomGeoIpRepository.MAX_IPV4_EXCLUDE_ROUTES + RoscomGeoIpRepository.MAX_IPV6_EXCLUDE_ROUTES,
+            RoscomGeoIpRepository.MAX_TOTAL_EXCLUDE_ROUTES
+        )
+    }
+
+    @Test
+    fun selectTopCidrsPinsCoreRuServicesAheadOfLargeIspBlocks() {
+        // Simulate large ISP blocks (/13../15) that previously crowded out Yandex/VK/Gosuslugi
+        val largeIspBlocks = (1..300).map { i -> "${100 + (i / 4)}.${(i % 4) * 64}.0.0/18" }
+        val result = RoscomGeoIpRepository.selectTopCidrs(
+            rawLines = largeIspBlocks.asSequence(),
+            maxIpv4 = RoscomGeoIpRepository.MAX_IPV4_EXCLUDE_ROUTES,
+            maxIpv6 = RoscomGeoIpRepository.MAX_IPV6_EXCLUDE_ROUTES,
+            priorityIpv4Cidrs = RoscomGeoIpRepository.CORE_RU_SERVICE_CIDRS
+        )
+        assertEquals(RoscomGeoIpRepository.MAX_IPV4_EXCLUDE_ROUTES, result.selectedCidrs.size)
+        // Verify Yandex (77.88.0.0/18), VK (87.240.128.0/18), Gosuslugi (213.59.192.0/18), Ozon (185.73.192.0/22)
+        assertTrue(result.selectedCidrs.contains("77.88.0.0/18"))
+        assertTrue(result.selectedCidrs.contains("87.240.128.0/18"))
+        assertTrue(result.selectedCidrs.contains("213.59.192.0/18"))
+        assertTrue(result.selectedCidrs.contains("185.73.192.0/22"))
+        // Every core CIDR must parse cleanly
+        for (cidr in RoscomGeoIpRepository.CORE_RU_SERVICE_CIDRS) {
+            assertNotNull("Invalid core CIDR: $cidr", RoscomGeoIpRepository.parseIpv4Cidr(cidr))
+        }
+    }
 }

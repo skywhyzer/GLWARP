@@ -31,7 +31,7 @@ class SettingsRepository(context: Context) {
     private val lock = Any()
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
 
-    private val _settings = MutableStateFlow(load())
+    private val _settings = MutableStateFlow(load().also { latestGeoIpBypassMode = it.geoIpBypassMode })
     val settings: StateFlow<GeneratorSettings> = _settings.asStateFlow()
 
     fun update(transform: (GeneratorSettings) -> GeneratorSettings) {
@@ -39,6 +39,7 @@ class SettingsRepository(context: Context) {
             val next = transform(_settings.value)
             if (next != _settings.value) {
                 _settings.value = next
+                latestGeoIpBypassMode = next.geoIpBypassMode
                 scheduleSave(next)
             }
         }
@@ -48,6 +49,7 @@ class SettingsRepository(context: Context) {
         synchronized(lock) {
             val defaults = GeneratorSettings()
             _settings.value = defaults
+            latestGeoIpBypassMode = defaults.geoIpBypassMode
             scheduleSave(defaults)
         }
     }
@@ -198,7 +200,11 @@ class SettingsRepository(context: Context) {
                 .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .getBoolean(KEY_WAS_VPN_CONNECTED, false)
 
+        @Volatile
+        private var latestGeoIpBypassMode: GeoIpBypassMode? = null
+
         fun readGeoIpBypassMode(context: Context): GeoIpBypassMode {
+            latestGeoIpBypassMode?.let { return it }
             val raw = context.applicationContext
                 .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .getString(KEY_SETTINGS, null) ?: return GeoIpBypassMode.OFF

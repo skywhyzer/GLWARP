@@ -60,6 +60,11 @@ public final class GoBackend implements Backend {
     private int currentTunnelHandle = -1;
     @Nullable private Thread statusThread;
     @Nullable private StatusCallback statusCallback;
+    // Hard ceiling for Android 13+ native excludeRoute entries so ConnectivityService's
+    // oneway (async) LinkProperties Binder broadcasts (~140 B/route) never overflow the ~508 KB
+    // async Binder buffer of SystemUI, NetworkStack, or multi-callback apps like GMS.
+    private static final int MAX_EXTRA_EXCLUDED_ROUTES = 256;
+
     private volatile List<InetNetwork> extraExcludedRoutes = Collections.emptyList();
 
     /**
@@ -69,6 +74,12 @@ public final class GoBackend implements Backend {
     public void setExtraExcludedRoutes(@Nullable final List<InetNetwork> routes) {
         if (routes == null || routes.isEmpty()) {
             this.extraExcludedRoutes = Collections.emptyList();
+        } else if (routes.size() > MAX_EXTRA_EXCLUDED_ROUTES) {
+            Log.w(TAG, "Clamping extraExcludedRoutes from " + routes.size()
+                    + " to " + MAX_EXTRA_EXCLUDED_ROUTES + " to avoid Binder overflow");
+            this.extraExcludedRoutes = Collections.unmodifiableList(
+                    new ArrayList<>(routes.subList(0, MAX_EXTRA_EXCLUDED_ROUTES))
+            );
         } else {
             this.extraExcludedRoutes = Collections.unmodifiableList(new ArrayList<>(routes));
         }
@@ -461,6 +472,9 @@ public final class GoBackend implements Backend {
                     && !geoExcluded.isEmpty()) {
                 int applied = 0;
                 for (final InetNetwork excluded : geoExcluded) {
+                    if (applied >= MAX_EXTRA_EXCLUDED_ROUTES) {
+                        break;
+                    }
                     final InetAddress addr = excluded.getAddress();
                     if (addr instanceof Inet6Address && !hasIpv6DefaultRoute) {
                         continue;
