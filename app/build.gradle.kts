@@ -1,5 +1,30 @@
 import java.io.File
 import java.util.Properties
+import org.gradle.api.DefaultTask
+import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.file.RegularFileProperty
+import org.gradle.api.tasks.InputFile
+import org.gradle.api.tasks.OutputDirectory
+import org.gradle.api.tasks.PathSensitive
+import org.gradle.api.tasks.PathSensitivity
+import org.gradle.api.tasks.TaskAction
+
+abstract class BundleInstallScriptAssetTask : DefaultTask() {
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val scriptFile: RegularFileProperty
+
+    @get:OutputDirectory
+    abstract val outputDir: DirectoryProperty
+
+    @TaskAction
+    fun copyScript() {
+        val src = scriptFile.get().asFile
+        val dst = File(outputDir.get().asFile, "install-awg31.sh")
+        dst.parentFile.mkdirs()
+        src.copyTo(dst, overwrite = true)
+    }
+}
 
 plugins {
     id("com.android.application")
@@ -68,6 +93,20 @@ android {
             excludes += "/META-INF/*.kotlin_module"
             excludes += "/META-INF/*.version"
         }
+    }
+}
+
+androidComponents {
+    onVariants { variant ->
+        val taskProvider = tasks.register<BundleInstallScriptAssetTask>(
+            "bundleInstallScriptAsset${variant.name.replaceFirstChar { it.uppercase() }}"
+        ) {
+            scriptFile.set(rootProject.file("scripts/install-awg31.sh"))
+        }
+        variant.sources.assets?.addGeneratedSourceDirectory(
+            taskProvider,
+            BundleInstallScriptAssetTask::outputDir
+        )
     }
 }
 

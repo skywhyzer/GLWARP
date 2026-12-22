@@ -56,6 +56,8 @@ readonly API_SCRIPT="${LIBEXEC_DIR}/glwarp-api.py"
 readonly API_SERVICE="/etc/systemd/system/glwarp-api.service"
 readonly API_LISTEN_HOST="127.0.0.1"
 readonly API_LISTEN_PORT="18443"
+readonly AI_PROXY_SCRIPT="${LIBEXEC_DIR}/glwarp-ai-proxy.sh"
+readonly AI_PROXY_STATE_FILE="${CONFIG_DIR}/ai_proxy.json"
 readonly MONITOR_SCRIPT="${LIBEXEC_DIR}/glwarp-monitor.py"
 readonly MONITOR_SERVICE="/etc/systemd/system/glwarp-monitor.service"
 readonly MONITOR_TIMER="/etc/systemd/system/glwarp-monitor.timer"
@@ -111,6 +113,9 @@ SKIP_FIREWALL=0
 APPLY_FIREWALL_ONLY=0
 SKIP_NGINX=0
 SKIP_API=0
+ENABLE_AI_PROXY=0
+AI_PROXY_COUNTRY="NL"
+UPDATE_API_ONLY=0
 
 TELEGRAM_BOT_TOKEN=""
 TELEGRAM_CHAT_ID=""
@@ -197,6 +202,9 @@ print_help() {
   --skip-firewall               Не менять правила файрвола.
   --skip-nginx                  Не настраивать nginx-заглушку.
   --skip-api                    Не настраивать API-агент и таймер мониторинга.
+  --enable-ai-proxy             Установить и включить AI-прокси (Psiphon + sing-box TPROXY).
+  --ai-proxy-country <CC>       Страна выхода Psiphon (NL, DE, GB, FR, CH, SE, FI, AT, US, CA, JP, SG; по умолчанию: NL).
+  --update-api-only             Обновить только glwarp-api и хелперы без сброса awg0/пиров/TLS/токена.
   -h, --help                    Показать эту справку и выйти.
 EOF
 }
@@ -509,6 +517,24 @@ parse_args() {
                 SKIP_API=1
                 shift
                 ;;
+            --enable-ai-proxy)
+                ENABLE_AI_PROXY=1
+                shift
+                ;;
+            --ai-proxy-country)
+                (( $# >= 2 )) || die "Для --ai-proxy-country требуется код страны (NL, DE, GB, FR, CH, SE, FI, AT, US, CA, JP, SG)."
+                AI_PROXY_COUNTRY="${2^^}"
+                shift 2
+                ;;
+            --ai-proxy-country=*)
+                AI_PROXY_COUNTRY="${1#*=}"
+                AI_PROXY_COUNTRY="${AI_PROXY_COUNTRY^^}"
+                shift
+                ;;
+            --update-api-only)
+                UPDATE_API_ONLY=1
+                shift
+                ;;
             --telegram-bot-token)
                 (( $# >= 2 )) || die "Для --telegram-bot-token требуется значение."
                 TELEGRAM_BOT_TOKEN="$2"
@@ -573,6 +599,10 @@ parse_args() {
     if [[ -z "${DNS_SERVERS// /}" ]]; then
         die "Параметр --dns не может быть пустым."
     fi
+    case "${AI_PROXY_COUNTRY}" in
+        NL|DE|GB|FR|CH|SE|FI|AT|US|CA|JP|SG) ;;
+        *) die "Некорректная страна AI-прокси '${AI_PROXY_COUNTRY}'. Допустимые: NL, DE, GB, FR, CH, SE, FI, AT, US, CA, JP, SG." ;;
+    esac
 }
 
 # ---------------------------------------------------------------------------
@@ -1502,7 +1532,7 @@ server {
         proxy_set_header X-Real-IP \$remote_addr;
         proxy_set_header X-Forwarded-Proto https;
         proxy_connect_timeout 5s;
-        proxy_read_timeout 20s;
+        proxy_read_timeout 180s;
         client_max_body_size 64k;
         access_log off;
     }
@@ -1552,6 +1582,574 @@ ensure_api_token() {
     fi
 }
 
+install_ai_proxy_helper() {
+    mkdir -p "${LIBEXEC_DIR}"
+    cat > "${AI_PROXY_SCRIPT}" <<'AIEOF'
+#!/usr/bin/env bash
+# GLWARP AI-Proxy manager: Psiphon (psiphon-tunnel-core) + sing-box TPROXY + nftables.
+set -euo pipefail
+
+readonly CONFIG_DIR="/etc/amnezia/amneziawg"
+readonly AI_STATE_FILE="${CONFIG_DIR}/ai_proxy.json"
+readonly PSIPHON_BIN="/usr/local/bin/psiphon-tunnel-core"
+readonly PSIPHON_DIR="/etc/psiphon"
+readonly PSIPHON_CONF="${PSIPHON_DIR}/config.json"
+readonly PSIPHON_DATA_DIR="/var/lib/psiphon"
+readonly PSIPHON_SERVICE="/etc/systemd/system/psiphon-proxy.service"
+readonly SINGBOX_BIN="/usr/local/bin/sing-box"
+readonly SINGBOX_DIR="/etc/sing-box"
+readonly SINGBOX_CONF="${SINGBOX_DIR}/config.json"
+readonly SINGBOX_SERVICE="/etc/systemd/system/sing-box.service"
+readonly TPROXY_NFT="${SINGBOX_DIR}/tproxy.nft"
+readonly TPROXY_SERVICE="/etc/systemd/system/warp-tproxy.service"
+readonly IFACE="awg0"
+readonly SINGBOX_FALLBACK_TAG="v1.14.10"
+
+die() {
+    printf '[ERROR] %s\n' "$*" >&2
+    exit 1
+}
+
+log_info() {
+    printf '[INFO] %s\n' "$*" >&2
+}
+
+has_systemd() {
+    command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]
+}
+
+detect_arch() {
+    local arch
+    arch="$(uname -m)"
+    case "${arch}" in
+        x86_64|amd64)
+            PSIPHON_ARCH="x86_64"
+            SB_ARCH="amd64"
+            ;;
+        aarch64|arm64)
+            PSIPHON_ARCH="arm64"
+            SB_ARCH="arm64"
+            ;;
+        *)
+            die "Неподдерживаемая архитектура для AI-прокси: ${arch}."
+            ;;
+    esac
+}
+
+install_psiphon_binary() {
+    if [[ -x "${PSIPHON_BIN}" ]]; then
+        return 0
+    fi
+    detect_arch
+    local url="https://raw.githubusercontent.com/Psiphon-Labs/psiphon-tunnel-core-binaries/master/linux/psiphon-tunnel-core-${PSIPHON_ARCH}"
+    local tmp="${PSIPHON_BIN}.tmp.$$"
+    log_info "Загрузка psiphon-tunnel-core (${PSIPHON_ARCH})..."
+    if ! curl -fsSL --retry 2 --connect-timeout 15 --max-time 90 "${url}" -o "${tmp}"; then
+        rm -f "${tmp}"
+        die "Не удалось загрузить psiphon-tunnel-core для архитектуры ${PSIPHON_ARCH} (${url})."
+    fi
+    if [[ ! -s "${tmp}" ]]; then
+        rm -f "${tmp}"
+        die "Загруженный бинарник psiphon-tunnel-core пуст."
+    fi
+    chmod 755 "${tmp}"
+    mv -f "${tmp}" "${PSIPHON_BIN}"
+    log_info "Установлен ${PSIPHON_BIN}."
+}
+
+install_singbox_binary() {
+    if [[ -x "${SINGBOX_BIN}" ]]; then
+        local cur_ver
+        cur_ver="$("${SINGBOX_BIN}" version 2>/dev/null | head -n 1 || true)"
+        if [[ "${cur_ver}" =~ 1\.(1[3-9]|[2-9][0-9]) ]]; then
+            return 0
+        fi
+    fi
+    detect_arch
+    local tag=""
+    tag="$(curl -fsSL --connect-timeout 10 --max-time 20 "https://api.github.com/repos/SagerNet/sing-box/releases/latest" 2>/dev/null \
+        | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("tag_name",""))' 2>/dev/null || true)"
+    if [[ -z "${tag}" || ! "${tag}" =~ ^v[0-9]+\.[0-9]+ ]]; then
+        tag="${SINGBOX_FALLBACK_TAG}"
+    fi
+    local ver="${tag#v}"
+    local tarball="sing-box-${ver}-linux-${SB_ARCH}.tar.gz"
+    local url="https://github.com/SagerNet/sing-box/releases/download/${tag}/${tarball}"
+    local tmp_dir
+    tmp_dir="$(mktemp -d -t glwarp-sb.XXXXXX)"
+    log_info "Загрузка sing-box ${tag} (${SB_ARCH})..."
+    if ! curl -fsSL --retry 2 --connect-timeout 15 --max-time 90 "${url}" -o "${tmp_dir}/${tarball}"; then
+        rm -rf "${tmp_dir}"
+        die "Не удалось загрузить sing-box ${tag} (${url})."
+    fi
+    tar -xzf "${tmp_dir}/${tarball}" -C "${tmp_dir}"
+    local extracted="${tmp_dir}/sing-box-${ver}-linux-${SB_ARCH}/sing-box"
+    if [[ ! -f "${extracted}" ]]; then
+        extracted="$(find "${tmp_dir}" -type f -name sing-box | head -n 1 || true)"
+    fi
+    if [[ -z "${extracted}" || ! -f "${extracted}" ]]; then
+        rm -rf "${tmp_dir}"
+        die "Бинарник sing-box не найден в архиве ${tarball}."
+    fi
+    chmod 755 "${extracted}"
+    mv -f "${extracted}" "${SINGBOX_BIN}"
+    rm -rf "${tmp_dir}"
+    log_info "Установлен ${SINGBOX_BIN} (${tag})."
+}
+
+write_configs_and_state() {
+    local country="$1"
+    local presets_csv="$2"
+    local custom_csv="$3"
+    local enabled_flag="$4"
+
+    mkdir -p "${CONFIG_DIR}" "${PSIPHON_DIR}" "${PSIPHON_DATA_DIR}" "${SINGBOX_DIR}"
+    chmod 755 "${PSIPHON_DIR}" "${PSIPHON_DATA_DIR}" "${SINGBOX_DIR}"
+
+    python3 - "${country}" "${presets_csv}" "${custom_csv}" "${enabled_flag}" "${PSIPHON_CONF}" "${SINGBOX_CONF}" "${AI_STATE_FILE}" <<'PYEOF'
+import json, os, re, sys, tempfile
+
+country = (sys.argv[1] or "NL").strip().upper()
+presets_raw = sys.argv[2] or ""
+custom_raw = sys.argv[3] or ""
+enabled_flag = sys.argv[4] == "1"
+psiphon_conf = sys.argv[5]
+singbox_conf = sys.argv[6]
+state_file = sys.argv[7]
+
+ALLOWED_COUNTRIES = {"NL", "DE", "GB", "FR", "CH", "SE", "FI", "AT", "US", "CA", "JP", "SG"}
+if country not in ALLOWED_COUNTRIES:
+    raise SystemExit(f"Некорректная страна: {country}")
+
+DOMAIN_RE = re.compile(r"^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$")
+
+presets = []
+for p in presets_raw.split(","):
+    p = p.strip().lower()
+    if p in ("google_ai", "openai", "claude") and p not in presets:
+        presets.append(p)
+
+custom_domains = []
+for d in custom_raw.split(","):
+    d = d.strip().lower().lstrip(".")
+    if d and ".." not in d and DOMAIN_RE.match(d) and d not in custom_domains:
+        custom_domains.append(d)
+
+GOOGLE_AI_EXACT = [
+    "google.com",
+    "www.google.com",
+]
+
+GOOGLE_AI_SUFFIXES = [
+    "robinfrontend-pa.googleapis.com",
+    "robin-pa.googleapis.com",
+    "assistant-s3-pa.googleapis.com",
+    "scone-pa.clients6.google.com",
+    "geller-pa.googleapis.com",
+    "proactivebackend-pa.googleapis.com",
+    "waa-pa.clients6.google.com",
+    "gemini.google.com",
+    "gemini.google",
+    "gemini.googleapis.com",
+    "bard.google.com",
+    "aistudio.google.com",
+    "makersuite.google.com",
+    "generativelanguage.googleapis.com",
+    "generativelanguage.google.com",
+    "alkalimakersuite-pa.clients6.google.com",
+    "webchannel-alkalimakersuite-pa.clients6.google.com",
+    "alkalicore-pa.clients6.google.com",
+    "notebooklm.google.com",
+    "notebooklm.google",
+    "notebooklm-pa.googleapis.com",
+    "labs.google",
+    "labs.google.com",
+    "deepmind.google",
+    "deepmind.com",
+    "aisandbox-pa.googleapis.com",
+    "aisandbox-pa.clients6.google.com",
+    "aiplatform.googleapis.com",
+    "vertexai.google.com",
+    "ai.google.dev",
+    "ai.google",
+    "antigravity.google",
+    "cloudcode-pa.googleapis.com",
+    "daily-cloudcode-pa.sandbox.googleapis.com",
+    "autopush-cloudcode-pa.sandbox.googleapis.com",
+    "cloudaicompanion.googleapis.com",
+    "aida.googleapis.com",
+    "jules.google.com",
+    "stitch.withgoogle.com",
+    "opal.withgoogle.com",
+    "opal.google",
+    "aitestkitchen.withgoogle.com",
+    "idx.google.com",
+    "studio.firebase.google.com",
+    "flow.google",
+    "whisk.google",
+    "mariner.google",
+]
+
+OPENAI_SUFFIXES = [
+    "chatgpt.com",
+    "openai.com",
+    "oaistatic.com",
+    "oaiusercontent.com",
+    "auth0.openai.com",
+    "sora.com",
+]
+
+CLAUDE_SUFFIXES = [
+    "claude.ai",
+    "anthropic.com",
+    "claude.com",
+]
+
+exact_domains = []
+suffix_domains = []
+if "google_ai" in presets:
+    exact_domains.extend(GOOGLE_AI_EXACT)
+    suffix_domains.extend(GOOGLE_AI_SUFFIXES)
+if "openai" in presets:
+    suffix_domains.extend(OPENAI_SUFFIXES)
+if "claude" in presets:
+    suffix_domains.extend(CLAUDE_SUFFIXES)
+for d in custom_domains:
+    if d not in suffix_domains and d not in exact_domains:
+        suffix_domains.append(d)
+
+def write_atomic(path, obj, mode=0o644):
+    parent = os.path.dirname(path)
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=parent, prefix=".tmp.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(obj, fh, indent=2, ensure_ascii=False)
+            fh.write("\n")
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+psiphon_cfg = {
+    "PropagationChannelId": "FFFFFFFFFFFFFFFF",
+    "SponsorId": "FFFFFFFFFFFFFFFF",
+    "RemoteServerListUrl": "https://s3.amazonaws.com//psiphon/web/mjr4-p23r-puwl/server_list_compressed",
+    "RemoteServerListSignaturePublicKey": (
+        "MIICIDANBgkqhkiG9w0BAQEFAAOCAg0AMIICCAKCAgEAt7Ls+/39r+T6zNW7GiVpJfzq/x"
+        "vL9SBH5rIFnk0RXYEYavax3WS6HOD35eTAqn8AniOwiH+DOkvgSKF2caqk/y1dfq47Pdym"
+        "twzp9ikpB1C5OfAysXzBiwVJlCdajBKvBZDerV1cMvRzCKvKwRmvDmHgphQQ7WfXIGbRbm"
+        "mk6opMBh3roE42KcotLFtqp0RRwLtcBRNtCdsrVsjiI1Lqz/lH+T61sGjSjQ3CHMuZYSQJ"
+        "Zo/KrvzgQXpkaCTdbObxHqb6/+i1qaVOfEsvjoiyzTxJADvSytVtcTjijhPEV6XskJVHE1"
+        "Zgl+7rATr/pDQkw6DPCNBS1+Y6fy7GstZALQXwEDN/qhQI9kWkHijT8ns+i1vGg00Mk/6J"
+        "75arLhqcodWsdeG/M/moWgqQAnlZAGVtJI1OgeF5fsPpXu4kctOfuZlGjVZXQNW34aOzm8"
+        "r8S0eVZitPlbhcPiR4gT/aSMz/wd8lZlzZYsje/Jr8u/YtlwjjreZrGRmG8KMOzukV3lLm"
+        "MppXFMvl4bxv6YFEmIuTsOhbLTwFgh7KYNjodLj/LsqRVfwz31PgWQFTEPICV7GCvgVlPR"
+        "xnofqKSjgTWI4mxDhBpVcATvaoBl1L/6WLbFvBsoAUBItWwctO2xalKxF5szhGm8lccoc5"
+        "MZr8kfE0uxMgsxz4er68iCID+rsCAQM="
+    ),
+    "EgressRegion": country,
+    "ListenInterface": "",
+    "LocalSocksProxyPort": 8086,
+    "DisableLocalHTTPProxy": True,
+    "EmitDiagnosticNotices": False,
+    "DataRootDirectory": "/var/lib/psiphon",
+}
+write_atomic(psiphon_conf, psiphon_cfg, 0o600)
+
+rules = [{"action": "sniff"}]
+if exact_domains or suffix_domains:
+    quic_reject = {"network": "udp", "port": 443, "action": "reject"}
+    proxy_rule = {"outbound": "psiphon-out"}
+    if exact_domains:
+        quic_reject["domain"] = exact_domains
+        proxy_rule["domain"] = exact_domains
+    if suffix_domains:
+        quic_reject["domain_suffix"] = suffix_domains
+        proxy_rule["domain_suffix"] = suffix_domains
+    rules.append(quic_reject)
+    rules.append(proxy_rule)
+
+singbox_cfg = {
+    "log": {"level": "warn", "timestamp": True},
+    "inbounds": [
+        {
+            "type": "tproxy",
+            "tag": "tproxy-in",
+            "listen": "127.0.0.1",
+            "listen_port": 12345,
+        },
+        {
+            "type": "socks",
+            "tag": "socks-in",
+            "listen": "127.0.0.1",
+            "listen_port": 10808,
+        },
+    ],
+    "outbounds": [
+        {
+            "type": "socks",
+            "tag": "psiphon-out",
+            "server": "127.0.0.1",
+            "server_port": 8086,
+            "version": "5",
+        },
+        {
+            "type": "direct",
+            "tag": "direct",
+        },
+    ],
+    "route": {
+        "rules": rules,
+        "final": "direct",
+    },
+}
+write_atomic(singbox_conf, singbox_cfg, 0o644)
+
+prev = {}
+try:
+    with open(state_file, "r", encoding="utf-8") as fh:
+        prev = json.load(fh)
+except Exception:
+    prev = {}
+
+prev.update({
+    "installed": True,
+    "enabled": enabled_flag,
+    "country": country,
+    "presets": presets,
+    "custom_domains": custom_domains,
+})
+write_atomic(state_file, prev, 0o600)
+PYEOF
+
+    "${SINGBOX_BIN}" check -c "${SINGBOX_CONF}" || die "Ошибка валидации конфига sing-box (${SINGBOX_CONF})."
+}
+
+write_tproxy_and_units() {
+    mkdir -p "${SINGBOX_DIR}"
+    cat > "${TPROXY_NFT}" <<EOF
+table inet warp_tproxy {}
+delete table inet warp_tproxy
+
+table inet warp_tproxy {
+    chain prerouting {
+        type filter hook prerouting priority mangle; policy accept;
+        iifname != "${IFACE}" return
+        ip daddr { 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4 } return
+        ip6 daddr { ::1/128, fc00::/7, fe80::/10, ff00::/8 } return
+        meta l4proto tcp tcp dport { 80, 443 } meta mark set 1 tproxy ip to 127.0.0.1:12345 accept
+        meta l4proto udp udp dport 443 meta mark set 1 tproxy ip to 127.0.0.1:12345 accept
+    }
+}
+EOF
+    chmod 644 "${TPROXY_NFT}"
+
+    if has_systemd; then
+        cat > "${PSIPHON_SERVICE}" <<EOF
+[Unit]
+Description=GLWARP Psiphon SOCKS5 Proxy for AI Services
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=${PSIPHON_BIN} -config ${PSIPHON_CONF}
+WorkingDirectory=${PSIPHON_DATA_DIR}
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+        cat > "${SINGBOX_SERVICE}" <<EOF
+[Unit]
+Description=GLWARP sing-box TPROXY for AI Services
+After=network-online.target psiphon-proxy.service
+Wants=psiphon-proxy.service
+
+[Service]
+Type=simple
+ExecStartPre=${SINGBOX_BIN} check -c ${SINGBOX_CONF}
+ExecStart=${SINGBOX_BIN} run -c ${SINGBOX_CONF}
+Restart=on-failure
+RestartSec=3
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+        cat > "${TPROXY_SERVICE}" <<EOF
+[Unit]
+Description=GLWARP nftables TPROXY rules for sing-box AI proxy
+After=sing-box.service
+Requires=sing-box.service
+PartOf=sing-box.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'ip rule del fwmark 1 table 100 2>/dev/null || true; ip rule add fwmark 1 table 100; ip route replace local 0.0.0.0/0 dev lo table 100; nft -f ${TPROXY_NFT}'
+ExecStop=/bin/sh -c 'nft delete table inet warp_tproxy 2>/dev/null || true; ip rule del fwmark 1 table 100 2>/dev/null || true; ip route flush table 100 2>/dev/null || true'
+
+[Install]
+WantedBy=multi-user.target
+EOF
+        chmod 644 "${PSIPHON_SERVICE}" "${SINGBOX_SERVICE}" "${TPROXY_SERVICE}"
+        systemctl daemon-reload
+    fi
+}
+
+wait_psiphon_exit() {
+    local max_wait="${1:-25}"
+    local elapsed=0
+    local trace=""
+    while (( elapsed < max_wait )); do
+        trace="$(curl -fsS --socks5-hostname 127.0.0.1:8086 --connect-timeout 4 --max-time 6 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null || true)"
+        if [[ -n "${trace}" && "${trace}" == *"ip="* ]]; then
+            local ip loc
+            ip="$(printf '%s\n' "${trace}" | awk -F= '$1=="ip"{print $2; exit}')"
+            loc="$(printf '%s\n' "${trace}" | awk -F= '$1=="loc"{print $2; exit}')"
+            python3 - "${AI_STATE_FILE}" "${ip}" "${loc}" <<'PYEOF'
+import json, os, sys, tempfile
+path, ip, loc = sys.argv[1], sys.argv[2], sys.argv[3]
+data = {}
+try:
+    with open(path, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+except Exception:
+    data = {}
+data["exit_ip"] = ip
+data["exit_country"] = loc
+parent = os.path.dirname(path)
+os.makedirs(parent, exist_ok=True)
+fd, tmp = tempfile.mkstemp(dir=parent, prefix=".state.")
+with os.fdopen(fd, "w", encoding="utf-8") as fh:
+    json.dump(data, fh, indent=2, ensure_ascii=False)
+os.chmod(tmp, 0o600)
+os.replace(tmp, path)
+PYEOF
+            log_info "Psiphon подключён: выходной IP=${ip}, страна=${loc}."
+            return 0
+        fi
+        sleep 2
+        elapsed=$((elapsed + 2))
+    done
+    log_info "Psiphon запускается (туннель ещё устанавливается)."
+    return 0
+}
+
+update_state_enabled() {
+    local flag="$1"
+    python3 - "${AI_STATE_FILE}" "${flag}" <<'PYEOF'
+import json, os, sys, tempfile
+path, flag = sys.argv[1], sys.argv[2] == "1"
+data = {}
+try:
+    with open(path, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+except Exception:
+    data = {}
+data["enabled"] = flag
+parent = os.path.dirname(path)
+os.makedirs(parent, exist_ok=True)
+fd, tmp = tempfile.mkstemp(dir=parent, prefix=".state.")
+with os.fdopen(fd, "w", encoding="utf-8") as fh:
+    json.dump(data, fh, indent=2, ensure_ascii=False)
+os.chmod(tmp, 0o600)
+os.replace(tmp, path)
+PYEOF
+}
+
+CMD="${1:-}"
+shift || true
+
+COUNTRY="NL"
+PRESETS="google_ai"
+CUSTOM_DOMAINS=""
+while (( $# > 0 )); do
+    case "$1" in
+        --country) COUNTRY="${2:-NL}"; shift 2 ;;
+        --presets) PRESETS="${2:-}"; shift 2 ;;
+        --custom-domains) CUSTOM_DOMAINS="${2:-}"; shift 2 ;;
+        *) shift ;;
+    esac
+done
+
+case "${CMD}" in
+    install)
+        install_psiphon_binary
+        install_singbox_binary
+        write_configs_and_state "${COUNTRY}" "${PRESETS}" "${CUSTOM_DOMAINS}" "1"
+        write_tproxy_and_units
+        if has_systemd; then
+            systemctl enable psiphon-proxy.service sing-box.service warp-tproxy.service >/dev/null 2>&1 || true
+            systemctl restart psiphon-proxy.service
+            systemctl restart sing-box.service
+            systemctl restart warp-tproxy.service
+        fi
+        wait_psiphon_exit 24
+        ;;
+    configure)
+        [[ -x "${SINGBOX_BIN}" ]] || die "sing-box не установлен. Сначала выполните установку AI-прокси."
+        local_enabled="0"
+        if has_systemd && systemctl is-active --quiet sing-box.service; then
+            local_enabled="1"
+        fi
+        write_configs_and_state "${COUNTRY}" "${PRESETS}" "${CUSTOM_DOMAINS}" "${local_enabled}"
+        if has_systemd && [[ "${local_enabled}" == "1" ]]; then
+            systemctl restart psiphon-proxy.service
+            systemctl restart sing-box.service
+            systemctl restart warp-tproxy.service
+            wait_psiphon_exit 20
+        fi
+        ;;
+    enable)
+        [[ -x "${PSIPHON_BIN}" && -x "${SINGBOX_BIN}" ]] || die "AI-прокси не установлен."
+        "${SINGBOX_BIN}" check -c "${SINGBOX_CONF}" || die "Ошибка валидации конфига sing-box."
+        update_state_enabled "1"
+        if has_systemd; then
+            systemctl enable psiphon-proxy.service sing-box.service warp-tproxy.service >/dev/null 2>&1 || true
+            systemctl restart psiphon-proxy.service
+            systemctl restart sing-box.service
+            systemctl restart warp-tproxy.service
+        fi
+        wait_psiphon_exit 20
+        ;;
+    disable)
+        update_state_enabled "0"
+        if has_systemd; then
+            systemctl stop warp-tproxy.service >/dev/null 2>&1 || true
+            systemctl stop sing-box.service >/dev/null 2>&1 || true
+            systemctl stop psiphon-proxy.service >/dev/null 2>&1 || true
+            systemctl disable warp-tproxy.service sing-box.service psiphon-proxy.service >/dev/null 2>&1 || true
+        fi
+        nft delete table inet warp_tproxy 2>/dev/null || true
+        ip rule del fwmark 1 table 100 2>/dev/null || true
+        ip route flush table 100 2>/dev/null || true
+        ;;
+    rotate)
+        [[ -x "${PSIPHON_BIN}" ]] || die "Psiphon не установлен."
+        if has_systemd; then
+            systemctl restart psiphon-proxy.service
+        fi
+        wait_psiphon_exit 24
+        ;;
+    *)
+        die "Использование: $0 {install|configure|enable|disable|rotate} [--country CC] [--presets ...] [--custom-domains ...]"
+        ;;
+esac
+AIEOF
+    chmod 755 "${AI_PROXY_SCRIPT}"
+}
+
 install_api_agent() {
     if (( SKIP_API == 1 )); then
         log_info "Установка API-агента пропущена (--skip-api)."
@@ -1559,6 +2157,7 @@ install_api_agent() {
     fi
 
     ensure_api_token
+    install_ai_proxy_helper
     mkdir -p "${LIBEXEC_DIR}"
 
     cat > "${API_SCRIPT}" <<'APIEOF'
@@ -1568,6 +2167,7 @@ Listens strictly on 127.0.0.1:18443 behind nginx HTTPS /api/glwarp/.
 Never logs Authorization headers, API tokens, or private keys.
 """
 import base64
+import concurrent.futures
 import datetime
 import hmac
 import json
@@ -1581,6 +2181,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
+API_VERSION = 2
 CONFIG_DIR = "/etc/amnezia/amneziawg"
 CONF_FILE = os.path.join(CONFIG_DIR, "awg0.conf")
 CLIENTS_DIR = os.path.join(CONFIG_DIR, "clients")
@@ -1588,7 +2189,13 @@ TOKEN_FILE = os.path.join(CONFIG_DIR, "api.token")
 META_FILE = os.path.join(CONFIG_DIR, "server.meta.json")
 TRAFFIC_FILE = os.path.join(CONFIG_DIR, "traffic_state.json")
 MONITOR_FILE = os.path.join(CONFIG_DIR, "monitor_state.json")
+AI_PROXY_FILE = os.path.join(CONFIG_DIR, "ai_proxy.json")
 INSTALL_SCRIPT = "/usr/local/sbin/glwarp-awg31"
+AI_PROXY_SCRIPT = "/usr/local/libexec/glwarp-ai-proxy.sh"
+PSIPHON_BIN = "/usr/local/bin/psiphon-tunnel-core"
+PSIPHON_CONF = "/etc/psiphon/config.json"
+SINGBOX_BIN = "/usr/local/bin/sing-box"
+SINGBOX_CONF = "/etc/sing-box/config.json"
 AWG_BIN = "/usr/bin/awg"
 AWG_QUICK_BIN = "/usr/bin/awg-quick"
 GO_MARKER = os.path.join(CONFIG_DIR, ".glwarp-go-version")
@@ -1600,6 +2207,9 @@ DOMAIN_RE = re.compile(r"^[a-zA-Z0-9]([a-zA-Z0-9.-]{0,251}[a-zA-Z0-9])?$")
 HOP_RE = re.compile(r"^([0-9]{4,5})-([0-9]{4,5})$")
 ALLOWED_AWG_MODES = {"standard", "enhanced", "custom", "awg2", "off"}
 ALLOWED_JUNK_PRESETS = {"standard", "std", "balanced", "bal", "light", "minimal", "min", "none"}
+ALLOWED_AI_COUNTRIES = {"NL", "DE", "GB", "FR", "CH", "SE", "FI", "AT", "US", "CA", "JP", "SG"}
+ALLOWED_AI_PRESETS = {"google_ai", "openai", "claude"}
+RESTRICTED_COUNTRIES = {"RU", "BY", "IR", "KP", "SY", "CU"}
 
 STATE_LOCK = threading.Lock()
 
@@ -1797,6 +2407,195 @@ def extract_between(text, begin_marker, end_marker):
         return ""
 
 
+def build_ai_proxy_status():
+    state = read_json_safe(AI_PROXY_FILE, {})
+    psiphon_cfg = read_json_safe(PSIPHON_CONF, {})
+    installed = bool(
+        (os.path.isfile(PSIPHON_BIN) and os.path.isfile(SINGBOX_BIN))
+        or (os.path.isfile(PSIPHON_CONF) and os.path.isfile(SINGBOX_CONF))
+    )
+    psiphon_active = get_service_active("psiphon-proxy")
+    singbox_active = get_service_active("sing-box")
+    tproxy_active = get_service_active("warp-tproxy")
+    enabled = bool(installed and singbox_active and tproxy_active)
+
+    country = str(state.get("country") or psiphon_cfg.get("EgressRegion") or "NL").strip().upper()
+    if country not in ALLOWED_AI_COUNTRIES:
+        country = "NL"
+
+    raw_presets = state.get("presets")
+    if isinstance(raw_presets, list):
+        presets = [str(p).strip().lower() for p in raw_presets if str(p).strip().lower() in ALLOWED_AI_PRESETS]
+    else:
+        presets = ["google_ai"]
+
+    raw_custom = state.get("custom_domains")
+    if isinstance(raw_custom, list):
+        custom_domains = [str(d).strip().lower() for d in raw_custom if str(d).strip()]
+    else:
+        custom_domains = []
+
+    return {
+        "installed": installed,
+        "enabled": enabled,
+        "country": country,
+        "presets": presets,
+        "custom_domains": custom_domains,
+        "psiphon_status": "active" if psiphon_active else "inactive",
+        "singbox_status": "active" if singbox_active else "inactive",
+        "tproxy_status": "active" if tproxy_active else "inactive",
+        "exit_ip": str(state.get("exit_ip") or ""),
+        "exit_country": str(state.get("exit_country") or ""),
+    }
+
+
+def curl_probe(url, proxy=None, want_body=False, follow=True, timeout=7):
+    cmd = [
+        "curl", "-sS",
+        "--connect-timeout", str(min(5, timeout)),
+        "--max-time", str(timeout),
+        "-A", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36",
+    ]
+    if proxy:
+        cmd += ["--socks5-hostname", proxy]
+    if follow:
+        cmd += ["-L", "--max-redirs", "3"]
+    if want_body:
+        cmd += ["-w", "\n__GLWARP_META__%{http_code} %{url_effective}"]
+    else:
+        cmd += ["-o", "/dev/null", "-w", "%{http_code} %{url_effective}"]
+    cmd.append(url)
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 2, check=False)
+        out = res.stdout or ""
+        if want_body:
+            marker = "\n__GLWARP_META__"
+            if marker in out:
+                body, meta = out.rsplit(marker, 1)
+            else:
+                body, meta = out, ""
+            parts = meta.strip().split(" ", 1)
+            code = int(parts[0]) if parts and parts[0].isdigit() else 0
+            eff_url = parts[1].strip() if len(parts) > 1 else url
+            return code, eff_url, body
+        parts = out.strip().split(" ", 1)
+        code = int(parts[0]) if parts and parts[0].isdigit() else 0
+        eff_url = parts[1].strip() if len(parts) > 1 else url
+        return code, eff_url, ""
+    except Exception:
+        return 0, url, ""
+
+
+def parse_cf_trace(body):
+    ip, loc = "", ""
+    for line in (body or "").splitlines():
+        if line.startswith("ip="):
+            ip = line.split("=", 1)[1].strip()
+        elif line.startswith("loc="):
+            loc = line.split("=", 1)[1].strip().upper()
+    return ip, loc
+
+
+def parse_youtube_country(body):
+    if not body:
+        return ""
+    for pat in (r'"countryCode"\s*:\s*"([A-Z]{2})"', r'"gl"\s*:\s*"([A-Z]{2})"'):
+        m = re.search(pat, body)
+        if m:
+            return m.group(1).upper()
+    return ""
+
+
+def run_ai_proxy_check():
+    psiphon_active = get_service_active("psiphon-proxy")
+    proxy_addr = "127.0.0.1:8086"
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+        f_cf = ex.submit(curl_probe, "https://www.cloudflare.com/cdn-cgi/trace", None, True, False, 6)
+        f_yt = ex.submit(curl_probe, "https://www.youtube.com/", None, True, True, 7)
+        f_gg = ex.submit(curl_probe, "https://www.google.com/search?q=test", None, False, True, 7)
+        f_gem = ex.submit(curl_probe, "https://gemini.google.com/", None, False, True, 7)
+        f_gpt = ex.submit(curl_probe, "https://chatgpt.com/", None, False, False, 6)
+        f_cld = ex.submit(curl_probe, "https://claude.ai/", None, False, False, 6)
+
+        f_p_cf = ex.submit(curl_probe, "https://www.cloudflare.com/cdn-cgi/trace", proxy_addr, True, False, 8) if psiphon_active else None
+        f_p_gg = ex.submit(curl_probe, "https://www.google.com/search?q=test", proxy_addr, False, True, 8) if psiphon_active else None
+        f_p_yt = ex.submit(curl_probe, "https://www.youtube.com/", proxy_addr, True, True, 8) if psiphon_active else None
+
+        _, _, cf_body = f_cf.result()
+        direct_ip, cf_loc = parse_cf_trace(cf_body)
+
+        _, _, yt_body = f_yt.result()
+        yt_country = parse_youtube_country(yt_body)
+
+        gg_code, gg_url, _ = f_gg.result()
+        gg_sorry = "/sorry/" in gg_url.lower()
+
+        gem_code, gem_url, _ = f_gem.result()
+        gem_sorry = "/sorry/" in gem_url.lower() or "unsupported" in gem_url.lower()
+        gem_ok = (gem_code in (200, 301, 302, 307, 308)) and not gem_sorry
+
+        gpt_code, _, _ = f_gpt.result()
+        gpt_ok = gpt_code in (200, 301, 302, 307, 308)
+
+        cld_code, _, _ = f_cld.result()
+        cld_ok = cld_code in (200, 301, 302, 307, 308)
+
+        google_country = yt_country or cf_loc
+        needs_ai_proxy = bool(
+            (google_country in RESTRICTED_COUNTRIES)
+            or (not gem_ok)
+            or (gg_code == 429)
+            or gg_sorry
+        )
+
+        direct_out = {
+            "ip": direct_ip,
+            "google_country": google_country,
+            "youtube_country": yt_country,
+            "google_status": 429 if gg_sorry and gg_code == 200 else gg_code,
+            "google_sorry": gg_sorry,
+            "gemini_status": gem_code,
+            "gemini_ok": gem_ok,
+            "chatgpt_status": gpt_code,
+            "chatgpt_ok": gpt_ok,
+            "claude_status": cld_code,
+            "claude_ok": cld_ok,
+        }
+
+        psiphon_out = None
+        if psiphon_active and f_p_cf and f_p_gg and f_p_yt:
+            _, _, p_cf_body = f_p_cf.result()
+            p_ip, p_loc = parse_cf_trace(p_cf_body)
+            p_gg_code, p_gg_url, _ = f_p_gg.result()
+            p_gg_sorry = "/sorry/" in p_gg_url.lower()
+            _, _, p_yt_body = f_p_yt.result()
+            p_yt_country = parse_youtube_country(p_yt_body)
+
+            psiphon_out = {
+                "active": True,
+                "exit_ip": p_ip,
+                "exit_country": p_loc,
+                "google_status": 429 if p_gg_sorry and p_gg_code == 200 else p_gg_code,
+                "google_sorry": p_gg_sorry,
+                "youtube_country": p_yt_country,
+                "ok": bool(p_ip) and (p_gg_code in (200, 301, 302)) and not p_gg_sorry,
+            }
+            if p_ip:
+                with STATE_LOCK:
+                    st = read_json_safe(AI_PROXY_FILE, {})
+                    st["exit_ip"] = p_ip
+                    st["exit_country"] = p_loc
+                    write_json_atomic(AI_PROXY_FILE, st, 0o600)
+
+    return {
+        "needs_ai_proxy": needs_ai_proxy,
+        "direct": direct_out,
+        "psiphon": psiphon_out,
+        "ai_proxy": build_ai_proxy_status(),
+    }
+
+
 def build_status_payload():
     iface_conf, conf_peers = parse_conf_file(CONF_FILE)
     dump_peers = get_awg_dump()
@@ -1852,6 +2651,7 @@ def build_status_payload():
     listen_port = to_int(meta.get("listen_port") or iface_conf.get("listenport"), 443)
     awg_version = read_text_safe(GO_MARKER).strip() or "AWG 3.1"
     return {
+        "api_version": API_VERSION,
         "server": {
             "external_ip": str(monitor.get("external_ip") or meta.get("endpoint") or ""),
             "listen_port": listen_port,
@@ -1882,6 +2682,7 @@ def build_status_payload():
             "mtu": to_int(iface_conf.get("mtu"), 1280),
             "random_trailers": str(iface_conf.get("randomtrailers", "0")) == "1",
         },
+        "ai_proxy": build_ai_proxy_status(),
     }
 
 
@@ -2009,6 +2810,21 @@ class GlwarpApiHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/glwarp/rotate-port":
             self.handle_rotate_port(body)
+            return
+        if path == "/api/glwarp/ai-proxy/check":
+            self.send_json(200, run_ai_proxy_check())
+            return
+        if path == "/api/glwarp/ai-proxy/install":
+            self.handle_ai_proxy_install(body)
+            return
+        if path == "/api/glwarp/ai-proxy/toggle":
+            self.handle_ai_proxy_toggle(body)
+            return
+        if path == "/api/glwarp/ai-proxy/config":
+            self.handle_ai_proxy_config(body)
+            return
+        if path == "/api/glwarp/ai-proxy/rotate":
+            self.handle_ai_proxy_rotate()
             return
         self.send_json(404, {"error": "Not found"})
 
@@ -2176,6 +2992,135 @@ class GlwarpApiHandler(BaseHTTPRequestHandler):
             "listen_port": int(meta.get("listen_port", 443)),
             "hopping_range": str(meta.get("hopping_range", "") or ""),
             "message": "Порт/диапазон обновлён без разрыва активных сессий",
+        })
+
+    def _parse_ai_proxy_params(self, body):
+        cur = build_ai_proxy_status()
+        country = str(body.get("country") or cur["country"] or "NL").strip().upper()
+        if country not in ALLOWED_AI_COUNTRIES:
+            return None, None, None, f"Некорректная страна: {country}"
+
+        raw_presets = body.get("presets")
+        if raw_presets is None:
+            presets = cur["presets"]
+        elif isinstance(raw_presets, list):
+            presets = []
+            for p in raw_presets:
+                sp = str(p).strip().lower()
+                if sp not in ALLOWED_AI_PRESETS:
+                    return None, None, None, f"Неизвестный пресет: {sp}"
+                if sp not in presets:
+                    presets.append(sp)
+        else:
+            return None, None, None, "Некорректный формат presets"
+
+        raw_custom = body.get("custom_domains")
+        if raw_custom is None:
+            custom_domains = cur["custom_domains"]
+        elif isinstance(raw_custom, list):
+            custom_domains = []
+            for d in raw_custom:
+                sd = str(d).strip().lower().lstrip(".")
+                if not sd:
+                    continue
+                if ".." in sd or not DOMAIN_RE.match(sd):
+                    return None, None, None, f"Некорректный домен: {sd}"
+                if sd not in custom_domains:
+                    custom_domains.append(sd)
+        else:
+            return None, None, None, "Некорректный формат custom_domains"
+
+        return country, presets, custom_domains, None
+
+    def handle_ai_proxy_install(self, body):
+        if not os.path.isfile(AI_PROXY_SCRIPT):
+            self.send_json(500, {"error": "AI-proxy helper script unavailable"})
+            return
+        country, presets, custom_domains, err = self._parse_ai_proxy_params(body)
+        if err:
+            self.send_json(400, {"error": err})
+            return
+        cmd = [
+            "bash", AI_PROXY_SCRIPT, "install",
+            "--country", country,
+            "--presets", ",".join(presets),
+            "--custom-domains", ",".join(custom_domains),
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=170, check=False)
+        if res.returncode != 0:
+            err_lines = (res.stderr or "").strip().splitlines()
+            msg = err_lines[-1] if err_lines else "Не удалось установить AI-прокси"
+            self.send_json(500, {"error": msg})
+            return
+        self.send_json(200, {
+            "ai_proxy": build_ai_proxy_status(),
+            "message": "AI-прокси установлен и запущен",
+        })
+
+    def handle_ai_proxy_toggle(self, body):
+        if not os.path.isfile(AI_PROXY_SCRIPT):
+            self.send_json(500, {"error": "AI-proxy helper script unavailable"})
+            return
+        enabled = bool(body.get("enabled"))
+        subcmd = "enable" if enabled else "disable"
+        res = subprocess.run(
+            ["bash", AI_PROXY_SCRIPT, subcmd],
+            capture_output=True, text=True, timeout=45, check=False
+        )
+        if res.returncode != 0:
+            err_lines = (res.stderr or "").strip().splitlines()
+            msg = err_lines[-1] if err_lines else "Не удалось переключить AI-прокси"
+            self.send_json(400, {"error": msg})
+            return
+        self.send_json(200, {
+            "ai_proxy": build_ai_proxy_status(),
+            "message": "AI-прокси включён" if enabled else "AI-прокси выключен",
+        })
+
+    def handle_ai_proxy_config(self, body):
+        if not os.path.isfile(AI_PROXY_SCRIPT):
+            self.send_json(500, {"error": "AI-proxy helper script unavailable"})
+            return
+        country, presets, custom_domains, err = self._parse_ai_proxy_params(body)
+        if err:
+            self.send_json(400, {"error": err})
+            return
+        cmd = [
+            "bash", AI_PROXY_SCRIPT, "configure",
+            "--country", country,
+            "--presets", ",".join(presets),
+            "--custom-domains", ",".join(custom_domains),
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
+        if res.returncode != 0:
+            err_lines = (res.stderr or "").strip().splitlines()
+            msg = err_lines[-1] if err_lines else "Не удалось обновить настройки AI-прокси"
+            self.send_json(400, {"error": msg})
+            return
+        self.send_json(200, {
+            "ai_proxy": build_ai_proxy_status(),
+            "message": "Настройки AI-прокси обновлены",
+        })
+
+    def handle_ai_proxy_rotate(self):
+        if not os.path.isfile(AI_PROXY_SCRIPT):
+            self.send_json(500, {"error": "AI-proxy helper script unavailable"})
+            return
+        res = subprocess.run(
+            ["bash", AI_PROXY_SCRIPT, "rotate"],
+            capture_output=True, text=True, timeout=45, check=False
+        )
+        if res.returncode != 0:
+            err_lines = (res.stderr or "").strip().splitlines()
+            msg = err_lines[-1] if err_lines else "Не удалось сменить выходной IP Psiphon"
+            self.send_json(400, {"error": msg})
+            return
+        status = build_ai_proxy_status()
+        self.send_json(200, {
+            "exit_ip": status["exit_ip"],
+            "exit_country": status["exit_country"],
+            "ai_proxy": status,
+            "message": "Выходной IP Psiphon обновлён",
         })
 
 
@@ -3440,12 +4385,43 @@ start_awg_service() {
     fi
 }
 
+update_api_only_mode() {
+    step "[GLWARP-STEP 1/3] Проверка системы и сохранение скрипта управления..."
+    check_os_and_arch
+    [[ -f "${CONF_FILE}" ]] || die "Конфиг сервера ${CONF_FILE} не найден. Сначала выполните полную установку сервера."
+    command -v python3 >/dev/null 2>&1 || install_dependencies
+    install_self_copy
+
+    step "[GLWARP-STEP 2/3] Обновление glwarp-api и модуля AI-прокси..."
+    install_api_agent
+
+    step "[GLWARP-STEP 3/3] Проверка таймаута nginx и перезапуск API..."
+    if [[ -f "${NGINX_SITE_AVAIL}" ]] && grep -q 'proxy_read_timeout 20s;' "${NGINX_SITE_AVAIL}"; then
+        sed -i 's/proxy_read_timeout 20s;/proxy_read_timeout 180s;/g' "${NGINX_SITE_AVAIL}"
+        if command -v nginx >/dev/null 2>&1 && nginx -t >/dev/null 2>&1; then
+            if has_systemd; then
+                systemctl reload nginx >/dev/null 2>&1 || true
+            else
+                nginx -s reload >/dev/null 2>&1 || true
+            fi
+            log_info "Таймаут nginx proxy_read_timeout обновлён до 180s (TLS-сертификат не изменён)."
+        fi
+    fi
+    log_info "Обновление glwarp-api завершено без изменения awg0, пиров, токена и TLS-сертификата."
+}
+
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 main() {
     parse_args "$@"
     check_root
+
+    # Fast path: idempotent API-only update without touching awg0/peers/TLS/token
+    if (( UPDATE_API_ONLY == 1 )); then
+        update_api_only_mode
+        exit 0
+    fi
 
     # Fast path: live client removal
     if [[ -n "${REMOVE_CLIENT_TARGET}" ]]; then
@@ -3536,6 +4512,12 @@ main() {
 
     step "[GLWARP-STEP 6/7] Запуск сервиса awg-quick@awg0..."
     start_awg_service
+    if (( ENABLE_AI_PROXY == 1 )) && [[ -x "${AI_PROXY_SCRIPT}" ]]; then
+        log_info "Установка и запуск AI-прокси (Psiphon ${AI_PROXY_COUNTRY} + sing-box TPROXY)..."
+        if ! bash "${AI_PROXY_SCRIPT}" install --country "${AI_PROXY_COUNTRY}" --presets "google_ai"; then
+            log_warn "Не удалось автоматически установить AI-прокси; его можно включить позже из приложения."
+        fi
+    fi
     backup_awg_config
 
     step "[GLWARP-STEP 7/7] Формирование клиентского конфига и данных API..."

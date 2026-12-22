@@ -176,6 +176,50 @@ class SelfHostedServerModelsTest {
     }
 
     @Test
+    fun `ServerStatusSnapshot toJson and fromJson round-trip preserves apiVersion and aiProxy`() {
+        val original = ServerStatusSnapshot(
+            fetchedAtMillis = 1_700_000_555_000L,
+            apiVersion = 2,
+            server = ServerInfo(externalIp = "203.0.113.10"),
+            aiProxy = AiProxyStatus(
+                installed = true,
+                enabled = true,
+                country = "NL",
+                presets = listOf("google_ai", "claude"),
+                customDomains = listOf("poe.com"),
+                psiphonStatus = "active",
+                singboxStatus = "active",
+                tproxyStatus = "active",
+                exitIp = "185.100.87.5",
+                exitCountry = "NL"
+            )
+        )
+        assertTrue(original.supportsAiProxy)
+        val restored = ServerStatusSnapshot.fromJson(original.toJson())
+        assertEquals(original, restored)
+        assertEquals("NL", DEFAULT_AI_PROXY_COUNTRY)
+        assertTrue(AI_PROXY_COUNTRIES.first().isEurope)
+    }
+
+    @Test
+    fun `ServerApiUpdateRequest toString redacts SSH secrets`() {
+        val req = ServerApiUpdateRequest(
+            host = "203.0.113.10",
+            sshPort = 22,
+            username = "root",
+            authMethod = VpsAuthMethod.PASSWORD,
+            password = "super_secret_ssh_pw",
+            privateKeyPem = "-----BEGIN OPENSSH PRIVATE KEY-----",
+            privateKeyPassphrase = "key_passphrase_123"
+        )
+        val str = req.toString()
+        assertFalse(str.contains("super_secret_ssh_pw"))
+        assertFalse(str.contains("OPENSSH PRIVATE KEY"))
+        assertFalse(str.contains("key_passphrase_123"))
+        assertTrue(str.contains("password=<redacted>"))
+    }
+
+    @Test
     fun `SelfHostedServerConfig toString redacts apiToken`() {
         val secretToken = "glwarp_super_secret_token_987654"
         val config = SelfHostedServerConfig(

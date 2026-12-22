@@ -43,7 +43,9 @@ data class VpsDeployRequest(
     val udpPort: Int? = 443,
     val maskOption: VpsMaskOption = VpsMaskOption.QUIC,
     val customSniDomain: String = "",
-    val profileName: String = ""
+    val profileName: String = "",
+    val enableAiProxy: Boolean = false,
+    val aiProxyCountry: String = DEFAULT_AI_PROXY_COUNTRY
 ) {
     override fun toString(): String =
         "VpsDeployRequest(" +
@@ -57,7 +59,9 @@ data class VpsDeployRequest(
             "udpPort=$udpPort, " +
             "maskOption=$maskOption, " +
             "customSniDomain='$customSniDomain', " +
-            "profileName='$profileName'" +
+            "profileName='$profileName', " +
+            "enableAiProxy=$enableAiProxy, " +
+            "aiProxyCountry='$aiProxyCountry'" +
             ")"
 }
 

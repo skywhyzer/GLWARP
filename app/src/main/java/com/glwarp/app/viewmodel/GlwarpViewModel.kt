@@ -59,9 +59,13 @@ import com.glwarp.app.model.ProtonDefaults
 import com.glwarp.app.model.ProtonServer
 import com.glwarp.app.model.ProtonStoredCredentials
 import com.glwarp.app.model.SavedNetworkRecipe
+import com.glwarp.app.model.DEFAULT_AI_PROXY_COUNTRY
 import com.glwarp.app.model.SelfHostedServerConfig
 import com.glwarp.app.model.SelfHostedServerStore
 import com.glwarp.app.model.SelfHostedServerUiState
+import com.glwarp.app.model.ServerApiUpdatePhase
+import com.glwarp.app.model.ServerApiUpdateRequest
+import com.glwarp.app.model.ServerApiUpdateUiState
 import com.glwarp.app.model.ServerCreateClientRequest
 import com.glwarp.app.model.ServerCreatedClientResult
 import com.glwarp.app.model.ServerOption
@@ -317,6 +321,10 @@ class GlwarpViewModel(
     private var vpsDeployJob: Job? = null
     private var selfHostedRefreshJob: Job? = null
     private var selfHostedMutationJob: Job? = null
+    private var aiProxyCheckJob: Job? = null
+    private var aiProxyMutationJob: Job? = null
+    private var serverApiUpdateJob: Job? = null
+    private var autoCheckedAiProxyApiUrl: String? = null
     private var lastSelfHostedRefreshAttemptMillis: Long = 0L
 
     init {
@@ -2879,7 +2887,8 @@ class GlwarpViewModel(
         isLoading: Boolean = false,
         isMutating: Boolean = false,
         errorMessage: String? = null,
-        lastCreatedClient: ServerCreatedClientResult? = null
+        lastCreatedClient: ServerCreatedClientResult? = null,
+        previous: SelfHostedServerUiState? = null
     ): SelfHostedServerUiState = SelfHostedServerUiState(
         isConfigured = cfg.isConfigured,
         apiBaseUrl = cfg.apiBaseUrl,
@@ -2890,7 +2899,12 @@ class GlwarpViewModel(
         isLoading = isLoading,
         isMutating = isMutating,
         errorMessage = errorMessage,
-        lastCreatedClient = lastCreatedClient
+        lastCreatedClient = lastCreatedClient,
+        aiProxyCheck = previous?.aiProxyCheck,
+        isCheckingAiProxy = previous?.isCheckingAiProxy ?: false,
+        isAiProxyMutating = previous?.isAiProxyMutating ?: false,
+        aiProxyErrorMessage = previous?.aiProxyErrorMessage,
+        apiUpdateState = previous?.apiUpdateState ?: ServerApiUpdateUiState()
     )
 
     fun onRefreshSelfHostedStatus(force: Boolean = false) {
@@ -2939,7 +2953,8 @@ class GlwarpViewModel(
                 isLoading = true,
                 isMutating = state.isMutating,
                 errorMessage = state.errorMessage,
-                lastCreatedClient = state.lastCreatedClient
+                lastCreatedClient = state.lastCreatedClient,
+                previous = state
             )
         }
 
@@ -2956,8 +2971,16 @@ class GlwarpViewModel(
                                 isLoading = false,
                                 isMutating = state.isMutating,
                                 errorMessage = null,
-                                lastCreatedClient = state.lastCreatedClient
+                                lastCreatedClient = state.lastCreatedClient,
+                                previous = state
                             )
+                        }
+                        if (snapshot.supportsAiProxy &&
+                            latestCfg.apiBaseUrl.isNotBlank() &&
+                            autoCheckedAiProxyApiUrl != latestCfg.apiBaseUrl
+                        ) {
+                            autoCheckedAiProxyApiUrl = latestCfg.apiBaseUrl
+                            onCheckServerAiProxy(silent = true)
                         }
                     }
                     .onFailure { err ->
@@ -2970,7 +2993,8 @@ class GlwarpViewModel(
                                 isLoading = false,
                                 isMutating = state.isMutating,
                                 errorMessage = err.message ?: "Не удалось получить статус сервера.",
-                                lastCreatedClient = state.lastCreatedClient
+                                lastCreatedClient = state.lastCreatedClient,
+                                previous = state
                             )
                         }
                     }
@@ -3018,6 +3042,7 @@ class GlwarpViewModel(
             )
         }
         val savedCfg = selfHostedServerStore.currentConfig()
+        autoCheckedAiProxyApiUrl = null
         _selfHostedServerState.update { state ->
             buildSelfHostedUiState(
                 cfg = savedCfg,
@@ -3037,6 +3062,13 @@ class GlwarpViewModel(
         selfHostedRefreshJob = null
         selfHostedMutationJob?.cancel()
         selfHostedMutationJob = null
+        aiProxyCheckJob?.cancel()
+        aiProxyCheckJob = null
+        aiProxyMutationJob?.cancel()
+        aiProxyMutationJob = null
+        serverApiUpdateJob?.cancel()
+        serverApiUpdateJob = null
+        autoCheckedAiProxyApiUrl = null
         lastSelfHostedRefreshAttemptMillis = 0L
         selfHostedServerStore.updateConfig { SelfHostedServerConfig() }
         selfHostedServerStore.saveCachedStatus(null)
@@ -3204,6 +3236,339 @@ class GlwarpViewModel(
         }
     }
 
+    fun onCheckServerAiProxy(silent: Boolean = false) {
+        val cfg = selfHostedServerStore.currentConfig()
+        if (!cfg.isConfigured) {
+            if (!silent) notifyMessage("Сначала настройте API своего сервера.", isError = true)
+            return
+        }
+        if (aiProxyCheckJob?.isActive == true) return
+        _selfHostedServerState.update {
+            it.copy(isCheckingAiProxy = true, aiProxyErrorMessage = null)
+        }
+        aiProxyCheckJob = viewModelScope.launch {
+            try {
+                serverApiClient.checkAiProxy(cfg, nowMillis = System.currentTimeMillis())
+                    .onSuccess { checkResult ->
+                        _selfHostedServerState.update { state ->
+                            val updatedSnapshot = if (checkResult.aiProxy != null && state.status != null) {
+                                state.status.copy(aiProxy = checkResult.aiProxy)
+                            } else {
+                                state.status
+                            }
+                            if (updatedSnapshot != null) {
+                                selfHostedServerStore.saveCachedStatus(updatedSnapshot)
+                            }
+                            state.copy(
+                                status = updatedSnapshot,
+                                aiProxyCheck = checkResult,
+                                isCheckingAiProxy = false,
+                                aiProxyErrorMessage = null
+                            )
+                        }
+                        if (!silent) {
+                            val country = checkResult.direct.googleCountry.ifBlank { "не определено" }
+                            val msg = if (checkResult.needsAiProxy) {
+                                "Google видит сервер как $country — рекомендуется AI-прокси"
+                            } else {
+                                "Сервер ($country) имеет прямой доступ к ИИ"
+                            }
+                            notifyMessage(msg)
+                        }
+                    }
+                    .onFailure { err ->
+                        if (err is CancellationException) throw err
+                        val msg = err.message ?: "Не удалось проверить доступность ИИ на сервере."
+                        _selfHostedServerState.update {
+                            it.copy(isCheckingAiProxy = false, aiProxyErrorMessage = msg)
+                        }
+                        if (!silent) notifyMessage(msg, isError = true)
+                    }
+            } catch (e: CancellationException) {
+                throw e
+            } finally {
+                aiProxyCheckJob = null
+            }
+        }
+    }
+
+    fun onInstallServerAiProxy(
+        country: String = DEFAULT_AI_PROXY_COUNTRY,
+        presets: List<String> = listOf("google_ai"),
+        customDomains: List<String> = emptyList()
+    ) {
+        val cfg = selfHostedServerStore.currentConfig()
+        if (!cfg.isConfigured) {
+            notifyMessage("Сначала настройте API своего сервера.", isError = true)
+            return
+        }
+        if (aiProxyMutationJob?.isActive == true) return
+        _selfHostedServerState.update {
+            it.copy(isAiProxyMutating = true, aiProxyErrorMessage = null)
+        }
+        aiProxyMutationJob = viewModelScope.launch {
+            try {
+                serverApiClient.installAiProxy(cfg, country, presets, customDomains)
+                    .onSuccess { aiStatus ->
+                        _selfHostedServerState.update { state ->
+                            val updatedSnapshot = state.status?.copy(aiProxy = aiStatus)
+                            if (updatedSnapshot != null) {
+                                selfHostedServerStore.saveCachedStatus(updatedSnapshot)
+                            }
+                            state.copy(
+                                status = updatedSnapshot,
+                                isAiProxyMutating = false,
+                                aiProxyErrorMessage = null
+                            )
+                        }
+                        notifyMessage("AI-прокси (${aiStatus.country}) установлен и включён")
+                        onCheckServerAiProxy(silent = true)
+                    }
+                    .onFailure { err ->
+                        if (err is CancellationException) throw err
+                        val msg = err.message ?: "Не удалось установить AI-прокси."
+                        _selfHostedServerState.update {
+                            it.copy(isAiProxyMutating = false, aiProxyErrorMessage = msg)
+                        }
+                        notifyMessage(msg, isError = true)
+                    }
+            } catch (e: CancellationException) {
+                throw e
+            } finally {
+                aiProxyMutationJob = null
+            }
+        }
+    }
+
+    fun onToggleServerAiProxy(enabled: Boolean) {
+        val cfg = selfHostedServerStore.currentConfig()
+        if (!cfg.isConfigured) {
+            notifyMessage("Сначала настройте API своего сервера.", isError = true)
+            return
+        }
+        if (aiProxyMutationJob?.isActive == true) return
+        _selfHostedServerState.update {
+            it.copy(isAiProxyMutating = true, aiProxyErrorMessage = null)
+        }
+        aiProxyMutationJob = viewModelScope.launch {
+            try {
+                serverApiClient.toggleAiProxy(cfg, enabled)
+                    .onSuccess { aiStatus ->
+                        _selfHostedServerState.update { state ->
+                            val updatedSnapshot = state.status?.copy(aiProxy = aiStatus)
+                            if (updatedSnapshot != null) {
+                                selfHostedServerStore.saveCachedStatus(updatedSnapshot)
+                            }
+                            state.copy(
+                                status = updatedSnapshot,
+                                isAiProxyMutating = false,
+                                aiProxyErrorMessage = null
+                            )
+                        }
+                        notifyMessage(if (enabled) "AI-прокси включён" else "AI-прокси выключен")
+                    }
+                    .onFailure { err ->
+                        if (err is CancellationException) throw err
+                        val msg = err.message ?: "Не удалось переключить AI-прокси."
+                        _selfHostedServerState.update {
+                            it.copy(isAiProxyMutating = false, aiProxyErrorMessage = msg)
+                        }
+                        notifyMessage(msg, isError = true)
+                    }
+            } catch (e: CancellationException) {
+                throw e
+            } finally {
+                aiProxyMutationJob = null
+            }
+        }
+    }
+
+    fun onUpdateServerAiProxyConfig(
+        country: String,
+        presets: List<String>,
+        customDomains: List<String>
+    ) {
+        val cfg = selfHostedServerStore.currentConfig()
+        if (!cfg.isConfigured) {
+            notifyMessage("Сначала настройте API своего сервера.", isError = true)
+            return
+        }
+        if (aiProxyMutationJob?.isActive == true) return
+        _selfHostedServerState.update {
+            it.copy(isAiProxyMutating = true, aiProxyErrorMessage = null)
+        }
+        aiProxyMutationJob = viewModelScope.launch {
+            try {
+                serverApiClient.updateAiProxyConfig(cfg, country, presets, customDomains)
+                    .onSuccess { aiStatus ->
+                        _selfHostedServerState.update { state ->
+                            val updatedSnapshot = state.status?.copy(aiProxy = aiStatus)
+                            if (updatedSnapshot != null) {
+                                selfHostedServerStore.saveCachedStatus(updatedSnapshot)
+                            }
+                            state.copy(
+                                status = updatedSnapshot,
+                                isAiProxyMutating = false,
+                                aiProxyErrorMessage = null
+                            )
+                        }
+                        notifyMessage("Настройки AI-прокси применены (${aiStatus.country})")
+                    }
+                    .onFailure { err ->
+                        if (err is CancellationException) throw err
+                        val msg = err.message ?: "Не удалось сохранить настройки AI-прокси."
+                        _selfHostedServerState.update {
+                            it.copy(isAiProxyMutating = false, aiProxyErrorMessage = msg)
+                        }
+                        notifyMessage(msg, isError = true)
+                    }
+            } catch (e: CancellationException) {
+                throw e
+            } finally {
+                aiProxyMutationJob = null
+            }
+        }
+    }
+
+    fun onRotateServerAiProxyIp() {
+        val cfg = selfHostedServerStore.currentConfig()
+        if (!cfg.isConfigured) {
+            notifyMessage("Сначала настройте API своего сервера.", isError = true)
+            return
+        }
+        if (aiProxyMutationJob?.isActive == true) return
+        _selfHostedServerState.update {
+            it.copy(isAiProxyMutating = true, aiProxyErrorMessage = null)
+        }
+        aiProxyMutationJob = viewModelScope.launch {
+            try {
+                serverApiClient.rotateAiProxyIp(cfg)
+                    .onSuccess { aiStatus ->
+                        _selfHostedServerState.update { state ->
+                            val updatedSnapshot = state.status?.copy(aiProxy = aiStatus)
+                            if (updatedSnapshot != null) {
+                                selfHostedServerStore.saveCachedStatus(updatedSnapshot)
+                            }
+                            state.copy(
+                                status = updatedSnapshot,
+                                isAiProxyMutating = false,
+                                aiProxyErrorMessage = null
+                            )
+                        }
+                        val detail = if (aiStatus.exitIp.isNotBlank()) {
+                            "Новый выход Psiphon: ${aiStatus.exitIp} (${aiStatus.exitCountry.ifBlank { aiStatus.country }})"
+                        } else {
+                            "Psiphon перезапущен для смены IP"
+                        }
+                        notifyMessage(detail)
+                    }
+                    .onFailure { err ->
+                        if (err is CancellationException) throw err
+                        val msg = err.message ?: "Не удалось сменить выходной IP Psiphon."
+                        _selfHostedServerState.update {
+                            it.copy(isAiProxyMutating = false, aiProxyErrorMessage = msg)
+                        }
+                        notifyMessage(msg, isError = true)
+                    }
+            } catch (e: CancellationException) {
+                throw e
+            } finally {
+                aiProxyMutationJob = null
+            }
+        }
+    }
+
+    fun onStartServerApiUpdate(request: ServerApiUpdateRequest) {
+        if (serverApiUpdateJob?.isActive == true) return
+        _selfHostedServerState.update {
+            it.copy(
+                apiUpdateState = ServerApiUpdateUiState(
+                    phase = ServerApiUpdatePhase.RUNNING,
+                    statusText = "Подключение по SSH…",
+                    logs = emptyList(),
+                    errorMessage = null
+                )
+            )
+        }
+        serverApiUpdateJob = viewModelScope.launch {
+            try {
+                vpsDeployEngine.updateApiOnly(
+                    request = request,
+                    onStatus = { statusText ->
+                        _selfHostedServerState.update { state ->
+                            state.copy(
+                                apiUpdateState = state.apiUpdateState.copy(statusText = statusText)
+                            )
+                        }
+                    },
+                    onLog = { line ->
+                        val clean = line.trimEnd('\r', '\n')
+                        if (clean.isNotEmpty()) {
+                            _selfHostedServerState.update { state ->
+                                val prevLogs = state.apiUpdateState.logs
+                                val nextLogs = if (prevLogs.size >= 150) {
+                                    prevLogs.drop(prevLogs.size - 149) + clean
+                                } else {
+                                    prevLogs + clean
+                                }
+                                state.copy(
+                                    apiUpdateState = state.apiUpdateState.copy(logs = nextLogs)
+                                )
+                            }
+                        }
+                    }
+                )
+                    .onSuccess {
+                        autoCheckedAiProxyApiUrl = null
+                        _selfHostedServerState.update { state ->
+                            state.copy(
+                                apiUpdateState = state.apiUpdateState.copy(
+                                    phase = ServerApiUpdatePhase.SUCCESS,
+                                    statusText = "API сервера успешно обновлён!",
+                                    errorMessage = null
+                                )
+                            )
+                        }
+                        notifyMessage("API сервера обновлён без сброса VPN")
+                        onRefreshSelfHostedStatus(force = true)
+                    }
+                    .onFailure { err ->
+                        if (err is CancellationException) throw err
+                        val msg = err.message ?: "Не удалось обновить API сервера."
+                        _selfHostedServerState.update { state ->
+                            state.copy(
+                                apiUpdateState = state.apiUpdateState.copy(
+                                    phase = ServerApiUpdatePhase.ERROR,
+                                    statusText = msg,
+                                    errorMessage = msg
+                                )
+                            )
+                        }
+                        notifyMessage(msg, isError = true)
+                    }
+            } catch (e: CancellationException) {
+                throw e
+            } finally {
+                serverApiUpdateJob = null
+            }
+        }
+    }
+
+    fun onCancelServerApiUpdate() {
+        serverApiUpdateJob?.cancel()
+        serverApiUpdateJob = null
+        _selfHostedServerState.update {
+            it.copy(apiUpdateState = ServerApiUpdateUiState())
+        }
+    }
+
+    fun onResetServerApiUpdate() {
+        if (serverApiUpdateJob?.isActive == true) return
+        _selfHostedServerState.update {
+            it.copy(apiUpdateState = ServerApiUpdateUiState())
+        }
+    }
+
     fun onStartVpsDeploy(request: VpsDeployRequest) {
         if (vpsDeployJob?.isActive == true || vpsDeployEngine.state.value.isRunning) return
         vpsDeployJob = viewModelScope.launch {
@@ -3217,6 +3582,7 @@ class GlwarpViewModel(
                             )
                         }
                         val savedCfg = selfHostedServerStore.currentConfig()
+                        autoCheckedAiProxyApiUrl = null
                         _selfHostedServerState.update { current ->
                             buildSelfHostedUiState(
                                 cfg = savedCfg,
@@ -3283,6 +3649,9 @@ class GlwarpViewModel(
         vpsDeployJob?.cancel()
         selfHostedRefreshJob?.cancel()
         selfHostedMutationJob?.cancel()
+        aiProxyCheckJob?.cancel()
+        aiProxyMutationJob?.cancel()
+        serverApiUpdateJob?.cancel()
         super.onCleared()
     }
 

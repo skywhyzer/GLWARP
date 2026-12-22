@@ -1,9 +1,11 @@
 package com.glwarp.app.core
 
 import android.content.Context
+import com.glwarp.app.model.DEFAULT_AI_PROXY_COUNTRY
 import com.glwarp.app.model.GeneratedConfig
 import com.glwarp.app.model.GeneratorTarget
 import com.glwarp.app.model.SelfHostedServerConfig
+import com.glwarp.app.model.ServerApiUpdateRequest
 import com.glwarp.app.model.VpnProvider
 import com.glwarp.app.model.VpsAuthMethod
 import com.glwarp.app.model.VpsDeployPhase
@@ -42,10 +44,14 @@ import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 
 class VpsDeployEngine(
-    private val installScriptUrl: String = DEFAULT_INSTALL_SCRIPT_URL
+    private val installScriptUrl: String = DEFAULT_INSTALL_SCRIPT_URL,
+    private val bundledScriptLoader: (() -> ByteArray?)? = null
 ) {
 
-    constructor(@Suppress("UNUSED_PARAMETER") appContext: Context) : this(DEFAULT_INSTALL_SCRIPT_URL)
+    constructor(appContext: Context) : this(
+        installScriptUrl = DEFAULT_INSTALL_SCRIPT_URL,
+        bundledScriptLoader = createAssetScriptLoader(appContext.applicationContext)
+    )
 
     private val _state = MutableStateFlow(VpsDeployUiState())
     val state: StateFlow<VpsDeployUiState> = _state.asStateFlow()
@@ -123,35 +129,62 @@ class VpsDeployEngine(
                 currentCoroutineContext().ensureActive()
                 appendLog("SSH-сессия установлена.")
 
-                // Шаг загрузки скрипта напрямую с GitHub на VPS (curl/wget).
-                _state.update {
-                    it.copy(
-                        phase = VpsDeployPhase.UPLOADING_SCRIPT,
-                        statusText = "Загрузка установщика с GitHub на VPS..."
-                    )
-                }
-                appendLog("Загрузка скрипта установки с GitHub на VPS...")
-
-                val downloadResult = execQuickCommand(
-                    session = createdSession,
-                    command = buildRemoteDownloadCommand(cleanScriptUrl),
-                    onChannelChanged = { activeChannel = it }
-                )
-                if (downloadResult.exitStatus != 0) {
-                    cleanupRemoteScript(createdSession) { activeChannel = it }
-                    val stderrScrubbed = scrubSecrets(downloadResult.stderrText.trim(), secrets)
-                    val detail = stderrScrubbed.take(240)
-                    val msg = when {
-                        stderrScrubbed.contains("Не найдены curl или wget", ignoreCase = true) ->
-                            "На сервере не найдены curl или wget для загрузки скрипта установки."
-                        detail.isNotEmpty() ->
-                            "Не удалось загрузить скрипт установки с GitHub (код ${downloadResult.exitStatus}): $detail"
-                        else ->
-                            "Не удалось загрузить скрипт установки с GitHub (код ${downloadResult.exitStatus})."
+                // Загрузка скрипта на VPS: сначала из встроенного в APK актуального скрипта, иначе с GitHub.
+                val bundledBytes = bundledScriptLoader?.invoke()?.takeIf { it.isNotEmpty() }
+                if (bundledBytes != null) {
+                    _state.update {
+                        it.copy(
+                            phase = VpsDeployPhase.UPLOADING_SCRIPT,
+                            statusText = "Передача актуального установщика на VPS…"
+                        )
                     }
-                    return@withContext fail(scrubSecrets(msg, secrets))
+                    appendLog("Передача встроенного скрипта установки на VPS по SSH...")
+                    val uploadResult = uploadBundledScriptOverSsh(
+                        session = createdSession,
+                        scriptBytes = bundledBytes,
+                        onChannelChanged = { activeChannel = it }
+                    )
+                    if (uploadResult.exitStatus != 0) {
+                        cleanupRemoteScript(createdSession) { activeChannel = it }
+                        val detail = scrubSecrets(uploadResult.stderrText.trim(), secrets).take(240)
+                        val msg = if (detail.isNotEmpty()) {
+                            "Не удалось передать скрипт установки на VPS (код ${uploadResult.exitStatus}): $detail"
+                        } else {
+                            "Не удалось передать скрипт установки на VPS (код ${uploadResult.exitStatus})."
+                        }
+                        return@withContext fail(scrubSecrets(msg, secrets))
+                    }
+                    appendLog("Скрипт установки передан на сервер.")
+                } else {
+                    _state.update {
+                        it.copy(
+                            phase = VpsDeployPhase.UPLOADING_SCRIPT,
+                            statusText = "Загрузка установщика с GitHub на VPS..."
+                        )
+                    }
+                    appendLog("Загрузка скрипта установки с GitHub на VPS...")
+
+                    val downloadResult = execQuickCommand(
+                        session = createdSession,
+                        command = buildRemoteDownloadCommand(cleanScriptUrl),
+                        onChannelChanged = { activeChannel = it }
+                    )
+                    if (downloadResult.exitStatus != 0) {
+                        cleanupRemoteScript(createdSession) { activeChannel = it }
+                        val stderrScrubbed = scrubSecrets(downloadResult.stderrText.trim(), secrets)
+                        val detail = stderrScrubbed.take(240)
+                        val msg = when {
+                            stderrScrubbed.contains("Не найдены curl или wget", ignoreCase = true) ->
+                                "На сервере не найдены curl или wget для загрузки скрипта установки."
+                            detail.isNotEmpty() ->
+                                "Не удалось загрузить скрипт установки с GitHub (код ${downloadResult.exitStatus}): $detail"
+                            else ->
+                                "Не удалось загрузить скрипт установки с GitHub (код ${downloadResult.exitStatus})."
+                        }
+                        return@withContext fail(scrubSecrets(msg, secrets))
+                    }
+                    appendLog("Скрипт установки загружен на сервер.")
                 }
-                appendLog("Скрипт установки загружен на сервер.")
 
                 currentCoroutineContext().ensureActive()
 
@@ -165,7 +198,9 @@ class VpsDeployEngine(
                         runnerPrefix = "",
                         portArg = portArg,
                         endpointHost = endpointHost,
-                        sshPort = request.sshPort
+                        sshPort = request.sshPort,
+                        enableAiProxy = request.enableAiProxy,
+                        aiProxyCountry = request.aiProxyCountry
                     )
                     sudoStdinBytes = null
                 } else {
@@ -180,7 +215,9 @@ class VpsDeployEngine(
                                 runnerPrefix = "sudo -n ",
                                 portArg = portArg,
                                 endpointHost = endpointHost,
-                                sshPort = request.sshPort
+                                sshPort = request.sshPort,
+                                enableAiProxy = request.enableAiProxy,
+                                aiProxyCountry = request.aiProxyCountry
                             )
                             sudoStdinBytes = null
                         }
@@ -195,7 +232,9 @@ class VpsDeployEngine(
                                 runnerPrefix = "sudo -S -p '' ",
                                 portArg = portArg,
                                 endpointHost = endpointHost,
-                                sshPort = request.sshPort
+                                sshPort = request.sshPort,
+                                enableAiProxy = request.enableAiProxy,
+                                aiProxyCountry = request.aiProxyCountry
                             )
                             sudoStdinBytes = (request.password + "\n").toByteArray(StandardCharsets.UTF_8)
                         }
@@ -297,6 +336,197 @@ class VpsDeployEngine(
             }
         }
 
+    suspend fun updateApiOnly(
+        request: ServerApiUpdateRequest,
+        onStatus: (String) -> Unit,
+        onLog: (String) -> Unit
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        val deployEquiv = VpsDeployRequest(
+            host = request.host,
+            sshPort = request.sshPort,
+            username = request.username,
+            authMethod = request.authMethod,
+            password = request.password,
+            privateKeyPem = request.privateKeyPem,
+            privateKeyPassphrase = request.privateKeyPassphrase
+        )
+        val validationError = validateRequest(deployEquiv)
+        if (validationError != null) {
+            return@withContext Result.failure(IllegalArgumentException(validationError))
+        }
+
+        val cleanScriptUrl = installScriptUrl.trim()
+        if (cleanScriptUrl.isEmpty() ||
+            !cleanScriptUrl.startsWith("https://") ||
+            cleanScriptUrl.any { it.isWhitespace() || it.code < 0x20 || it.code == 0x7F }
+        ) {
+            return@withContext Result.failure(
+                IllegalStateException("Некорректный URL скрипта обновления (требуется https://).")
+            )
+        }
+
+        val host = request.host.trim()
+        val username = request.username.trim()
+        val secrets = listOf(request.password, request.privateKeyPassphrase)
+            .filter { it.isNotEmpty() }
+
+        var session: Session? = null
+        var activeChannel: ChannelExec? = null
+        var keyBytes: ByteArray? = null
+        var passphraseBytes: ByteArray? = null
+
+        try {
+            onStatus("Подключение по SSH к $host:${request.sshPort}…")
+            onLog("Подключение по SSH к $username@$host:${request.sshPort}...")
+
+            val jsch = JSch()
+            if (request.authMethod == VpsAuthMethod.SSH_KEY) {
+                keyBytes = request.privateKeyPem.trim().toByteArray(StandardCharsets.UTF_8)
+                passphraseBytes = request.privateKeyPassphrase
+                    .takeIf { it.isNotEmpty() }
+                    ?.toByteArray(StandardCharsets.UTF_8)
+                jsch.addIdentity("glwarp-api-update", keyBytes, null, passphraseBytes)
+            }
+
+            val createdSession = jsch.getSession(username, host, request.sshPort)
+            session = createdSession
+            createdSession.setConfig("StrictHostKeyChecking", "no")
+            createdSession.setConfig(
+                "PreferredAuthentications",
+                when (request.authMethod) {
+                    VpsAuthMethod.PASSWORD -> "password,keyboard-interactive"
+                    VpsAuthMethod.SSH_KEY -> "publickey"
+                }
+            )
+            if (request.authMethod == VpsAuthMethod.PASSWORD) {
+                createdSession.setPassword(request.password)
+                createdSession.userInfo = PasswordUserInfo(request.password)
+            }
+            createdSession.setServerAliveInterval(SERVER_ALIVE_INTERVAL_MS)
+            createdSession.setServerAliveCountMax(SERVER_ALIVE_COUNT_MAX)
+
+            currentCoroutineContext().ensureActive()
+            createdSession.connect(SSH_CONNECT_TIMEOUT_MS)
+            currentCoroutineContext().ensureActive()
+            onLog("SSH-сессия установлена.")
+
+            val bundledBytes = bundledScriptLoader?.invoke()?.takeIf { it.isNotEmpty() }
+            if (bundledBytes != null) {
+                onStatus("Передача актуального скрипта на VPS…")
+                onLog("Передача встроенного скрипта обновления на VPS по SSH...")
+                val uploadResult = uploadBundledScriptOverSsh(
+                    session = createdSession,
+                    scriptBytes = bundledBytes,
+                    onChannelChanged = { activeChannel = it }
+                )
+                if (uploadResult.exitStatus != 0) {
+                    cleanupRemoteScript(createdSession) { activeChannel = it }
+                    val detail = scrubSecrets(uploadResult.stderrText.trim(), secrets).take(200)
+                    val msg = if (detail.isNotEmpty()) {
+                        "Не удалось передать скрипт обновления (код ${uploadResult.exitStatus}): $detail"
+                    } else {
+                        "Не удалось передать скрипт обновления (код ${uploadResult.exitStatus})."
+                    }
+                    return@withContext Result.failure(IllegalStateException(msg))
+                }
+            } else {
+                onStatus("Загрузка актуального скрипта с GitHub…")
+                onLog("Загрузка актуального скрипта с GitHub на VPS...")
+                val downloadResult = execQuickCommand(
+                    session = createdSession,
+                    command = buildRemoteDownloadCommand(cleanScriptUrl),
+                    onChannelChanged = { activeChannel = it }
+                )
+                if (downloadResult.exitStatus != 0) {
+                    cleanupRemoteScript(createdSession) { activeChannel = it }
+                    val stderrScrubbed = scrubSecrets(downloadResult.stderrText.trim(), secrets)
+                    val detail = stderrScrubbed.take(200)
+                    val msg = if (detail.isNotEmpty()) {
+                        "Не удалось загрузить скрипт обновления (код ${downloadResult.exitStatus}): $detail"
+                    } else {
+                        "Не удалось загрузить скрипт обновления (код ${downloadResult.exitStatus})."
+                    }
+                    return@withContext Result.failure(IllegalStateException(msg))
+                }
+            }
+
+            val updateCommand: String
+            val sudoStdinBytes: ByteArray?
+            if (username == "root") {
+                updateCommand = buildUpdateApiOnlyCommand(runnerPrefix = "")
+                sudoStdinBytes = null
+            } else {
+                val sudoCheck = execQuickCommand(
+                    session = createdSession,
+                    command = "if ! command -v sudo >/dev/null 2>&1; then exit 127; fi; sudo -n true",
+                    onChannelChanged = { activeChannel = it }
+                )
+                when {
+                    sudoCheck.exitStatus == 0 -> {
+                        updateCommand = buildUpdateApiOnlyCommand(runnerPrefix = "sudo -n ")
+                        sudoStdinBytes = null
+                    }
+                    sudoCheck.exitStatus == 127 -> {
+                        cleanupRemoteScript(createdSession) { activeChannel = it }
+                        return@withContext Result.failure(
+                            IllegalStateException("На сервере не установлен sudo. Подключитесь под root.")
+                        )
+                    }
+                    request.password.isNotEmpty() -> {
+                        updateCommand = buildUpdateApiOnlyCommand(runnerPrefix = "sudo -S -p '' ")
+                        sudoStdinBytes = (request.password + "\n").toByteArray(StandardCharsets.UTF_8)
+                    }
+                    else -> {
+                        cleanupRemoteScript(createdSession) { activeChannel = it }
+                        return@withContext Result.failure(
+                            IllegalStateException("У пользователя нет прав sudo без пароля. Подключитесь под root.")
+                        )
+                    }
+                }
+            }
+
+            onStatus("Обновление glwarp-api без сброса VPN…")
+            onLog("Запуск безопасного обновления API (--update-api-only)...")
+
+            val execResult = execStreamingCommand(
+                session = createdSession,
+                command = updateCommand,
+                stdinBytes = sudoStdinBytes,
+                secrets = secrets,
+                onStepLine = { _, _, text -> onStatus(text) },
+                onLogLine = onLog,
+                onChannelChanged = { activeChannel = it }
+            )
+
+            if (execResult.exitStatus != 0) {
+                val tail = scrubSecrets(execResult.stderrTail.trim().take(240), secrets)
+                val msg = if (tail.isNotEmpty()) {
+                    "Обновление API завершилось с ошибкой (${execResult.exitStatus}): $tail"
+                } else {
+                    "Обновление API завершилось с кодом ${execResult.exitStatus}."
+                }
+                return@withContext Result.failure(IllegalStateException(msg))
+            }
+
+            onStatus("API сервера успешно обновлён!")
+            onLog("Обновление API успешно завершено.")
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            safeDisconnect(activeChannel)
+            safeDisconnect(session)
+            throw e
+        } catch (e: Exception) {
+            val message = scrubSecrets(mapDeployError(e, request.authMethod), secrets)
+            onLog("Ошибка: $message")
+            Result.failure(IllegalStateException(message, e))
+        } finally {
+            safeDisconnect(activeChannel)
+            safeDisconnect(session)
+            keyBytes?.fill(0)
+            passphraseBytes?.fill(0)
+        }
+    }
+
     private fun fail(message: String, cause: Throwable? = null): Result<GeneratedConfig> {
         appendLog("Ошибка: $message")
         _state.update {
@@ -332,6 +562,42 @@ class VpsDeployEngine(
         val fullStdout: String,
         val stderrTail: String
     )
+
+    private suspend fun uploadBundledScriptOverSsh(
+        session: Session,
+        scriptBytes: ByteArray,
+        onChannelChanged: (ChannelExec?) -> Unit
+    ): QuickExecResult {
+        val quotedPath = shellQuote(REMOTE_SCRIPT_PATH)
+        val channel = (session.openChannel("exec") as ChannelExec).apply {
+            setCommand("rm -f $quotedPath && cat > $quotedPath && chmod 700 $quotedPath")
+        }
+        onChannelChanged(channel)
+        val stdoutBuf = ByteArrayOutputStream()
+        val stderrBuf = ByteArrayOutputStream()
+        try {
+            val stdout = channel.inputStream
+            val stderr = channel.errStream
+            channel.connect(SSH_CHANNEL_TIMEOUT_MS)
+
+            val stdoutReader = startDrainThread("glwarp-ssh-up-out", stdout, stdoutBuf, MAX_QUICK_OUTPUT_BYTES)
+            val stderrReader = startDrainThread("glwarp-ssh-up-err", stderr, stderrBuf, MAX_QUICK_OUTPUT_BYTES)
+
+            channel.outputStream.use { out ->
+                out.write(scriptBytes)
+                out.flush()
+            }
+
+            waitForChannelClose(channel, stdoutReader, stderrReader)
+            return QuickExecResult(
+                exitStatus = channel.exitStatus,
+                stderrText = stderrBuf.toString(Charsets.UTF_8.name())
+            )
+        } finally {
+            safeDisconnect(channel)
+            onChannelChanged(null)
+        }
+    }
 
     private suspend fun execQuickCommand(
         session: Session,
@@ -369,6 +635,104 @@ class VpsDeployEngine(
     ) {
         runCatching {
             execQuickCommand(session, "rm -f $REMOTE_SCRIPT_PATH", onChannelChanged)
+        }
+    }
+
+    private suspend fun execStreamingCommand(
+        session: Session,
+        command: String,
+        stdinBytes: ByteArray?,
+        secrets: List<String>,
+        onStepLine: (Int, Int, String) -> Unit,
+        onLogLine: (String) -> Unit,
+        onChannelChanged: (ChannelExec?) -> Unit
+    ): StreamingExecResult {
+        val channel = (session.openChannel("exec") as ChannelExec).apply {
+            setCommand(command)
+        }
+        onChannelChanged(channel)
+        val fullStdout = StringBuilder()
+        val stderrTailLines = ArrayDeque<String>()
+        try {
+            val stdout = channel.inputStream
+            val stderr = channel.errStream
+            channel.connect(SSH_CHANNEL_TIMEOUT_MS)
+
+            if (stdinBytes != null) {
+                try {
+                    channel.outputStream.use { out ->
+                        out.write(stdinBytes)
+                        out.flush()
+                    }
+                } finally {
+                    stdinBytes.fill(0)
+                }
+            }
+
+            val stdoutDone = AtomicBoolean(false)
+            val stderrDone = AtomicBoolean(false)
+
+            val stdoutThread = Thread({
+                try {
+                    stdout.bufferedReader(Charsets.UTF_8).use { reader ->
+                        while (true) {
+                            val line = reader.readLine() ?: break
+                            fullStdout.append(line).append('\n')
+                            parseStepLine(line)?.let { (step, total, text) ->
+                                onStepLine(step, total, scrubSecrets(text, secrets))
+                            }
+                            onLogLine(scrubSecrets(line, secrets))
+                        }
+                    }
+                } catch (_: IOException) {
+                } finally {
+                    stdoutDone.set(true)
+                }
+            }, "glwarp-ssh-upd-out").apply { isDaemon = true; start() }
+
+            val stderrThread = Thread({
+                try {
+                    stderr.bufferedReader(Charsets.UTF_8).use { reader ->
+                        while (true) {
+                            val line = reader.readLine() ?: break
+                            val scrubbed = scrubSecrets(line, secrets)
+                            synchronized(stderrTailLines) {
+                                if (stderrTailLines.size >= MAX_STDERR_TAIL_LINES) {
+                                    stderrTailLines.removeFirst()
+                                }
+                                stderrTailLines.addLast(scrubbed)
+                            }
+                            onLogLine(scrubbed)
+                        }
+                    }
+                } catch (_: IOException) {
+                } finally {
+                    stderrDone.set(true)
+                }
+            }, "glwarp-ssh-upd-err").apply { isDaemon = true; start() }
+
+            while (!channel.isClosed || !stdoutDone.get() || !stderrDone.get()) {
+                currentCoroutineContext().ensureActive()
+                try {
+                    Thread.sleep(CHANNEL_POLL_INTERVAL_MS)
+                } catch (ie: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    throw CancellationException("Операция прервана", ie)
+                }
+            }
+            stdoutThread.join(1_000)
+            stderrThread.join(1_000)
+
+            val tailText = synchronized(stderrTailLines) { stderrTailLines.joinToString("\n") }
+            return StreamingExecResult(
+                exitStatus = channel.exitStatus,
+                fullStdout = fullStdout.toString(),
+                stderrTail = tailText
+            )
+        } finally {
+            stdinBytes?.fill(0)
+            safeDisconnect(channel)
+            onChannelChanged(null)
         }
     }
 
@@ -602,7 +966,14 @@ class VpsDeployEngine(
         const val DEFAULT_INSTALL_SCRIPT_URL =
             "https://raw.githubusercontent.com/skywhyzer/GLWARP/master/scripts/install-awg31.sh"
 
+        private const val BUNDLED_INSTALL_SCRIPT_ASSET = "install-awg31.sh"
         private const val REMOTE_SCRIPT_PATH = "/tmp/glwarp-install-awg31.sh"
+
+        private fun createAssetScriptLoader(appContext: Context): () -> ByteArray? = {
+            runCatching {
+                appContext.assets.open(BUNDLED_INSTALL_SCRIPT_ASSET).use { it.readBytes() }
+            }.getOrNull()
+        }
         private const val SSH_CONNECT_TIMEOUT_MS = 20_000
         private const val SSH_CHANNEL_TIMEOUT_MS = 15_000
         private const val SERVER_ALIVE_INTERVAL_MS = 15_000
@@ -773,13 +1144,27 @@ class VpsDeployEngine(
             runnerPrefix: String,
             portArg: String,
             endpointHost: String,
-            sshPort: Int
+            sshPort: Int,
+            enableAiProxy: Boolean = false,
+            aiProxyCountry: String = DEFAULT_AI_PROXY_COUNTRY
         ): String {
             val baseArgs = "--non-interactive --port $portArg --endpoint ${shellQuote(endpointHost)}"
+            val safeCountry = aiProxyCountry.trim().uppercase().takeIf { it.matches(Regex("^[A-Z]{2}$")) }
+                ?: DEFAULT_AI_PROXY_COUNTRY
+            val aiProxyPart = if (enableAiProxy) {
+                "grep -q -- '--enable-ai-proxy' $REMOTE_SCRIPT_PATH 2>/dev/null && extra_args=\"\$extra_args --enable-ai-proxy --ai-proxy-country $safeCountry\"; "
+            } else {
+                ""
+            }
             val sshPortPrefix =
-                "extra_args=''; grep -q -- '--ssh-port' $REMOTE_SCRIPT_PATH 2>/dev/null && extra_args='--ssh-port $sshPort'; "
+                "extra_args=''; grep -q -- '--ssh-port' $REMOTE_SCRIPT_PATH 2>/dev/null && extra_args='--ssh-port $sshPort'; $aiProxyPart"
             return "${sshPortPrefix}${runnerPrefix}bash $REMOTE_SCRIPT_PATH $baseArgs \$extra_args; rc=\$?; rm -f $REMOTE_SCRIPT_PATH; exit \$rc"
         }
+
+        internal fun buildUpdateApiOnlyCommand(
+            runnerPrefix: String
+        ): String =
+            "${runnerPrefix}bash $REMOTE_SCRIPT_PATH --non-interactive --update-api-only; rc=\$?; rm -f $REMOTE_SCRIPT_PATH; exit \$rc"
 
         internal fun buildRemoteDownloadCommand(
             scriptUrl: String = DEFAULT_INSTALL_SCRIPT_URL

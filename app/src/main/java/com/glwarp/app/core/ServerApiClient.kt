@@ -1,5 +1,10 @@
 package com.glwarp.app.core
 
+import com.glwarp.app.model.AiProxyCheckResult
+import com.glwarp.app.model.AiProxyDirectCheck
+import com.glwarp.app.model.AiProxyStatus
+import com.glwarp.app.model.AiProxyTunnelCheck
+import com.glwarp.app.model.DEFAULT_AI_PROXY_COUNTRY
 import com.glwarp.app.model.SelfHostedServerConfig
 import com.glwarp.app.model.ServerAwgParams
 import com.glwarp.app.model.ServerCreateClientRequest
@@ -226,6 +231,144 @@ class ServerApiClient(
         }
     }
 
+    suspend fun checkAiProxy(
+        config: SelfHostedServerConfig,
+        nowMillis: Long = System.currentTimeMillis()
+    ): Result<AiProxyCheckResult> = withContext(Dispatchers.IO) {
+        runCatchingApi {
+            val baseUrl = validateAndParseBaseUrl(config)
+            val token = config.apiToken.trim()
+            val client = resolveClientWithTimeout(config.certSha256Pin, AI_PROXY_CHECK_TIMEOUT_SEC)
+            val url = baseUrl.newBuilder()
+                .addPathSegment("ai-proxy")
+                .addPathSegment("check")
+                .build()
+            val httpRequest = Request.Builder()
+                .url(url)
+                .header("Authorization", "Bearer $token")
+                .header("Accept", "application/json")
+                .post("{}".toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+            val body = executeWithOptionalRetry(client, httpRequest, allowSingleRetry = false)
+            parseAiProxyCheckJson(body, checkedAtMillis = nowMillis)
+        }
+    }
+
+    suspend fun installAiProxy(
+        config: SelfHostedServerConfig,
+        country: String = DEFAULT_AI_PROXY_COUNTRY,
+        presets: List<String> = listOf("google_ai"),
+        customDomains: List<String> = emptyList()
+    ): Result<AiProxyStatus> = withContext(Dispatchers.IO) {
+        runCatchingApi {
+            val baseUrl = validateAndParseBaseUrl(config)
+            val token = config.apiToken.trim()
+            val client = resolveClientWithTimeout(config.certSha256Pin, AI_PROXY_INSTALL_TIMEOUT_SEC)
+            val url = baseUrl.newBuilder()
+                .addPathSegment("ai-proxy")
+                .addPathSegment("install")
+                .build()
+            val payload = JSONObject().apply {
+                put("country", country.trim().uppercase(Locale.US))
+                put("presets", JSONArray(presets))
+                put("custom_domains", JSONArray(customDomains))
+            }.toString()
+            val httpRequest = Request.Builder()
+                .url(url)
+                .header("Authorization", "Bearer $token")
+                .header("Accept", "application/json")
+                .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+            val body = executeWithOptionalRetry(client, httpRequest, allowSingleRetry = false)
+            parseAiProxyActionResponse(body)
+        }
+    }
+
+    suspend fun toggleAiProxy(
+        config: SelfHostedServerConfig,
+        enabled: Boolean
+    ): Result<AiProxyStatus> = withContext(Dispatchers.IO) {
+        runCatchingApi {
+            val baseUrl = validateAndParseBaseUrl(config)
+            val token = config.apiToken.trim()
+            val client = resolveClientWithTimeout(config.certSha256Pin, AI_PROXY_ACTION_TIMEOUT_SEC)
+            val url = baseUrl.newBuilder()
+                .addPathSegment("ai-proxy")
+                .addPathSegment("toggle")
+                .build()
+            val payload = JSONObject().apply {
+                put("enabled", enabled)
+            }.toString()
+            val httpRequest = Request.Builder()
+                .url(url)
+                .header("Authorization", "Bearer $token")
+                .header("Accept", "application/json")
+                .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+            val body = executeWithOptionalRetry(client, httpRequest, allowSingleRetry = false)
+            parseAiProxyActionResponse(body)
+        }
+    }
+
+    suspend fun updateAiProxyConfig(
+        config: SelfHostedServerConfig,
+        country: String,
+        presets: List<String>,
+        customDomains: List<String>
+    ): Result<AiProxyStatus> = withContext(Dispatchers.IO) {
+        runCatchingApi {
+            val baseUrl = validateAndParseBaseUrl(config)
+            val token = config.apiToken.trim()
+            val client = resolveClientWithTimeout(config.certSha256Pin, AI_PROXY_ACTION_TIMEOUT_SEC)
+            val url = baseUrl.newBuilder()
+                .addPathSegment("ai-proxy")
+                .addPathSegment("config")
+                .build()
+            val payload = JSONObject().apply {
+                put("country", country.trim().uppercase(Locale.US))
+                put("presets", JSONArray(presets))
+                put("custom_domains", JSONArray(customDomains))
+            }.toString()
+            val httpRequest = Request.Builder()
+                .url(url)
+                .header("Authorization", "Bearer $token")
+                .header("Accept", "application/json")
+                .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+            val body = executeWithOptionalRetry(client, httpRequest, allowSingleRetry = false)
+            parseAiProxyActionResponse(body)
+        }
+    }
+
+    suspend fun rotateAiProxyIp(
+        config: SelfHostedServerConfig
+    ): Result<AiProxyStatus> = withContext(Dispatchers.IO) {
+        runCatchingApi {
+            val baseUrl = validateAndParseBaseUrl(config)
+            val token = config.apiToken.trim()
+            val client = resolveClientWithTimeout(config.certSha256Pin, AI_PROXY_ACTION_TIMEOUT_SEC)
+            val url = baseUrl.newBuilder()
+                .addPathSegment("ai-proxy")
+                .addPathSegment("rotate")
+                .build()
+            val httpRequest = Request.Builder()
+                .url(url)
+                .header("Authorization", "Bearer $token")
+                .header("Accept", "application/json")
+                .post("{}".toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+            val body = executeWithOptionalRetry(client, httpRequest, allowSingleRetry = false)
+            parseAiProxyActionResponse(body)
+        }
+    }
+
+    private fun resolveClientWithTimeout(rawPin: String, timeoutSec: Long): OkHttpClient =
+        resolveClient(rawPin).newBuilder()
+            .readTimeout(timeoutSec, TimeUnit.SECONDS)
+            .writeTimeout(timeoutSec, TimeUnit.SECONDS)
+            .callTimeout(timeoutSec, TimeUnit.SECONDS)
+            .build()
+
     private inline fun <T> runCatchingApi(block: () -> T): Result<T> = try {
         Result.success(block())
     } catch (e: ServerApiException) {
@@ -335,6 +478,9 @@ class ServerApiClient(
         private const val READ_TIMEOUT_SEC = 8L
         private const val WRITE_TIMEOUT_SEC = 8L
         private const val CALL_TIMEOUT_SEC = 8L
+        private const val AI_PROXY_CHECK_TIMEOUT_SEC = 35L
+        private const val AI_PROXY_ACTION_TIMEOUT_SEC = 65L
+        private const val AI_PROXY_INSTALL_TIMEOUT_SEC = 180L
         private const val MAX_PINNED_CLIENTS = 8
         private const val DEFAULT_API_PATH = "/api/glwarp"
         private const val PIN_MISMATCH_MESSAGE = "Несовпадение TLS-сертификата сервера"
@@ -458,12 +604,101 @@ class ServerApiClient(
                 randomTrailers = awgObj.optFlexibleBoolean("random_trailers", "randomTrailers")
             )
 
+            val apiVersion = root.optFirstInt("api_version", "apiVersion", default = 1).coerceAtLeast(1)
+            val aiProxyObj = root.optJSONObject("ai_proxy") ?: root.optJSONObject("aiProxy")
+            val aiProxy = aiProxyObj?.let { parseAiProxyStatusObject(it) }
+
             return ServerStatusSnapshot(
                 fetchedAtMillis = fetchedAtMillis,
+                apiVersion = apiVersion,
                 server = server,
                 traffic = traffic,
                 peers = peers,
-                awg = awg
+                awg = awg,
+                aiProxy = aiProxy
+            )
+        }
+
+        internal fun parseAiProxyStatusObject(obj: JSONObject): AiProxyStatus {
+            val presetsArr = obj.optJSONArray("presets")
+            val presets = buildList {
+                if (presetsArr != null) {
+                    for (i in 0 until presetsArr.length()) {
+                        val v = presetsArr.optString(i, "").trim().lowercase(Locale.US)
+                        if (v.isNotEmpty() && !contains(v)) add(v)
+                    }
+                }
+            }
+            val customArr = obj.optJSONArray("custom_domains") ?: obj.optJSONArray("customDomains")
+            val customDomains = buildList {
+                if (customArr != null) {
+                    for (i in 0 until customArr.length()) {
+                        val v = customArr.optString(i, "").trim().lowercase(Locale.US)
+                        if (v.isNotEmpty() && !contains(v)) add(v)
+                    }
+                }
+            }
+            return AiProxyStatus(
+                installed = obj.optFlexibleBoolean("installed"),
+                enabled = obj.optFlexibleBoolean("enabled"),
+                country = obj.optFirstString("country", default = DEFAULT_AI_PROXY_COUNTRY).uppercase(Locale.US),
+                presets = presets,
+                customDomains = customDomains,
+                psiphonStatus = obj.optFirstString("psiphon_status", "psiphonStatus", default = "inactive"),
+                singboxStatus = obj.optFirstString("singbox_status", "singboxStatus", default = "inactive"),
+                tproxyStatus = obj.optFirstString("tproxy_status", "tproxyStatus", default = "inactive"),
+                exitIp = obj.optFirstString("exit_ip", "exitIp"),
+                exitCountry = obj.optFirstString("exit_country", "exitCountry").uppercase(Locale.US)
+            )
+        }
+
+        internal fun parseAiProxyActionResponse(jsonText: String): AiProxyStatus {
+            val root = parseJsonObject(jsonText)
+            val obj = root.optJSONObject("ai_proxy") ?: root.optJSONObject("aiProxy") ?: root
+            return parseAiProxyStatusObject(obj)
+        }
+
+        internal fun parseAiProxyCheckJson(
+            jsonText: String,
+            checkedAtMillis: Long = System.currentTimeMillis()
+        ): AiProxyCheckResult {
+            val root = parseJsonObject(jsonText)
+            val directObj = root.optJSONObject("direct") ?: JSONObject()
+            val psiphonObj = root.optJSONObject("psiphon")
+            val aiProxyObj = root.optJSONObject("ai_proxy") ?: root.optJSONObject("aiProxy")
+
+            val direct = AiProxyDirectCheck(
+                ip = directObj.optFirstString("ip"),
+                googleCountry = directObj.optFirstString("google_country", "googleCountry").uppercase(Locale.US),
+                youtubeCountry = directObj.optFirstString("youtube_country", "youtubeCountry").uppercase(Locale.US),
+                googleStatus = directObj.optFirstInt("google_status", "googleStatus", default = 0),
+                googleSorry = directObj.optFlexibleBoolean("google_sorry", "googleSorry"),
+                geminiStatus = directObj.optFirstInt("gemini_status", "geminiStatus", default = 0),
+                geminiOk = directObj.optFlexibleBoolean("gemini_ok", "geminiOk"),
+                chatgptStatus = directObj.optFirstInt("chatgpt_status", "chatgptStatus", default = 0),
+                chatgptOk = directObj.optFlexibleBoolean("chatgpt_ok", "chatgptOk"),
+                claudeStatus = directObj.optFirstInt("claude_status", "claudeStatus", default = 0),
+                claudeOk = directObj.optFlexibleBoolean("claude_ok", "claudeOk")
+            )
+
+            val psiphon = psiphonObj?.let { p ->
+                AiProxyTunnelCheck(
+                    active = p.optFlexibleBoolean("active"),
+                    exitIp = p.optFirstString("exit_ip", "exitIp"),
+                    exitCountry = p.optFirstString("exit_country", "exitCountry").uppercase(Locale.US),
+                    googleStatus = p.optFirstInt("google_status", "googleStatus", default = 0),
+                    googleSorry = p.optFlexibleBoolean("google_sorry", "googleSorry"),
+                    youtubeCountry = p.optFirstString("youtube_country", "youtubeCountry").uppercase(Locale.US),
+                    ok = p.optFlexibleBoolean("ok")
+                )
+            }
+
+            return AiProxyCheckResult(
+                needsAiProxy = root.optFlexibleBoolean("needs_ai_proxy", "needsAiProxy"),
+                direct = direct,
+                psiphon = psiphon,
+                aiProxy = aiProxyObj?.let { parseAiProxyStatusObject(it) },
+                checkedAtMillis = checkedAtMillis
             )
         }
 

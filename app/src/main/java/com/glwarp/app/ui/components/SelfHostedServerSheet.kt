@@ -32,6 +32,8 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
@@ -42,9 +44,11 @@ import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.HealthAndSafety
 import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Shuffle
+import androidx.compose.material.icons.rounded.SystemUpdateAlt
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material.icons.rounded.WarningAmber
@@ -58,16 +62,22 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.InputChip
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -88,7 +98,15 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.glwarp.app.model.AI_PROXY_COUNTRIES
+import com.glwarp.app.model.AI_PROXY_PRESETS
+import com.glwarp.app.model.AiProxyCheckResult
+import com.glwarp.app.model.AiProxyStatus
+import com.glwarp.app.model.DEFAULT_AI_PROXY_COUNTRY
 import com.glwarp.app.model.SelfHostedServerUiState
+import com.glwarp.app.model.ServerApiUpdatePhase
+import com.glwarp.app.model.ServerApiUpdateRequest
+import com.glwarp.app.model.ServerApiUpdateUiState
 import com.glwarp.app.model.ServerAwgParams
 import com.glwarp.app.model.ServerCreateClientRequest
 import com.glwarp.app.model.ServerCreatedClientResult
@@ -96,6 +114,7 @@ import com.glwarp.app.model.ServerInfo
 import com.glwarp.app.model.ServerPeerInfo
 import com.glwarp.app.model.ServerStatusSnapshot
 import com.glwarp.app.model.ServerTrafficInfo
+import com.glwarp.app.model.VpsAuthMethod
 import com.glwarp.app.model.formatCompactServerSummary
 import com.glwarp.app.model.formatRelativeHandshake
 import com.glwarp.app.model.formatServerUptime
@@ -238,7 +257,15 @@ fun SelfHostedServerBottomSheet(
     onRenamePeer: (peerId: String, newName: String) -> Unit,
     onDeletePeer: (peerId: String) -> Unit,
     onRotatePort: (port: Int?, hoppingRange: String?, random: Boolean) -> Unit,
-    onOpenServerDiagnostics: () -> Unit
+    onOpenServerDiagnostics: () -> Unit,
+    onCheckAiProxy: () -> Unit = {},
+    onInstallAiProxy: (country: String, presets: List<String>, customDomains: List<String>) -> Unit = { _, _, _ -> },
+    onToggleAiProxy: (enabled: Boolean) -> Unit = {},
+    onUpdateAiProxyConfig: (country: String, presets: List<String>, customDomains: List<String>) -> Unit = { _, _, _ -> },
+    onRotateAiProxyIp: () -> Unit = {},
+    onStartServerApiUpdate: (ServerApiUpdateRequest) -> Unit = {},
+    onCancelServerApiUpdate: () -> Unit = {},
+    onResetServerApiUpdate: () -> Unit = {}
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
@@ -252,6 +279,7 @@ fun SelfHostedServerBottomSheet(
     var peerToDelete by remember { mutableStateOf<ServerPeerInfo?>(null) }
     var showRotatePortDialog by remember { mutableStateOf(false) }
     var pendingRotateParams by remember { mutableStateOf<RotatePortParams?>(null) }
+    var showApiUpdateDialog by remember { mutableStateOf(false) }
     var serverSectionExpanded by remember { mutableStateOf(false) }
     var awgParamsExpanded by remember { mutableStateOf(false) }
     var showEditApiCard by remember { mutableStateOf(false) }
@@ -432,6 +460,26 @@ fun SelfHostedServerBottomSheet(
                     onEditMonthlyLimit = { showMonthlyLimitDialog = true }
                 )
 
+                // Section: AI-прокси (Gemini / ИИ)
+                AiProxySection(
+                    status = status,
+                    checkResult = state.aiProxyCheck,
+                    isChecking = state.isCheckingAiProxy,
+                    isMutating = state.isAiProxyMutating,
+                    errorMessage = state.aiProxyErrorMessage,
+                    activeGreen = activeGreen,
+                    warningAmber = warningAmber,
+                    onOpenApiUpdate = {
+                        onResetServerApiUpdate()
+                        showApiUpdateDialog = true
+                    },
+                    onCheck = onCheckAiProxy,
+                    onInstall = onInstallAiProxy,
+                    onToggle = onToggleAiProxy,
+                    onUpdateConfig = onUpdateAiProxyConfig,
+                    onRotateIp = onRotateAiProxyIp
+                )
+
                 // Section: Пиры и устройства
                 PeersSection(
                     peers = status.peers,
@@ -602,6 +650,23 @@ fun SelfHostedServerBottomSheet(
             dismissButton = {
                 TextButton(onClick = { pendingRotateParams = null }) {
                     Text("Отмена")
+                }
+            }
+        )
+    }
+
+    if (showApiUpdateDialog) {
+        val initialHost = state.status?.server?.externalIp?.takeIf { it.isNotBlank() }
+            ?: extractHostFromApiUrl(state.apiBaseUrl)
+        ServerApiUpdateDialog(
+            initialHost = initialHost,
+            updateState = state.apiUpdateState,
+            onStartUpdate = onStartServerApiUpdate,
+            onCancelUpdate = onCancelServerApiUpdate,
+            onDismiss = {
+                if (!state.apiUpdateState.isRunning) {
+                    showApiUpdateDialog = false
+                    onResetServerApiUpdate()
                 }
             }
         )
@@ -1990,6 +2055,758 @@ private fun RotatePortDialog(
             }
         }
     )
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun AiProxySection(
+    status: ServerStatusSnapshot,
+    checkResult: AiProxyCheckResult?,
+    isChecking: Boolean,
+    isMutating: Boolean,
+    errorMessage: String?,
+    activeGreen: Color,
+    warningAmber: Color,
+    onOpenApiUpdate: () -> Unit,
+    onCheck: () -> Unit,
+    onInstall: (country: String, presets: List<String>, customDomains: List<String>) -> Unit,
+    onToggle: (enabled: Boolean) -> Unit,
+    onUpdateConfig: (country: String, presets: List<String>, customDomains: List<String>) -> Unit,
+    onRotateIp: () -> Unit
+) {
+    val aiProxy = status.aiProxy
+    val busy = isChecking || isMutating
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(GlwarpTokens.InnerRadius),
+        color = MaterialTheme.colorScheme.surfaceContainerLowest,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f))
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(GlwarpTokens.CardPadding),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.AutoAwesome,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Text(
+                        text = "AI-прокси (Gemini / ИИ)",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                }
+                if (status.supportsAiProxy && aiProxy != null) {
+                    val pillText = when {
+                        !aiProxy.installed -> "Не установлен"
+                        aiProxy.enabled -> "Вкл · ${aiProxy.exitCountry.ifBlank { aiProxy.country }}"
+                        else -> "Выкл"
+                    }
+                    val pillColor = when {
+                        !aiProxy.installed -> MaterialTheme.colorScheme.onSurfaceVariant
+                        aiProxy.enabled -> activeGreen
+                        else -> warningAmber
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = pillColor.copy(alpha = 0.14f)
+                    ) {
+                        Text(
+                            text = pillText,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Medium,
+                            color = pillColor,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+            }
+
+            if (!status.supportsAiProxy) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    color = warningAmber.copy(alpha = 0.12f),
+                    border = BorderStroke(1.dp, warningAmber.copy(alpha = 0.4f))
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.Top
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.SystemUpdateAlt,
+                                contentDescription = null,
+                                tint = warningAmber,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = "На сервере старая версия API — обновите её для проверки и настройки AI-прокси. Обновление не сбросит VPN, пиры, токен и TLS-сертификат.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                        Button(
+                            onClick = onOpenApiUpdate,
+                            shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.SystemUpdateAlt,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Обновить сервер")
+                        }
+                    }
+                }
+                return@Column
+            }
+
+            if (busy) {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            }
+
+            if (!errorMessage.isNullOrBlank()) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.errorContainer
+                ) {
+                    Text(
+                        text = errorMessage,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                        modifier = Modifier.padding(10.dp)
+                    )
+                }
+            }
+
+            // Check result summary card
+            if (checkResult != null) {
+                val direct = checkResult.direct
+                val countryLabel = direct.googleCountry.ifBlank { "не определено" }
+                val cardAccent = if (checkResult.needsAiProxy) warningAmber else activeGreen
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    color = cardAccent.copy(alpha = 0.11f),
+                    border = BorderStroke(1.dp, cardAccent.copy(alpha = 0.4f))
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = if (checkResult.needsAiProxy) {
+                                    Icons.Rounded.WarningAmber
+                                } else {
+                                    Icons.Rounded.CheckCircle
+                                },
+                                contentDescription = null,
+                                tint = cardAccent,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = if (checkResult.needsAiProxy) {
+                                    "Google определяет сервер как $countryLabel — Gemini недоступен. Рекомендуется включить AI-прокси."
+                                } else {
+                                    "Google определяет сервер как $countryLabel — Gemini доступен напрямую."
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            AiStatusMiniChip("Gemini", direct.geminiOk, activeGreen, warningAmber)
+                            AiStatusMiniChip("ChatGPT", direct.chatgptOk, activeGreen, warningAmber)
+                            AiStatusMiniChip("Claude", direct.claudeOk, activeGreen, warningAmber)
+                        }
+                        val ps = checkResult.psiphon
+                        if (ps != null && ps.active) {
+                            HorizontalDivider(color = cardAccent.copy(alpha = 0.25f))
+                            val psCountry = ps.exitCountry.ifBlank { ps.youtubeCountry.ifBlank { "—" } }
+                            val googleLabel = if (ps.googleSorry || ps.googleStatus == 429) {
+                                "429 (/sorry/)"
+                            } else if (ps.googleStatus > 0) {
+                                "HTTP ${ps.googleStatus}"
+                            } else {
+                                "—"
+                            }
+                            Text(
+                                text = "Выход Psiphon: ${ps.exitIp.ifBlank { "подключение…" }} ($psCountry) · Google: $googleLabel" +
+                                    if (ps.youtubeCountry.isNotBlank()) " · YouTube: ${ps.youtubeCountry}" else "",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (aiProxy == null || !aiProxy.installed) {
+                // Pre-install: pick exit country (Europe first, NL default) + Check / Install buttons
+                var selectedInstallCountry by remember { mutableStateOf(DEFAULT_AI_PROXY_COUNTRY) }
+                Text(
+                    text = "Страна выхода Psiphon (рекомендуется Европа):",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    AI_PROXY_COUNTRIES.forEach { option ->
+                        FilterChip(
+                            selected = selectedInstallCountry == option.code,
+                            onClick = { selectedInstallCountry = option.code },
+                            enabled = !busy,
+                            label = { Text("${option.code} · ${option.label}") }
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = onCheck,
+                        enabled = !busy,
+                        shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Проверить сервер", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    Button(
+                        onClick = {
+                            onInstall(selectedInstallCountry, listOf("google_ai"), emptyList())
+                        },
+                        enabled = !busy,
+                        shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
+                        modifier = Modifier.weight(1.3f)
+                    ) {
+                        Text("Установить AI-прокси", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+            } else {
+                // Installed controls
+                var draftCountry by remember(aiProxy.country) { mutableStateOf(aiProxy.country) }
+                var draftPresets by remember(aiProxy.presets) { mutableStateOf(aiProxy.presets.toSet()) }
+                var draftCustomDomains by remember(aiProxy.customDomains) { mutableStateOf(aiProxy.customDomains) }
+                var newDomainInput by remember { mutableStateOf("") }
+
+                val hasUnsavedChanges = draftCountry != aiProxy.country ||
+                    draftPresets != aiProxy.presets.toSet() ||
+                    draftCustomDomains != aiProxy.customDomains
+
+                // Enable/Disable switch
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Прозрачный AI-прокси",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        val exitLine = if (aiProxy.exitIp.isNotBlank()) {
+                            "Psiphon: ${aiProxy.exitIp} (${aiProxy.exitCountry.ifBlank { aiProxy.country }})"
+                        } else {
+                            "Psiphon (${aiProxy.country}) + sing-box TPROXY"
+                        }
+                        Text(
+                            text = exitLine,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = aiProxy.enabled,
+                        onCheckedChange = onToggle,
+                        enabled = !busy
+                    )
+                }
+
+                // Services status pills
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    AiStatusMiniChip("Psiphon", aiProxy.psiphonStatus == "active", activeGreen, warningAmber)
+                    AiStatusMiniChip("sing-box", aiProxy.singboxStatus == "active", activeGreen, warningAmber)
+                    AiStatusMiniChip("TPROXY", aiProxy.tproxyStatus == "active", activeGreen, warningAmber)
+                }
+
+                // Exit country selector
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = "Страна выхода Psiphon (Европа и мир)",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        AI_PROXY_COUNTRIES.forEach { option ->
+                            FilterChip(
+                                selected = draftCountry == option.code,
+                                onClick = { draftCountry = option.code },
+                                enabled = !busy,
+                                label = { Text("${option.code} · ${option.label}") }
+                            )
+                        }
+                    }
+                }
+
+                // Domain presets
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = "Проксируемые сервисы",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        AI_PROXY_PRESETS.forEach { preset ->
+                            val selected = preset.id in draftPresets
+                            FilterChip(
+                                selected = selected,
+                                onClick = {
+                                    draftPresets = if (selected) {
+                                        draftPresets - preset.id
+                                    } else {
+                                        draftPresets + preset.id
+                                    }
+                                },
+                                enabled = !busy,
+                                label = { Text(preset.label) }
+                            )
+                        }
+                    }
+                }
+
+                // Custom domains
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "Свои домены",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    if (draftCustomDomains.isNotEmpty()) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            draftCustomDomains.forEach { domain ->
+                                InputChip(
+                                    selected = true,
+                                    onClick = { draftCustomDomains = draftCustomDomains - domain },
+                                    enabled = !busy,
+                                    label = { Text(domain, style = MaterialTheme.typography.labelSmall) },
+                                    trailingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Close,
+                                            contentDescription = "Удалить",
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                    }
+                                )
+                            }
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedTextField(
+                            value = newDomainInput,
+                            onValueChange = { newDomainInput = it },
+                            enabled = !busy,
+                            placeholder = { Text("example.com") },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                            modifier = Modifier.weight(1f)
+                        )
+                        FilledTonalButton(
+                            onClick = {
+                                val clean = newDomainInput.trim().lowercase().removePrefix(".")
+                                if (clean.contains(".") && !clean.contains(" ") && clean !in draftCustomDomains) {
+                                    draftCustomDomains = draftCustomDomains + clean
+                                    newDomainInput = ""
+                                }
+                            },
+                            enabled = !busy && newDomainInput.trim().contains("."),
+                            shape = RoundedCornerShape(GlwarpTokens.ButtonRadius)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Add,
+                                contentDescription = "Добавить",
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                }
+
+                if (hasUnsavedChanges) {
+                    Button(
+                        onClick = {
+                            onUpdateConfig(draftCountry, draftPresets.toList(), draftCustomDomains)
+                        },
+                        enabled = !busy,
+                        shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Применить настройки AI-прокси")
+                    }
+                }
+
+                // Action buttons: Check exit + Rotate IP
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = onCheck,
+                        enabled = !busy,
+                        shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Public,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Проверить выход", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    OutlinedButton(
+                        onClick = onRotateIp,
+                        enabled = !busy && aiProxy.enabled,
+                        shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Shuffle,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Сменить IP", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AiStatusMiniChip(
+    label: String,
+    ok: Boolean,
+    activeGreen: Color,
+    warningAmber: Color
+) {
+    val color = if (ok) activeGreen else warningAmber
+    Surface(
+        shape = RoundedCornerShape(999.dp),
+        color = color.copy(alpha = 0.14f)
+    ) {
+        Text(
+            text = if (ok) "$label ✓" else "$label ✕",
+            style = MaterialTheme.typography.labelSmall,
+            color = color,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ServerApiUpdateDialog(
+    initialHost: String,
+    updateState: ServerApiUpdateUiState,
+    onStartUpdate: (ServerApiUpdateRequest) -> Unit,
+    onCancelUpdate: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    var host by remember(initialHost) { mutableStateOf(initialHost) }
+    var sshPortText by remember { mutableStateOf("22") }
+    var username by remember { mutableStateOf("root") }
+    var authMethod by remember { mutableStateOf(VpsAuthMethod.PASSWORD) }
+    // Secrets strictly in volatile remember state
+    var password by remember { mutableStateOf("") }
+    var privateKeyPem by remember { mutableStateOf("") }
+    var privateKeyPassphrase by remember { mutableStateOf("") }
+    var showPassword by remember { mutableStateOf(false) }
+    var validationError by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(updateState.phase) {
+        if (updateState.phase == ServerApiUpdatePhase.SUCCESS) {
+            password = ""
+            privateKeyPem = ""
+            privateKeyPassphrase = ""
+        }
+    }
+
+    val formEnabled = !updateState.isRunning
+
+    AlertDialog(
+        onDismissRequest = { if (!updateState.isRunning) onDismiss() },
+        title = { Text("Обновление API сервера") },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "Обновит только glwarp-api и модуль AI-прокси. AmneziaWG, пиры, токен и TLS-сертификат останутся без изменений.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                OutlinedTextField(
+                    value = host,
+                    onValueChange = { host = it; validationError = null },
+                    enabled = formEnabled,
+                    label = { Text("IP или хост сервера") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(
+                        value = sshPortText,
+                        onValueChange = { sshPortText = it.filter(Char::isDigit).take(5); validationError = null },
+                        enabled = formEnabled,
+                        label = { Text("Порт") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.weight(0.4f)
+                    )
+                    OutlinedTextField(
+                        value = username,
+                        onValueChange = { username = it; validationError = null },
+                        enabled = formEnabled,
+                        label = { Text("Логин") },
+                        singleLine = true,
+                        modifier = Modifier.weight(0.6f)
+                    )
+                }
+
+                val methods = remember { VpsAuthMethod.entries }
+                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                    methods.forEachIndexed { idx, method ->
+                        SegmentedButton(
+                            selected = authMethod == method,
+                            onClick = { authMethod = method; validationError = null },
+                            enabled = formEnabled,
+                            shape = SegmentedButtonDefaults.itemShape(index = idx, count = methods.size)
+                        ) {
+                            Text(method.label, maxLines = 1)
+                        }
+                    }
+                }
+
+                if (authMethod == VpsAuthMethod.PASSWORD) {
+                    OutlinedTextField(
+                        value = password,
+                        onValueChange = { password = it; validationError = null },
+                        enabled = formEnabled,
+                        label = { Text("Пароль SSH") },
+                        singleLine = true,
+                        visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                        trailingIcon = {
+                            IconButton(onClick = { showPassword = !showPassword }) {
+                                Icon(
+                                    imageVector = if (showPassword) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                    contentDescription = null
+                                )
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                } else {
+                    OutlinedTextField(
+                        value = privateKeyPem,
+                        onValueChange = { privateKeyPem = it; validationError = null },
+                        enabled = formEnabled,
+                        label = { Text("Приватный SSH-ключ") },
+                        minLines = 3,
+                        maxLines = 5,
+                        textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = privateKeyPassphrase,
+                        onValueChange = { privateKeyPassphrase = it },
+                        enabled = formEnabled,
+                        label = { Text("Passphrase (необязательно)") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+
+                if (!validationError.isNullOrBlank()) {
+                    Text(
+                        text = validationError.orEmpty(),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+
+                if (updateState.phase != ServerApiUpdatePhase.IDLE) {
+                    if (updateState.isRunning) {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    }
+                    if (updateState.statusText.isNotBlank()) {
+                        Text(
+                            text = updateState.statusText,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = when (updateState.phase) {
+                                ServerApiUpdatePhase.ERROR -> MaterialTheme.colorScheme.error
+                                ServerApiUpdatePhase.SUCCESS -> MaterialTheme.colorScheme.primary
+                                else -> MaterialTheme.colorScheme.onSurface
+                            }
+                        )
+                    }
+                    if (updateState.logs.isNotEmpty()) {
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 140.dp),
+                            shape = RoundedCornerShape(8.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerHighest
+                        ) {
+                            Text(
+                                text = updateState.logs.takeLast(12).joinToString("\n"),
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 10.sp,
+                                    lineHeight = 14.sp
+                                ),
+                                modifier = Modifier
+                                    .verticalScroll(rememberScrollState())
+                                    .padding(8.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            if (updateState.phase == ServerApiUpdatePhase.SUCCESS) {
+                Button(onClick = onDismiss) {
+                    Text("Готово")
+                }
+            } else {
+                Button(
+                    enabled = formEnabled,
+                    onClick = {
+                        val cleanHost = host.trim()
+                        val port = sshPortText.trim().toIntOrNull()
+                        val cleanUser = username.trim()
+                        val err = when {
+                            cleanHost.isEmpty() -> "Укажите IP или хост сервера."
+                            port == null || port !in 1..65535 -> "Некорректный SSH-порт."
+                            cleanUser.isEmpty() -> "Укажите логин SSH."
+                            authMethod == VpsAuthMethod.PASSWORD && password.isEmpty() -> "Введите пароль SSH."
+                            authMethod == VpsAuthMethod.SSH_KEY && privateKeyPem.isBlank() -> "Вставьте приватный SSH-ключ."
+                            else -> null
+                        }
+                        if (err != null) {
+                            validationError = err
+                        } else {
+                            validationError = null
+                            onStartUpdate(
+                                ServerApiUpdateRequest(
+                                    host = cleanHost,
+                                    sshPort = port ?: 22,
+                                    username = cleanUser,
+                                    authMethod = authMethod,
+                                    password = if (authMethod == VpsAuthMethod.PASSWORD) password else "",
+                                    privateKeyPem = if (authMethod == VpsAuthMethod.SSH_KEY) privateKeyPem else "",
+                                    privateKeyPassphrase = if (authMethod == VpsAuthMethod.SSH_KEY) privateKeyPassphrase else ""
+                                )
+                            )
+                        }
+                    }
+                ) {
+                    Text(if (updateState.phase == ServerApiUpdatePhase.ERROR) "Повторить" else "Обновить")
+                }
+            }
+        },
+        dismissButton = {
+            if (updateState.isRunning) {
+                TextButton(onClick = onCancelUpdate) {
+                    Text("Прервать")
+                }
+            } else {
+                TextButton(onClick = onDismiss) {
+                    Text("Закрыть")
+                }
+            }
+        }
+    )
+}
+
+private fun extractHostFromApiUrl(apiBaseUrl: String): String {
+    val clean = apiBaseUrl.trim()
+        .removePrefix("https://")
+        .removePrefix("http://")
+        .substringBefore('/')
+    return if (clean.startsWith("[")) {
+        clean.substringAfter("[").substringBefore("]")
+    } else {
+        clean.substringBefore(':')
+    }
 }
 
 private fun sanitizeFileName(raw: String): String =

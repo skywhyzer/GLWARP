@@ -326,4 +326,123 @@ class ServerApiClientTest {
             ServerApiClient.mapException(SSLPeerUnverifiedException("Несовпадение TLS-сертификата сервера (leaf)"))
         )
     }
+
+    @Test
+    fun `parseStatusJson preserves backward compatibility for old API without ai_proxy`() {
+        val legacyJson = """
+            {
+              "server": {
+                "external_ip": "198.51.100.7",
+                "listen_port": 443,
+                "awg_status": "active"
+              },
+              "peers": []
+            }
+        """.trimIndent()
+
+        val snapshot = ServerApiClient.parseStatusJson(legacyJson, fetchedAtMillis = 100L)
+        assertEquals(1, snapshot.apiVersion)
+        assertEquals(null, snapshot.aiProxy)
+        assertFalse(snapshot.supportsAiProxy)
+    }
+
+    @Test
+    fun `parseStatusJson parses api_version 2 and ai_proxy block`() {
+        val json = """
+            {
+              "api_version": 2,
+              "server": {
+                "external_ip": "203.0.113.55",
+                "listen_port": 443,
+                "awg_status": "active"
+              },
+              "ai_proxy": {
+                "installed": true,
+                "enabled": true,
+                "country": "NL",
+                "presets": ["google_ai", "openai"],
+                "custom_domains": ["perplexity.ai"],
+                "psiphon_status": "active",
+                "singbox_status": "active",
+                "tproxy_status": "active",
+                "exit_ip": "185.100.87.1",
+                "exit_country": "NL"
+              }
+            }
+        """.trimIndent()
+
+        val snapshot = ServerApiClient.parseStatusJson(json, fetchedAtMillis = 200L)
+        assertEquals(2, snapshot.apiVersion)
+        assertTrue(snapshot.supportsAiProxy)
+        val ai = snapshot.aiProxy!!
+        assertTrue(ai.installed)
+        assertTrue(ai.enabled)
+        assertEquals("NL", ai.country)
+        assertEquals(listOf("google_ai", "openai"), ai.presets)
+        assertEquals(listOf("perplexity.ai"), ai.customDomains)
+        assertEquals("active", ai.psiphonStatus)
+        assertEquals("active", ai.singboxStatus)
+        assertEquals("active", ai.tproxyStatus)
+        assertEquals("185.100.87.1", ai.exitIp)
+        assertEquals("NL", ai.exitCountry)
+    }
+
+    @Test
+    fun `parseAiProxyCheckJson parses direct and psiphon probe results`() {
+        val json = """
+            {
+              "needs_ai_proxy": true,
+              "direct": {
+                "ip": "203.0.113.55",
+                "google_country": "RU",
+                "youtube_country": "RU",
+                "google_status": 429,
+                "google_sorry": true,
+                "gemini_status": 302,
+                "gemini_ok": false,
+                "chatgpt_status": 403,
+                "chatgpt_ok": false,
+                "claude_status": 200,
+                "claude_ok": true
+              },
+              "psiphon": {
+                "active": true,
+                "exit_ip": "185.100.87.9",
+                "exit_country": "DE",
+                "google_status": 200,
+                "google_sorry": false,
+                "youtube_country": "DE",
+                "ok": true
+              },
+              "ai_proxy": {
+                "installed": true,
+                "enabled": true,
+                "country": "DE",
+                "presets": ["google_ai"],
+                "custom_domains": [],
+                "psiphon_status": "active",
+                "singbox_status": "active",
+                "tproxy_status": "active",
+                "exit_ip": "185.100.87.9",
+                "exit_country": "DE"
+              }
+            }
+        """.trimIndent()
+
+        val res = ServerApiClient.parseAiProxyCheckJson(json, checkedAtMillis = 500L)
+        assertTrue(res.needsAiProxy)
+        assertEquals("RU", res.direct.googleCountry)
+        assertEquals(429, res.direct.googleStatus)
+        assertTrue(res.direct.googleSorry)
+        assertFalse(res.direct.geminiOk)
+        assertTrue(res.direct.claudeOk)
+        val ps = res.psiphon!!
+        assertTrue(ps.active)
+        assertTrue(ps.ok)
+        assertEquals("185.100.87.9", ps.exitIp)
+        assertEquals("DE", ps.exitCountry)
+        assertEquals(200, ps.googleStatus)
+        assertEquals("DE", ps.youtubeCountry)
+        assertEquals("DE", res.aiProxy?.country)
+    }
 }

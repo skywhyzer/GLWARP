@@ -73,13 +73,184 @@ data class ServerAwgParams(
     val randomTrailers: Boolean = false
 )
 
+const val DEFAULT_AI_PROXY_COUNTRY = "NL"
+
+data class AiProxyCountryOption(
+    val code: String,
+    val label: String,
+    val isEurope: Boolean
+)
+
+val AI_PROXY_COUNTRIES: List<AiProxyCountryOption> = listOf(
+    AiProxyCountryOption("NL", "Нидерланды", true),
+    AiProxyCountryOption("DE", "Германия", true),
+    AiProxyCountryOption("GB", "Великобритания", true),
+    AiProxyCountryOption("FR", "Франция", true),
+    AiProxyCountryOption("CH", "Швейцария", true),
+    AiProxyCountryOption("SE", "Швеция", true),
+    AiProxyCountryOption("FI", "Финляндия", true),
+    AiProxyCountryOption("AT", "Австрия", true),
+    AiProxyCountryOption("US", "США", false),
+    AiProxyCountryOption("CA", "Канада", false),
+    AiProxyCountryOption("JP", "Япония", false),
+    AiProxyCountryOption("SG", "Сингапур", false)
+)
+
+data class AiProxyPresetOption(
+    val id: String,
+    val label: String,
+    val description: String
+)
+
+val AI_PROXY_PRESETS: List<AiProxyPresetOption> = listOf(
+    AiProxyPresetOption("google_ai", "Google AI / Gemini", "Gemini, AI Studio, NotebookLM, Antigravity, Labs"),
+    AiProxyPresetOption("openai", "OpenAI / ChatGPT", "ChatGPT, OpenAI API, Sora"),
+    AiProxyPresetOption("claude", "Claude / Anthropic", "Claude AI, Anthropic")
+)
+
+data class AiProxyStatus(
+    val installed: Boolean = false,
+    val enabled: Boolean = false,
+    val country: String = DEFAULT_AI_PROXY_COUNTRY,
+    val presets: List<String> = listOf("google_ai"),
+    val customDomains: List<String> = emptyList(),
+    val psiphonStatus: String = "inactive",
+    val singboxStatus: String = "inactive",
+    val tproxyStatus: String = "inactive",
+    val exitIp: String = "",
+    val exitCountry: String = ""
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("installed", installed)
+        put("enabled", enabled)
+        put("country", country)
+        put("presets", JSONArray(presets))
+        put("customDomains", JSONArray(customDomains))
+        put("psiphonStatus", psiphonStatus)
+        put("singboxStatus", singboxStatus)
+        put("tproxyStatus", tproxyStatus)
+        put("exitIp", exitIp)
+        put("exitCountry", exitCountry)
+    }
+
+    companion object {
+        fun fromJson(obj: JSONObject): AiProxyStatus {
+            val presetsArr = obj.optJSONArray("presets")
+            val presets = buildList {
+                if (presetsArr != null) {
+                    for (i in 0 until presetsArr.length()) {
+                        val v = presetsArr.optString(i, "").trim()
+                        if (v.isNotEmpty()) add(v)
+                    }
+                }
+            }
+            val customArr = obj.optJSONArray("customDomains") ?: obj.optJSONArray("custom_domains")
+            val custom = buildList {
+                if (customArr != null) {
+                    for (i in 0 until customArr.length()) {
+                        val v = customArr.optString(i, "").trim()
+                        if (v.isNotEmpty()) add(v)
+                    }
+                }
+            }
+            return AiProxyStatus(
+                installed = obj.optBoolean("installed", false),
+                enabled = obj.optBoolean("enabled", false),
+                country = obj.optString("country", DEFAULT_AI_PROXY_COUNTRY).ifBlank { DEFAULT_AI_PROXY_COUNTRY },
+                presets = presets,
+                customDomains = custom,
+                psiphonStatus = obj.optString("psiphonStatus", obj.optString("psiphon_status", "inactive")),
+                singboxStatus = obj.optString("singboxStatus", obj.optString("singbox_status", "inactive")),
+                tproxyStatus = obj.optString("tproxyStatus", obj.optString("tproxy_status", "inactive")),
+                exitIp = obj.optString("exitIp", obj.optString("exit_ip", "")),
+                exitCountry = obj.optString("exitCountry", obj.optString("exit_country", ""))
+            )
+        }
+    }
+}
+
+data class AiProxyDirectCheck(
+    val ip: String = "",
+    val googleCountry: String = "",
+    val youtubeCountry: String = "",
+    val googleStatus: Int = 0,
+    val googleSorry: Boolean = false,
+    val geminiStatus: Int = 0,
+    val geminiOk: Boolean = false,
+    val chatgptStatus: Int = 0,
+    val chatgptOk: Boolean = false,
+    val claudeStatus: Int = 0,
+    val claudeOk: Boolean = false
+)
+
+data class AiProxyTunnelCheck(
+    val active: Boolean = false,
+    val exitIp: String = "",
+    val exitCountry: String = "",
+    val googleStatus: Int = 0,
+    val googleSorry: Boolean = false,
+    val youtubeCountry: String = "",
+    val ok: Boolean = false
+)
+
+data class AiProxyCheckResult(
+    val needsAiProxy: Boolean = false,
+    val direct: AiProxyDirectCheck = AiProxyDirectCheck(),
+    val psiphon: AiProxyTunnelCheck? = null,
+    val aiProxy: AiProxyStatus? = null,
+    val checkedAtMillis: Long = 0L
+)
+
+data class ServerApiUpdateRequest(
+    val host: String,
+    val sshPort: Int = 22,
+    val username: String = "root",
+    val authMethod: VpsAuthMethod = VpsAuthMethod.PASSWORD,
+    val password: String = "",
+    val privateKeyPem: String = "",
+    val privateKeyPassphrase: String = ""
+) {
+    override fun toString(): String =
+        "ServerApiUpdateRequest(" +
+            "host='$host', " +
+            "sshPort=$sshPort, " +
+            "username='$username', " +
+            "authMethod=$authMethod, " +
+            "password=<redacted>, " +
+            "privateKeyPem=<redacted>, " +
+            "privateKeyPassphrase=<redacted>" +
+            ")"
+}
+
+enum class ServerApiUpdatePhase {
+    IDLE,
+    RUNNING,
+    SUCCESS,
+    ERROR
+}
+
+data class ServerApiUpdateUiState(
+    val phase: ServerApiUpdatePhase = ServerApiUpdatePhase.IDLE,
+    val statusText: String = "",
+    val logs: List<String> = emptyList(),
+    val errorMessage: String? = null
+) {
+    val isRunning: Boolean
+        get() = phase == ServerApiUpdatePhase.RUNNING
+}
+
 data class ServerStatusSnapshot(
     val fetchedAtMillis: Long = 0L,
+    val apiVersion: Int = 1,
     val server: ServerInfo = ServerInfo(),
     val traffic: ServerTrafficInfo = ServerTrafficInfo(),
     val peers: List<ServerPeerInfo> = emptyList(),
-    val awg: ServerAwgParams = ServerAwgParams()
+    val awg: ServerAwgParams = ServerAwgParams(),
+    val aiProxy: AiProxyStatus? = null
 ) {
+    val supportsAiProxy: Boolean
+        get() = apiVersion >= 2 || aiProxy != null
+
     val activePeerCount: Int
         get() = peers.count { it.active }
 
@@ -88,6 +259,7 @@ data class ServerStatusSnapshot(
 
     fun toJson(): JSONObject = JSONObject().apply {
         put("fetchedAtMillis", fetchedAtMillis)
+        put("apiVersion", apiVersion)
         put(
             "server",
             JSONObject().apply {
@@ -152,6 +324,9 @@ data class ServerStatusSnapshot(
                 put("randomTrailers", awg.randomTrailers)
             }
         )
+        if (aiProxy != null) {
+            put("aiProxy", aiProxy.toJson())
+        }
     }
 
     companion object {
@@ -160,6 +335,7 @@ data class ServerStatusSnapshot(
             val trafficObj = obj.optJSONObject("traffic") ?: JSONObject()
             val peersArr = obj.optJSONArray("peers")
             val awgObj = obj.optJSONObject("awg") ?: JSONObject()
+            val aiProxyObj = obj.optJSONObject("aiProxy") ?: obj.optJSONObject("ai_proxy")
 
             val peers = buildList {
                 if (peersArr != null) {
@@ -186,6 +362,7 @@ data class ServerStatusSnapshot(
 
             return ServerStatusSnapshot(
                 fetchedAtMillis = obj.optLong("fetchedAtMillis", 0L).coerceAtLeast(0L),
+                apiVersion = obj.optInt("apiVersion", obj.optInt("api_version", 1)).coerceAtLeast(1),
                 server = ServerInfo(
                     externalIp = serverObj.optSafeString("externalIp"),
                     listenPort = serverObj.optInt("listenPort", 443),
@@ -222,7 +399,8 @@ data class ServerStatusSnapshot(
                     contentPaddingAddition = awgObj.optSafeString("contentPaddingAddition"),
                     mtu = awgObj.optInt("mtu", 1280),
                     randomTrailers = awgObj.optBoolean("randomTrailers", false)
-                )
+                ),
+                aiProxy = aiProxyObj?.let { AiProxyStatus.fromJson(it) }
             )
         }
 
@@ -264,7 +442,12 @@ data class SelfHostedServerUiState(
     val isLoading: Boolean = false,
     val isMutating: Boolean = false,
     val errorMessage: String? = null,
-    val lastCreatedClient: ServerCreatedClientResult? = null
+    val lastCreatedClient: ServerCreatedClientResult? = null,
+    val aiProxyCheck: AiProxyCheckResult? = null,
+    val isCheckingAiProxy: Boolean = false,
+    val isAiProxyMutating: Boolean = false,
+    val aiProxyErrorMessage: String? = null,
+    val apiUpdateState: ServerApiUpdateUiState = ServerApiUpdateUiState()
 )
 
 interface SelfHostedServerStore {

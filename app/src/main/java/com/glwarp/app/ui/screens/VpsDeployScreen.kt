@@ -3,6 +3,7 @@ package com.glwarp.app.ui.screens
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -62,6 +63,7 @@ import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -84,7 +86,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.glwarp.app.core.VpsDeployEngine
+import com.glwarp.app.model.AI_PROXY_COUNTRIES
+import com.glwarp.app.model.DEFAULT_AI_PROXY_COUNTRY
 import com.glwarp.app.model.GeneratedConfig
+import com.glwarp.app.model.SelfHostedServerUiState
 import com.glwarp.app.model.VpsAuthMethod
 import com.glwarp.app.model.VpsDeployPhase
 import com.glwarp.app.model.VpsDeployRequest
@@ -110,6 +115,7 @@ private enum class VpsPortPreset(val label: String, val port: Int?) {
 @Composable
 fun VpsDeployScreen(
     deployState: VpsDeployUiState,
+    selfHostedServerState: SelfHostedServerUiState = SelfHostedServerUiState(),
     onStartDeploy: (VpsDeployRequest) -> Unit,
     onCancelDeploy: () -> Unit,
     onResetDeploy: () -> Unit,
@@ -118,6 +124,7 @@ fun VpsDeployScreen(
     onImportConfig: () -> Unit,
     onConnectDeployed: (GeneratedConfig) -> Unit,
     onShowConfig: (GeneratedConfig) -> Unit,
+    onInstallAiProxyAfterDeploy: (country: String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var activeTab by rememberSaveable { mutableStateOf(VpsDeployTab.AUTO_SSH) }
@@ -132,6 +139,8 @@ fun VpsDeployScreen(
     var customUdpPortText by rememberSaveable { mutableStateOf("") }
     var selectedMask by rememberSaveable { mutableStateOf(VpsMaskOption.QUIC) }
     var customSniDomain by rememberSaveable { mutableStateOf("") }
+    var enableAiProxy by rememberSaveable { mutableStateOf(false) }
+    var aiProxyCountry by rememberSaveable { mutableStateOf(DEFAULT_AI_PROXY_COUNTRY) }
 
     // CRITICAL SECURITY: secrets MUST use remember { mutableStateOf("") }, NEVER rememberSaveable.
     var password by remember { mutableStateOf("") }
@@ -206,7 +215,9 @@ fun VpsDeployScreen(
                     } else {
                         ""
                     },
-                    profileName = profileName.trim()
+                    profileName = profileName.trim(),
+                    enableAiProxy = enableAiProxy,
+                    aiProxyCountry = aiProxyCountry
                 )
             )
         }
@@ -303,6 +314,12 @@ fun VpsDeployScreen(
                 onSelectMask = { selectedMask = it },
                 customSniDomain = customSniDomain,
                 onCustomSniDomainChange = { customSniDomain = it },
+                enableAiProxy = enableAiProxy,
+                onEnableAiProxyChange = { enableAiProxy = it },
+                aiProxyCountry = aiProxyCountry,
+                onAiProxyCountryChange = { aiProxyCountry = it },
+                selfHostedServerState = selfHostedServerState,
+                onInstallAiProxyAfterDeploy = { onInstallAiProxyAfterDeploy(aiProxyCountry) },
                 validationError = validationError,
                 deployState = deployState,
                 logsExpanded = logsExpanded,
@@ -361,6 +378,12 @@ private fun AutoSshDeployContent(
     onSelectMask: (VpsMaskOption) -> Unit,
     customSniDomain: String,
     onCustomSniDomainChange: (String) -> Unit,
+    enableAiProxy: Boolean,
+    onEnableAiProxyChange: (Boolean) -> Unit,
+    aiProxyCountry: String,
+    onAiProxyCountryChange: (String) -> Unit,
+    selfHostedServerState: SelfHostedServerUiState,
+    onInstallAiProxyAfterDeploy: () -> Unit,
     validationError: String?,
     deployState: VpsDeployUiState,
     logsExpanded: Boolean,
@@ -687,6 +710,63 @@ private fun AutoSshDeployContent(
                     )
                 }
             }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Text(
+                            text = "Установить AI-прокси (Psiphon для Gemini/ИИ)",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = "Прозрачный обход гео-блокировок Google Gemini, ChatGPT и Claude прямо на VPS",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Switch(
+                        checked = enableAiProxy,
+                        onCheckedChange = onEnableAiProxyChange,
+                        enabled = formEnabled
+                    )
+                }
+
+                AnimatedVisibility(visible = enableAiProxy) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = "Страна выхода Psiphon (рекомендуется Европа):",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            AI_PROXY_COUNTRIES.forEach { option ->
+                                FilterChip(
+                                    selected = aiProxyCountry == option.code,
+                                    onClick = { onAiProxyCountryChange(option.code) },
+                                    enabled = formEnabled,
+                                    label = { Text("${option.code} · ${option.label}") }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -775,8 +855,11 @@ private fun AutoSshDeployContent(
     if (deployState.phase == VpsDeployPhase.SUCCESS && deployedConfig != null) {
         VpsDeploySuccessCard(
             config = deployedConfig,
+            selfHostedServerState = selfHostedServerState,
+            aiProxyCountry = aiProxyCountry,
             onConnectDeployed = { onConnectDeployed(deployedConfig) },
-            onShowConfig = { onShowConfig(deployedConfig) }
+            onShowConfig = { onShowConfig(deployedConfig) },
+            onInstallAiProxyAfterDeploy = onInstallAiProxyAfterDeploy
         )
     }
 }
@@ -999,12 +1082,18 @@ private fun VpsDeployProgressCard(
 @Composable
 private fun VpsDeploySuccessCard(
     config: GeneratedConfig,
+    selfHostedServerState: SelfHostedServerUiState,
+    aiProxyCountry: String,
     onConnectDeployed: () -> Unit,
-    onShowConfig: () -> Unit
+    onShowConfig: () -> Unit,
+    onInstallAiProxyAfterDeploy: () -> Unit
 ) {
     val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
     val accent = if (isDark) Color(0xFF5CE08E) else Color(0xFF1E7E45)
+    val warningAmber = if (isDark) Color(0xFFFFB74D) else Color(0xFFEF6C00)
     val endpoint = config.extractEndpoint().orEmpty().ifBlank { "—" }
+    val aiCheck = selfHostedServerState.aiProxyCheck
+    val aiInstalled = selfHostedServerState.status?.aiProxy?.installed == true
 
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -1044,6 +1133,43 @@ private fun VpsDeploySuccessCard(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
+                }
+            }
+
+            if (aiCheck != null && aiCheck.needsAiProxy && !aiInstalled) {
+                val countryLabel = aiCheck.direct.googleCountry.ifBlank { "ограниченный регион" }
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    color = warningAmber.copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, warningAmber.copy(alpha = 0.45f))
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "Google определяет этот VPS как $countryLabel — Gemini недоступен напрямую. Можно сразу включить AI-прокси ($aiProxyCountry).",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        FilledTonalButton(
+                            onClick = onInstallAiProxyAfterDeploy,
+                            enabled = !selfHostedServerState.isAiProxyMutating,
+                            shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                if (selfHostedServerState.isAiProxyMutating) {
+                                    "Установка AI-прокси…"
+                                } else {
+                                    "Установить и включить AI-прокси ($aiProxyCountry)"
+                                }
+                            )
+                        }
+                    }
                 }
             }
 

@@ -409,6 +409,30 @@ class VpsDeployEngineTest {
         assertTrue(content.contains("glwarp-monitor.timer"))
         assertTrue(content.contains("---GLWARP-API-BEGIN---"))
         assertTrue(content.contains("---GLWARP-API-END---"))
+        assertTrue(content.contains("--enable-ai-proxy"))
+        assertTrue(content.contains("--ai-proxy-country"))
+        assertTrue(content.contains("--update-api-only"))
+        assertTrue(content.contains("/api/glwarp/ai-proxy/check"))
+        assertTrue(content.contains("psiphon-tunnel-core"))
+        assertTrue(content.contains("warp_tproxy"))
+        assertTrue(content.contains("robinfrontend-pa.googleapis.com"))
+    }
+
+    @Test
+    fun `buildInstallCommand supports enableAiProxy and buildUpdateApiOnlyCommand uses update-api-only`() {
+        val aiCmd = VpsDeployEngine.buildInstallCommand(
+            runnerPrefix = "",
+            portArg = "443",
+            endpointHost = "203.0.113.10",
+            sshPort = 22,
+            enableAiProxy = true,
+            aiProxyCountry = "DE"
+        )
+        assertTrue(aiCmd.contains("--enable-ai-proxy --ai-proxy-country DE"))
+
+        val updCmd = VpsDeployEngine.buildUpdateApiOnlyCommand(runnerPrefix = "sudo -n ")
+        assertTrue(updCmd.contains("sudo -n bash /tmp/glwarp-install-awg31.sh --non-interactive --update-api-only"))
+        assertTrue(updCmd.contains("rm -f /tmp/glwarp-install-awg31.sh"))
     }
 
     @Test

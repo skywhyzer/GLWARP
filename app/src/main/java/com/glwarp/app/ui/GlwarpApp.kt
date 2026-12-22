@@ -622,6 +622,7 @@ fun GlwarpApp(
 
             AppRoute.VPS_DEPLOY -> VpsDeployScreen(
                 deployState = vpsDeployState,
+                selfHostedServerState = selfHostedServerState,
                 onStartDeploy = viewModel::onStartVpsDeploy,
                 onCancelDeploy = viewModel::onCancelVpsDeploy,
                 onResetDeploy = viewModel::onResetVpsDeploy,
@@ -637,6 +638,9 @@ fun GlwarpApp(
                     viewModel.onConnectDeployedVps(cfg)
                 },
                 onShowConfig = viewModel::onOpenHistoryItem,
+                onInstallAiProxyAfterDeploy = { country ->
+                    viewModel.onInstallServerAiProxy(country = country)
+                },
                 modifier = contentModifier
             )
         }
@@ -736,7 +740,15 @@ fun GlwarpApp(
                 showSelfHostedSheet = false
                 viewModel.navigateTo(AppRoute.DIAGNOSTICS)
                 viewModel.onRunDiagnostics()
-            }
+            },
+            onCheckAiProxy = { viewModel.onCheckServerAiProxy(silent = false) },
+            onInstallAiProxy = viewModel::onInstallServerAiProxy,
+            onToggleAiProxy = viewModel::onToggleServerAiProxy,
+            onUpdateAiProxyConfig = viewModel::onUpdateServerAiProxyConfig,
+            onRotateAiProxyIp = viewModel::onRotateServerAiProxyIp,
+            onStartServerApiUpdate = viewModel::onStartServerApiUpdate,
+            onCancelServerApiUpdate = viewModel::onCancelServerApiUpdate,
+            onResetServerApiUpdate = viewModel::onResetServerApiUpdate
         )
     }
 }
