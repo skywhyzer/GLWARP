@@ -232,6 +232,7 @@ adb install -r app\build\outputs\apk\release\app-release.apk
 
 ## 📄 Лицензии
 
+- Проект **GLWARP** распространяется по лицензии **[GNU General Public License v3.0 (GPLv3)](LICENSE)**.
 - Встроенное ядро **[`sing-box`](https://github.com/SagerNet/sing-box)** (`libglbox.so`, процесс `:glbox`, исходники моста в `tunnel/tools/libglbox/`) распространяется по лицензии **[GNU General Public License v3.0 (GPLv3)](https://www.gnu.org/licenses/gpl-3.0.html)**.
 - Полный список сторонних компонентов и их лицензий: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
