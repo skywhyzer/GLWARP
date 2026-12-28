@@ -24,6 +24,8 @@ import com.glwarp.app.core.ServerApiException
 import com.glwarp.app.core.SettingsTunerEngine
 import com.glwarp.app.core.UpdateApkInstaller
 import com.glwarp.app.core.UpdateCheckResult
+import com.glwarp.app.core.VlessSubscriptionFetcher
+import com.glwarp.app.core.VlessUriParser
 import com.glwarp.app.core.VpsDeployEngine
 import com.glwarp.app.core.WarpApiClient
 import com.glwarp.app.core.WarpEndpointScanner
@@ -34,6 +36,7 @@ import com.glwarp.app.data.ProtonSessionRepository
 import com.glwarp.app.data.RoscomGeoIpRepository
 import com.glwarp.app.data.SelfHostedServerRepository
 import com.glwarp.app.data.SettingsRepository
+import com.glwarp.app.data.VlessRepository
 import com.glwarp.app.model.AppBackStack
 import com.glwarp.app.model.AppRoute
 import com.glwarp.app.model.AppSplitMode
@@ -85,6 +88,10 @@ import com.glwarp.app.model.WarpScannerUiState
 import com.glwarp.app.model.TunnelVerificationState
 import com.glwarp.app.model.UpdateCheckState
 import com.glwarp.app.model.UpdateInstallState
+import com.glwarp.app.model.VlessCascadeMode
+import com.glwarp.app.model.VlessNode
+import com.glwarp.app.model.VlessSubscription
+import com.glwarp.app.model.VlessUiState
 import com.glwarp.app.model.VpnConnectionState
 import com.glwarp.app.model.VpnProvider
 import com.glwarp.app.model.VpnStatus
@@ -104,7 +111,12 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -158,7 +170,7 @@ data class GlwarpUiState(
 
     val activeBottomTab: AppRoute
         get() = when (currentRoute) {
-            AppRoute.CONNECT, AppRoute.DIAGNOSTICS, AppRoute.SETTINGS_TUNER, AppRoute.WARP_SCANNER -> AppRoute.CONNECT
+            AppRoute.CONNECT, AppRoute.DIAGNOSTICS, AppRoute.SETTINGS_TUNER, AppRoute.WARP_SCANNER, AppRoute.VLESS -> AppRoute.CONNECT
             AppRoute.MY_SERVER -> AppRoute.MY_SERVER
             AppRoute.VPS_DEPLOY -> if (AppRoute.MY_SERVER in backStack) AppRoute.MY_SERVER else AppRoute.CONFIGS
             AppRoute.CONFIGS, AppRoute.GENERATOR -> AppRoute.CONFIGS
@@ -253,6 +265,9 @@ class GlwarpViewModel(
     val selfHostedServerState: StateFlow<SelfHostedServerUiState> = _selfHostedServerState.asStateFlow()
     private val geoIpRepo = RoscomGeoIpRepository.getInstance(appContext)
     val geoIpState: StateFlow<GeoIpUiState> = geoIpRepo.state
+    private val vlessRepo = VlessRepository(appContext)
+    private val _vlessState = MutableStateFlow(VlessUiState())
+    val vlessState: StateFlow<VlessUiState> = _vlessState.asStateFlow()
     private val _diagnosticReport = MutableStateFlow(DiagnosticReport())
     val diagnosticReport: StateFlow<DiagnosticReport> = _diagnosticReport.asStateFlow()
 
@@ -317,6 +332,8 @@ class GlwarpViewModel(
     private var pendingStartTuner: Boolean = false
     private var pendingTunerIgnoreWhitelist: Boolean = false
     private var pendingConnectSavedRecipe: Boolean = false
+    private var pendingConnectVlessNodeId: String? = null
+    private var vlessTestJob: Job? = null
     private var lastPersistedVerifiedConfigKey: String? = null
     private var lastWarpConfigId: String? = null
     private var lastProtonConfigId: String? = null
@@ -335,6 +352,10 @@ class GlwarpViewModel(
     private var lastVpnStateForPoolEviction: VpnConnectionState? = null
 
     init {
+        viewModelScope.launch(Dispatchers.IO) {
+            val loadedVless = vlessRepo.load()
+            _vlessState.value = loadedVless
+        }
         viewModelScope.launch {
             settingsRepo.settings.collect { settings ->
                 _uiState.update { it.copy(settings = settings) }
@@ -387,6 +408,22 @@ class GlwarpViewModel(
                     (status.state == VpnConnectionState.CONNECTED || status.state == VpnConnectionState.DISCONNECTED)
                 ) {
                     serverApiClient.evictConnectionPools()
+                    if (selfHostedServerStore.currentConfig().isConfigured) {
+                        val ui = _uiState.value
+                        val effectiveProvider = ui.selectedAwgConfig?.provider ?: settingsRepo.settings.value.provider
+                        val isRelevantRoute = ui.currentRoute == AppRoute.MY_SERVER ||
+                            (ui.currentRoute == AppRoute.CONNECT && effectiveProvider == VpnProvider.SELF_HOSTED)
+                        if (isRelevantRoute) {
+                            val shState = _selfHostedServerState.value
+                            val statusSnapshot = shState.status
+                            val needsRefresh = shState.errorMessage != null ||
+                                statusSnapshot == null ||
+                                (System.currentTimeMillis() - statusSnapshot.fetchedAtMillis) > SELF_HOSTED_CACHE_FRESH_MS
+                            if (needsRefresh) {
+                                onRefreshSelfHostedStatus(force = true)
+                            }
+                        }
+                    }
                 }
                 _uiState.update { it.copy(vpnStatus = status) }
                 val active = status.activeConfig
@@ -909,6 +946,7 @@ class GlwarpViewModel(
         val shouldStartTuner = pendingStartTuner
         val tunerIgnoreWhitelist = pendingTunerIgnoreWhitelist
         val shouldConnectSavedRecipe = pendingConnectSavedRecipe
+        val vlessNodeToConnect = pendingConnectVlessNodeId
         pendingQuickConnect = false
         pendingForceGenerateNew = false
         pendingQuickConnectSuccessMessage = null
@@ -918,12 +956,14 @@ class GlwarpViewModel(
         pendingStartTuner = false
         pendingTunerIgnoreWhitelist = false
         pendingConnectSavedRecipe = false
+        pendingConnectVlessNodeId = null
 
         if (!granted) {
             notifyMessage("Разрешение на VPN не предоставлено", isError = true)
             return
         }
         when {
+            vlessNodeToConnect != null -> onConnectVless(vlessNodeToConnect)
             shouldStartTuner -> onStartSettingsTuner(ignoreWhitelist = tunerIgnoreWhitelist)
             shouldConnectSavedRecipe -> onConnectSavedNetworkRecipe()
             warpAutoPickTarget != null -> startGenerateWarpAndAutoPick(warpAutoPickTarget)
@@ -5558,6 +5598,262 @@ class GlwarpViewModel(
 
     fun buildWgUri(config: GeneratedConfig): String? = configGenerator.toWgUri(config)
 
+    // --- VLESS & WARP -> VLESS cascade ---
+
+    fun onOpenVless() {
+        navigateTo(AppRoute.VLESS)
+    }
+
+    fun onAddVlessSubscriptionOrLinks(input: String, customName: String = "") {
+        val clean = input.trim()
+        if (clean.isEmpty()) return
+
+        if (VlessUriParser.isHttpSubscriptionUrl(clean)) {
+            viewModelScope.launch {
+                _vlessState.update { it.copy(isLoadingSubscription = true, lastError = null) }
+                val existing = _vlessState.value.subscriptions.firstOrNull { it.url == clean }
+                val res = VlessSubscriptionFetcher.fetchSubscription(
+                    context = appContext,
+                    url = clean,
+                    existingId = existing?.id,
+                    customName = customName.ifBlank { null }
+                )
+                res.fold(
+                    onSuccess = { sub ->
+                        _vlessState.update { cur ->
+                            val updatedList = cur.subscriptions.filterNot { it.id == sub.id } + sub
+                            val nextSelected = cur.selectedNodeId
+                                ?.takeIf { id -> updatedList.any { s -> s.nodes.any { n -> n.id == id } } }
+                                ?: sub.nodes.firstOrNull()?.id
+                            cur.copy(
+                                subscriptions = updatedList,
+                                selectedNodeId = nextSelected,
+                                isLoadingSubscription = false,
+                                lastError = null
+                            )
+                        }
+                        vlessRepo.saveAsync(_vlessState.value)
+                        notifyMessage("Подписка «${sub.name}»: ${sub.nodes.size} серв.")
+                    },
+                    onFailure = { err ->
+                        val msg = err.message ?: "Не удалось загрузить подписку"
+                        _vlessState.update { it.copy(isLoadingSubscription = false, lastError = msg) }
+                        notifyMessage(msg, isError = true)
+                    }
+                )
+            }
+        } else {
+            val manualId = "manual-links"
+            val parsed = VlessUriParser.parseSubscriptionPayload(clean, manualId)
+            if (parsed.isEmpty()) {
+                val msg = "Не найдено валидных ссылок vless://"
+                _vlessState.update { it.copy(lastError = msg) }
+                notifyMessage(msg, isError = true)
+                return
+            }
+            _vlessState.update { cur ->
+                val existingManual = cur.subscriptions.firstOrNull { it.id == manualId }
+                val mergedNodes = ((existingManual?.nodes ?: emptyList()) + parsed).distinctBy { it.id }
+                val updatedManual = VlessSubscription(
+                    id = manualId,
+                    name = customName.ifBlank { existingManual?.name ?: "Ручные ссылки" },
+                    url = "",
+                    updatedAtMillis = System.currentTimeMillis(),
+                    nodes = mergedNodes
+                )
+                val updatedList = cur.subscriptions.filterNot { it.id == manualId } + updatedManual
+                cur.copy(
+                    subscriptions = updatedList,
+                    selectedNodeId = cur.selectedNodeId ?: parsed.first().id,
+                    lastError = null
+                )
+            }
+            vlessRepo.saveAsync(_vlessState.value)
+            notifyMessage("Добавлено серверов VLESS: ${parsed.size}")
+        }
+    }
+
+    fun onRefreshVlessSubscription(subscriptionId: String) {
+        val sub = _vlessState.value.subscriptions.firstOrNull { it.id == subscriptionId } ?: return
+        if (sub.url.isBlank()) return
+        onAddVlessSubscriptionOrLinks(sub.url, sub.name)
+    }
+
+    fun onDeleteVlessSubscription(subscriptionId: String) {
+        _vlessState.update { cur ->
+            val updated = cur.subscriptions.filterNot { it.id == subscriptionId }
+            val nextSelected = cur.selectedNodeId
+                ?.takeIf { id -> updated.any { s -> s.nodes.any { n -> n.id == id } } }
+                ?: updated.firstOrNull()?.nodes?.firstOrNull()?.id
+            cur.copy(subscriptions = updated, selectedNodeId = nextSelected)
+        }
+        vlessRepo.saveAsync(_vlessState.value)
+        notifyMessage("Подписка удалена")
+    }
+
+    fun onSelectVlessNode(nodeId: String) {
+        _vlessState.update { it.copy(selectedNodeId = nodeId, lastError = null) }
+        vlessRepo.saveAsync(_vlessState.value)
+    }
+
+    fun onSetVlessCascadeMode(mode: VlessCascadeMode) {
+        _vlessState.update { it.copy(cascadeMode = mode, lastError = null) }
+        vlessRepo.saveAsync(_vlessState.value)
+    }
+
+    fun onSetVlessWarpBridgeConfig(configId: String?) {
+        _vlessState.update { it.copy(warpBridgeConfigId = configId, lastError = null) }
+        vlessRepo.saveAsync(_vlessState.value)
+    }
+
+    private fun resolveWarpBridgeConfig(): GeneratedConfig? {
+        val history = _uiState.value.history
+        val warpConfigs = history.filter { it.provider == VpnProvider.CLOUDFLARE_WARP }
+        val explicitId = _vlessState.value.warpBridgeConfigId
+        return warpConfigs.firstOrNull { it.id == explicitId }
+            ?: _uiState.value.selectedAwgConfig?.takeIf { it.provider == VpnProvider.CLOUDFLARE_WARP }
+            ?: warpConfigs.firstOrNull()
+    }
+
+    private suspend fun ensureWarpBridgeConfigText(): String? {
+        resolveWarpBridgeConfig()?.let { return it.content }
+        // Auto-generate a fresh WARP profile so WARP -> VLESS works out of the box
+        val creds = runCatching { apiClient.fetchWarpConfig(forceRefresh = false) }.getOrNull() ?: return null
+        val generated = configGenerator.generateAmneziaWg(
+            variant = 2,
+            settings = _uiState.value.settings.copy(provider = VpnProvider.CLOUDFLARE_WARP),
+            creds = creds
+        )
+        historyRepo.add(generated)
+        _vlessState.update { it.copy(warpBridgeConfigId = generated.id) }
+        vlessRepo.saveAsync(_vlessState.value)
+        return generated.content
+    }
+
+    fun onTestVlessNode(nodeId: String) {
+        val node = _vlessState.value.allNodes.firstOrNull { it.id == nodeId } ?: return
+        viewModelScope.launch {
+            _vlessState.update { it.copy(testingNodeIds = it.testingNodeIds + nodeId) }
+            val mode = _vlessState.value.cascadeMode
+            val warpConf = if (mode == VlessCascadeMode.VIA_WARP) resolveWarpBridgeConfig()?.content else null
+            val delayMs = if (mode == VlessCascadeMode.VIA_WARP && warpConf == null) {
+                -1
+            } else {
+                vpnManager.testVlessLatency(node, mode, warpConf)
+            }
+            updateVlessNodePing(nodeId, delayMs)
+            _vlessState.update { it.copy(testingNodeIds = it.testingNodeIds - nodeId) }
+        }
+    }
+
+    fun onTestAllVlessNodes() {
+        val nodes = _vlessState.value.allNodes
+        if (nodes.isEmpty()) return
+        vlessTestJob?.cancel()
+        vlessTestJob = viewModelScope.launch {
+            _vlessState.update { it.copy(isTestingAll = true) }
+            val mode = _vlessState.value.cascadeMode
+            val warpConf = if (mode == VlessCascadeMode.VIA_WARP) ensureWarpBridgeConfigText() else null
+            // In VIA_WARP mode all probes share one WireGuard PrivateKey, so run sequentially
+            // to prevent Cloudflare WARP from kicking parallel sessions with the same key.
+            val concurrency = if (mode == VlessCascadeMode.VIA_WARP) 1 else 8
+            val probeTimeoutMs = if (mode == VlessCascadeMode.VIA_WARP) 5000 else 3500
+            val semaphore = Semaphore(concurrency)
+            try {
+                coroutineScope {
+                    nodes.map { node ->
+                        async(Dispatchers.IO) {
+                            semaphore.withPermit {
+                                ensureActive()
+                                _vlessState.update { it.copy(testingNodeIds = it.testingNodeIds + node.id) }
+                                val delayMs = if (mode == VlessCascadeMode.VIA_WARP && warpConf == null) {
+                                    -1
+                                } else {
+                                    vpnManager.testVlessLatency(node, mode, warpConf, timeoutMs = probeTimeoutMs)
+                                }
+                                updateVlessNodePing(node.id, delayMs)
+                                _vlessState.update { it.copy(testingNodeIds = it.testingNodeIds - node.id) }
+                            }
+                        }
+                    }.awaitAll()
+                }
+            } finally {
+                _vlessState.update { it.copy(isTestingAll = false, testingNodeIds = emptySet()) }
+                vlessRepo.saveAsync(_vlessState.value)
+            }
+        }
+    }
+
+    private fun updateVlessNodePing(nodeId: String, delayMs: Int) {
+        _vlessState.update { cur ->
+            val updatedSubs = cur.subscriptions.map { sub ->
+                if (sub.nodes.none { it.id == nodeId }) sub
+                else sub.copy(nodes = sub.nodes.map { n -> if (n.id == nodeId) n.copy(pingMs = delayMs) else n })
+            }
+            cur.copy(subscriptions = updatedSubs)
+        }
+    }
+
+    fun onConnectVless(nodeId: String? = null) {
+        val state = _vlessState.value
+        val node = (nodeId?.let { id -> state.allNodes.firstOrNull { it.id == id } } ?: state.selectedNode)
+        if (node == null) {
+            notifyMessage("Сначала добавьте VLESS-подписку или ссылку", isError = true)
+            return
+        }
+        val prepareIntent = vpnManager.prepareVpnIntent(appContext)
+        if (prepareIntent != null) {
+            pendingConnectVlessNodeId = node.id
+            _events.tryEmit(UiEvent.RequestVpnPermission(prepareIntent))
+            return
+        }
+
+        _vlessState.update { it.copy(selectedNodeId = node.id, lastError = null) }
+        vlessRepo.saveAsync(_vlessState.value)
+
+        vpnActionJob?.cancel()
+        vpnActionJob = viewModelScope.launch {
+            val mode = _vlessState.value.cascadeMode
+            val warpConf = if (mode == VlessCascadeMode.VIA_WARP) {
+                val conf = ensureWarpBridgeConfigText()
+                if (conf == null) {
+                    val msg = "Не удалось получить WARP-профиль для каскада WARP → VLESS"
+                    _vlessState.update { it.copy(lastError = msg) }
+                    notifyMessage(msg, isError = true)
+                    return@launch
+                }
+                conf
+            } else {
+                null
+            }
+
+            val settings = _uiState.value.settings
+            val res = vpnManager.connectVless(
+                node = node,
+                cascadeMode = mode,
+                warpConfigContent = warpConf,
+                appSplitMode = settings.appSplitMode,
+                splitAppPackages = settings.splitAppPackages
+            )
+            res.fold(
+                onSuccess = {
+                    notifyMessage(
+                        if (mode == VlessCascadeMode.VIA_WARP) {
+                            "Подключено: WARP → ${node.name}"
+                        } else {
+                            "Подключено: ${node.name}"
+                        }
+                    )
+                },
+                onFailure = { err ->
+                    val msg = err.message ?: "Ошибка подключения VLESS"
+                    _vlessState.update { it.copy(lastError = msg) }
+                    notifyMessage(msg, isError = true)
+                }
+            )
+        }
+    }
+
     companion object {
         private const val UPDATES_CACHE_DIR = "updates"
         private const val MAX_MTU_LENGTH = 4
@@ -5891,7 +6187,13 @@ class GlwarpViewModel(
                             currentVersionName = BuildConfig.VERSION_NAME
                         )
                         val selfHostedServerRepo = SelfHostedServerRepository(application)
-                        val serverApiClient = ServerApiClient()
+                        val serverApiClient = ServerApiClient(
+                            onDiagnosticLog = { title, detail, isError ->
+                                if (isError) {
+                                    vpnManager.logWarning(title, detail)
+                                }
+                            }
+                        )
                         return GlwarpViewModel(
                             appContext = application.applicationContext,
                             settingsRepo = settingsRepo,

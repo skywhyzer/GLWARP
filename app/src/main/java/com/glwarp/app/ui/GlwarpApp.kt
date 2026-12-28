@@ -20,11 +20,13 @@ import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarDuration
@@ -41,8 +43,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.unit.dp
 import com.glwarp.app.BuildConfig
 import com.glwarp.app.model.AppRoute
@@ -64,10 +64,12 @@ import com.glwarp.app.ui.screens.LocationsScreen
 import com.glwarp.app.ui.screens.SelfHostedServerScreen
 import com.glwarp.app.ui.screens.SettingsScreen
 import com.glwarp.app.ui.screens.SettingsTunerScreen
+import com.glwarp.app.ui.screens.VlessScreen
 import com.glwarp.app.ui.screens.VpsDeployScreen
 import com.glwarp.app.ui.screens.WarpScannerScreen
 import com.glwarp.app.model.extractEndpoint
 import com.glwarp.app.model.v2LocationCardTitle
+import com.glwarp.app.ui.theme.GlwarpTheme
 import com.glwarp.app.viewmodel.GlwarpUiState
 import com.glwarp.app.viewmodel.GlwarpViewModel
 import com.glwarp.app.viewmodel.UiEvent
@@ -115,6 +117,7 @@ fun GlwarpApp(
     val updateCheckState by viewModel.updateCheckState.collectAsState()
     val updateInstallState by viewModel.updateInstallState.collectAsState()
     val geoIpState by viewModel.geoIpState.collectAsState()
+    val vlessState by viewModel.vlessState.collectAsState()
 
     LaunchedEffect(uiState.activeResult == null) {
         if (uiState.activeResult == null) {
@@ -256,14 +259,13 @@ fun GlwarpApp(
         uiState.currentRoute == AppRoute.CONFIGS ||
         uiState.currentRoute == AppRoute.SETTINGS
 
-    val isDarkSurface = MaterialTheme.colorScheme.surface.luminance() < 0.5f
-    val connectedHeartRed = if (isDarkSurface) Color(0xFFFF6B81) else Color(0xFFE53935)
     val heartTint by animateColorAsState(
-        targetValue = if (isVpnConnected) connectedHeartRed else MaterialTheme.colorScheme.onSurfaceVariant,
+        targetValue = if (isVpnConnected) GlwarpTheme.colors.danger else MaterialTheme.colorScheme.onSurfaceVariant,
         label = "topBarHeartTint"
     )
 
     Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
         topBar = {
             CenterAlignedTopAppBar(
                 navigationIcon = {
@@ -305,6 +307,7 @@ fun GlwarpApp(
                             AppRoute.SETTINGS_TUNER -> "Подбор настроек"
                             AppRoute.WARP_SCANNER -> "Сканер WARP"
                             AppRoute.VPS_DEPLOY -> "Свой сервер (VPS)"
+                            AppRoute.VLESS -> "VLESS · Каскад"
                         }
                         Text(
                             text = titleText,
@@ -340,56 +343,77 @@ fun GlwarpApp(
                     }
                 },
                 colors = TopAppBarDefaults.centerAlignedTopAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.surface
+                    containerColor = MaterialTheme.colorScheme.background,
+                    scrolledContainerColor = MaterialTheme.colorScheme.background
                 )
             )
         },
         bottomBar = {
-            NavigationBar {
-                NavigationBarItem(
-                    selected = uiState.activeBottomTab == AppRoute.CONNECT,
-                    onClick = { viewModel.onSelectBottomTab(AppRoute.CONNECT) },
-                    icon = {
-                        Icon(
-                            imageVector = Icons.Rounded.PowerSettingsNew,
-                            contentDescription = null
-                        )
-                    },
-                    label = { Text("Подключение") }
+            Column {
+                HorizontalDivider(
+                    thickness = 0.6.dp,
+                    color = GlwarpTheme.colors.divider
                 )
-                NavigationBarItem(
-                    selected = uiState.activeBottomTab == AppRoute.MY_SERVER,
-                    onClick = { viewModel.onSelectBottomTab(AppRoute.MY_SERVER) },
-                    icon = {
-                        Icon(
-                            imageVector = Icons.Rounded.Dns,
-                            contentDescription = null
-                        )
-                    },
-                    label = { Text("Сервер") }
-                )
-                NavigationBarItem(
-                    selected = uiState.activeBottomTab == AppRoute.CONFIGS,
-                    onClick = { viewModel.onSelectBottomTab(AppRoute.CONFIGS) },
-                    icon = {
-                        Icon(
-                            imageVector = Icons.Rounded.Public,
-                            contentDescription = null
-                        )
-                    },
-                    label = { Text("Локации") }
-                )
-                NavigationBarItem(
-                    selected = uiState.activeBottomTab == AppRoute.SETTINGS,
-                    onClick = { viewModel.onSelectBottomTab(AppRoute.SETTINGS) },
-                    icon = {
-                        Icon(
-                            imageVector = Icons.Rounded.Tune,
-                            contentDescription = null
-                        )
-                    },
-                    label = { Text("Настройки") }
-                )
+                NavigationBar(
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                    tonalElevation = 0.dp
+                ) {
+                    val navItemColors = NavigationBarItemDefaults.colors(
+                        indicatorColor = MaterialTheme.colorScheme.primaryContainer,
+                        selectedIconColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                        selectedTextColor = MaterialTheme.colorScheme.onSurface,
+                        unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                        unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    NavigationBarItem(
+                        selected = uiState.activeBottomTab == AppRoute.CONNECT,
+                        onClick = { viewModel.onSelectBottomTab(AppRoute.CONNECT) },
+                        icon = {
+                            Icon(
+                                imageVector = Icons.Rounded.PowerSettingsNew,
+                                contentDescription = null
+                            )
+                        },
+                        label = { Text("Подключение") },
+                        colors = navItemColors
+                    )
+                    NavigationBarItem(
+                        selected = uiState.activeBottomTab == AppRoute.MY_SERVER,
+                        onClick = { viewModel.onSelectBottomTab(AppRoute.MY_SERVER) },
+                        icon = {
+                            Icon(
+                                imageVector = Icons.Rounded.Dns,
+                                contentDescription = null
+                            )
+                        },
+                        label = { Text("Сервер") },
+                        colors = navItemColors
+                    )
+                    NavigationBarItem(
+                        selected = uiState.activeBottomTab == AppRoute.CONFIGS,
+                        onClick = { viewModel.onSelectBottomTab(AppRoute.CONFIGS) },
+                        icon = {
+                            Icon(
+                                imageVector = Icons.Rounded.Public,
+                                contentDescription = null
+                            )
+                        },
+                        label = { Text("Локации") },
+                        colors = navItemColors
+                    )
+                    NavigationBarItem(
+                        selected = uiState.activeBottomTab == AppRoute.SETTINGS,
+                        onClick = { viewModel.onSelectBottomTab(AppRoute.SETTINGS) },
+                        icon = {
+                            Icon(
+                                imageVector = Icons.Rounded.Tune,
+                                contentDescription = null
+                            )
+                        },
+                        label = { Text("Настройки") },
+                        colors = navItemColors
+                    )
+                }
             }
         },
         snackbarHost = {
@@ -446,6 +470,12 @@ fun GlwarpApp(
                 onSelectSelfHostedProvider = {
                     onEnsureNotificationPermission()
                     viewModel.onSelectSelfHostedProvider()
+                },
+                onOpenVless = viewModel::onOpenVless,
+                vlessSummaryLabel = remember(vlessState.selectedNode, vlessState.cascadeMode) {
+                    vlessState.selectedNode?.let { node ->
+                        "${vlessState.cascadeMode.shortLabel} · ${node.name}"
+                    }
                 },
                 onOpenVpsDeploy = viewModel::onOpenVpsDeploy,
                 selfHostedServerState = selfHostedServerState,
@@ -719,6 +749,28 @@ fun GlwarpApp(
                     viewModel.onInstallServerAiProxy(country = country)
                 },
                 onOpenMyServer = { viewModel.onOpenMyServer(null) },
+                modifier = contentModifier
+            )
+
+            AppRoute.VLESS -> VlessScreen(
+                state = vlessState,
+                vpnStatus = uiState.vpnStatus,
+                warpProfiles = remember(uiState.history) {
+                    uiState.history.filter { it.provider == VpnProvider.CLOUDFLARE_WARP }
+                },
+                onAddSubscriptionOrLinks = viewModel::onAddVlessSubscriptionOrLinks,
+                onRefreshSubscription = viewModel::onRefreshVlessSubscription,
+                onDeleteSubscription = viewModel::onDeleteVlessSubscription,
+                onSelectNode = viewModel::onSelectVlessNode,
+                onSetCascadeMode = viewModel::onSetVlessCascadeMode,
+                onSelectWarpBridge = viewModel::onSetVlessWarpBridgeConfig,
+                onTestNode = viewModel::onTestVlessNode,
+                onTestAllNodes = viewModel::onTestAllVlessNodes,
+                onConnectVless = { nodeId ->
+                    onEnsureNotificationPermission()
+                    viewModel.onConnectVless(nodeId)
+                },
+                onDisconnectVpn = viewModel::onDisconnectVpn,
                 modifier = contentModifier
             )
         }

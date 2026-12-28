@@ -13,7 +13,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import com.glwarp.app.core.DiagnosticsEngine
@@ -22,6 +21,7 @@ import com.glwarp.app.model.ConfigHealthState
 import com.glwarp.app.model.ConfigHealthStatus
 import com.glwarp.app.model.GeneratorSettings
 import com.glwarp.app.model.JunkPreset
+import com.glwarp.app.ui.theme.GlwarpTheme
 import com.glwarp.app.ui.theme.GlwarpTokens
 
 /**
@@ -87,10 +87,9 @@ fun ConfigHealthBadge(
     modifier: Modifier = Modifier
 ) {
     val state = status?.state ?: ConfigHealthState.UNKNOWN
-    val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
-    val workingColor = if (isDark) Color(0xFF5CE08E) else Color(0xFF1E7E45)
-    val partialColor = if (isDark) Color(0xFFFFB74D) else Color(0xFFEF6C00)
-    val failedColor = MaterialTheme.colorScheme.error
+    val workingColor = GlwarpTheme.colors.connected
+    val partialColor = GlwarpTheme.colors.warning
+    val failedColor = GlwarpTheme.colors.danger
 
     val containerColor = when (state) {
         ConfigHealthState.WORKING -> workingColor.copy(alpha = 0.16f)

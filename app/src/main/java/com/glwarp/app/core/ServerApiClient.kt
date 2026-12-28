@@ -31,15 +31,18 @@ import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
+import java.io.EOFException
 import java.io.IOException
 import java.net.ConnectException
 import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.NoRouteToHostException
+import java.net.ProtocolException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.security.MessageDigest
+import java.security.cert.CertPathValidatorException
 import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
 import java.util.Locale
@@ -65,7 +68,8 @@ class ServerApiException(
  * Never logs Authorization headers or API tokens.
  */
 class ServerApiClient(
-    baseClient: OkHttpClient? = null
+    baseClient: OkHttpClient? = null,
+    private val onDiagnosticLog: ((title: String, detail: String, isError: Boolean) -> Unit)? = null
 ) {
     private val defaultClient: OkHttpClient = (baseClient?.newBuilder() ?: OkHttpClient.Builder())
         .dns(ipv4FirstDns)
@@ -123,6 +127,9 @@ class ServerApiClient(
 
             val body = executeWithOptionalRetry(client, request, allowSingleRetry = true)
             parseStatusJson(body, fetchedAtMillis = nowMillis)
+        }.onFailure { err ->
+            val mappedMessage = mapException(err)
+            onDiagnosticLog?.invoke("API сервера: ошибка", mappedMessage, true)
         }
     }
 
@@ -461,7 +468,10 @@ class ServerApiClient(
                     ?: throw SSLPeerUnverifiedException(PIN_MISMATCH_MESSAGE)
                 val actualBytes = sha256Digest(leaf.encoded)
                 if (!MessageDigest.isEqual(actualBytes, expectedBytes)) {
-                    throw SSLPeerUnverifiedException(PIN_MISMATCH_MESSAGE)
+                    val actualHex = encodeHex(actualBytes)
+                    throw SSLPeerUnverifiedException(
+                        "$PIN_MISMATCH_MESSAGE (ожидался ${expectedHexPin.take(8)}…, получен ${actualHex.take(8)}…)"
+                    )
                 }
             }
 
@@ -573,6 +583,7 @@ class ServerApiClient(
 
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private val HEX_64_REGEX = Regex("^[0-9a-f]{64}$")
+        private const val HEX_CHARS = "0123456789abcdef"
 
         internal fun normalizeApiBaseUrl(raw: String): String {
             val trimmed = raw.trim().trimEnd('/')
@@ -833,25 +844,51 @@ class ServerApiClient(
         }
 
         internal fun mapException(error: Throwable): String {
-            val rawMessage = error.message.orEmpty()
-            return when {
-                error is ServerApiException -> rawMessage.ifBlank { "Ошибка API сервера." }
-                error is SSLPeerUnverifiedException ->
-                    if (rawMessage.contains("TLS", ignoreCase = true) ||
-                        rawMessage.contains("сертификат", ignoreCase = true)
-                    ) {
-                        rawMessage
-                    } else {
-                        PIN_MISMATCH_MESSAGE
-                    }
-                error is SSLException -> "Ошибка защищённого TLS-соединения с сервером."
-                error is SocketTimeoutException -> "Таймаут запроса к серверу."
-                error is UnknownHostException -> "Хост API-сервера не найден. Проверьте адрес."
-                error is ConnectException -> "Сервер отклонил подключение к API."
-                error is NoRouteToHostException -> "Нет маршрута до сервера."
-                error is JSONException -> "Сервер вернул некорректный JSON-ответ."
-                else -> rawMessage.ifBlank { "Не удалось связаться с API сервера." }
+            val chain = generateSequence(error) { it.cause }.take(8).toList()
+            chain.filterIsInstance<ServerApiException>().firstOrNull()?.let { ex ->
+                return ex.message.orEmpty().ifBlank { "Ошибка API сервера." }
             }
+            chain.filterIsInstance<SSLPeerUnverifiedException>().firstOrNull()?.let { ex ->
+                val msg = ex.message.orEmpty()
+                return if (msg.contains("TLS", ignoreCase = true) ||
+                    msg.contains("сертификат", ignoreCase = true)
+                ) {
+                    msg
+                } else {
+                    PIN_MISMATCH_MESSAGE
+                }
+            }
+            if (chain.any { it is CertificateException || it is CertPathValidatorException }) {
+                return "Сертификат сервера не доверен. Укажите SHA-256 отпечаток TLS в настройках API."
+            }
+            if (chain.any {
+                    it is EOFException ||
+                        it is ProtocolException ||
+                        it.message?.contains("unexpected end of stream", ignoreCase = true) == true ||
+                        it.message?.contains("Connection reset", ignoreCase = true) == true
+                }
+            ) {
+                return "Сервер закрыл соединение без HTTP-ответа (проверьте адрес и порт API на VPS)."
+            }
+            if (chain.any { it is SocketTimeoutException }) {
+                return "Таймаут запроса к серверу."
+            }
+            if (chain.any { it is UnknownHostException }) {
+                return "Хост API-сервера не найден. Проверьте адрес."
+            }
+            if (chain.any { it is ConnectException }) {
+                return "Сервер отклонил подключение к API."
+            }
+            if (chain.any { it is NoRouteToHostException }) {
+                return "Нет маршрута до сервера."
+            }
+            if (chain.any { it is JSONException }) {
+                return "Сервер вернул некорректный JSON-ответ."
+            }
+            if (chain.any { it is SSLException }) {
+                return "Ошибка защищённого TLS-соединения с сервером."
+            }
+            return error.message.orEmpty().ifBlank { "Не удалось связаться с API сервера." }
         }
 
         private fun parseJsonObject(jsonText: String): JSONObject = try {
@@ -899,6 +936,15 @@ class ServerApiClient(
 
         private fun sha256Digest(bytes: ByteArray): ByteArray =
             MessageDigest.getInstance("SHA-256").digest(bytes)
+
+        internal fun encodeHex(bytes: ByteArray): String =
+            buildString(bytes.size * 2) {
+                for (b in bytes) {
+                    val v = b.toInt() and 0xFF
+                    append(HEX_CHARS[v ushr 4])
+                    append(HEX_CHARS[v and 0x0F])
+                }
+            }
 
         private fun decodeHex(hex: String): ByteArray {
             val len = hex.length

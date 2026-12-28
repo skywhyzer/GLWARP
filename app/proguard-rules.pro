@@ -5,6 +5,10 @@
 -keep interface org.amnezia.awg.** { *; }
 -dontwarn org.amnezia.awg.**
 
+# sing-box-forkop JNI bridge (libglbox.so)
+-keep class org.glwarp.box.** { *; }
+-keep interface org.glwarp.box.** { *; }
+
 # JSch (com.github.mwiede:jsch) SSH client for VPS deployment
 -keep class com.jcraft.jsch.** { *; }
 -keep interface com.jcraft.jsch.** { *; }

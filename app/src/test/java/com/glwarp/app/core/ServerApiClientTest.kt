@@ -9,9 +9,12 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
+import java.io.EOFException
 import java.net.ConnectException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
+import java.security.cert.CertificateException
+import javax.net.ssl.SSLHandshakeException
 import javax.net.ssl.SSLPeerUnverifiedException
 
 class ServerApiClientTest {
@@ -527,5 +530,64 @@ class ServerApiClientTest {
         } catch (_: CancellationException) {
             // expected
         }
+    }
+
+    @Test
+    fun `encodeHex outputs lowercase two-char hex per byte`() {
+        assertEquals("", ServerApiClient.encodeHex(byteArrayOf()))
+        assertEquals("000a1f7f80ff", ServerApiClient.encodeHex(byteArrayOf(0x00, 0x0A, 0x1F, 0x7F, 0x80.toByte(), 0xFF.toByte())))
+    }
+
+    @Test
+    fun `mapException unwraps SSLPeerUnverifiedException inside SSLHandshakeException`() {
+        val pinMessage = "Несовпадение TLS-сертификата сервера (ожидался 1f22a8c8…, получен e7044af9…)"
+        val wrapped = SSLHandshakeException("Handshake failed").apply {
+            initCause(SSLPeerUnverifiedException(pinMessage))
+        }
+        assertEquals(pinMessage, ServerApiClient.mapException(wrapped))
+    }
+
+    @Test
+    fun `mapException maps EOFException to closed connection message`() {
+        assertEquals(
+            "Сервер закрыл соединение без HTTP-ответа (проверьте адрес и порт API на VPS).",
+            ServerApiClient.mapException(EOFException("unexpected end of stream"))
+        )
+    }
+
+    @Test
+    fun `mapException maps CertificateException inside SSLHandshakeException to untrusted cert message`() {
+        val wrapped = SSLHandshakeException("Chain validation failed").apply {
+            initCause(CertificateException("untrusted"))
+        }
+        assertEquals(
+            "Сертификат сервера не доверен. Укажите SHA-256 отпечаток TLS в настройках API.",
+            ServerApiClient.mapException(wrapped)
+        )
+    }
+
+    @Test
+    fun `fetchStatus invokes onDiagnosticLog on failure without leaking token`() = runTest {
+        val logs = mutableListOf<Triple<String, String, Boolean>>()
+        val secretToken = "super-secret-api-token-12345"
+        val client = ServerApiClient(
+            onDiagnosticLog = { title, detail, isError ->
+                logs.add(Triple(title, detail, isError))
+            }
+        )
+        val result = client.fetchStatus(
+            SelfHostedServerConfig(
+                apiBaseUrl = "https://vpn.example.com",
+                apiToken = secretToken,
+                certSha256Pin = "AB:CD"
+            )
+        )
+        assertTrue(result.isFailure)
+        assertEquals(1, logs.size)
+        assertEquals("API сервера: ошибка", logs[0].first)
+        assertEquals("Некорректный отпечаток TLS-сертификата (нужно 64 hex-символа).", logs[0].second)
+        assertTrue(logs[0].third)
+        assertFalse(logs[0].first.contains(secretToken))
+        assertFalse(logs[0].second.contains(secretToken))
     }
 }

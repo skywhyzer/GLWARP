@@ -2,8 +2,16 @@ package com.glwarp.app.ui.screens
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -29,31 +37,30 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.ArrowDownward
+import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ChevronRight
-import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.Cloud
 import androidx.compose.material.icons.rounded.Dns
+import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.PowerSettingsNew
-import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Radar
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Router
+import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Shuffle
+import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -64,6 +71,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -76,6 +84,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -117,6 +126,11 @@ import com.glwarp.app.model.resolveSniDomain
 import com.glwarp.app.model.resolvedCountryCode
 import com.glwarp.app.model.v2LocationCardTitle
 import com.glwarp.app.ui.components.CompactSelfHostedSummaryRow
+import com.glwarp.app.ui.components.GlwarpGroupedCard
+import com.glwarp.app.ui.components.GlwarpInsetDivider
+import com.glwarp.app.ui.components.GlwarpSectionHeader
+import com.glwarp.app.ui.components.GlwarpSheetHeader
+import com.glwarp.app.ui.theme.GlwarpTheme
 import com.glwarp.app.ui.theme.GlwarpTokens
 import com.glwarp.app.vpn.AwgConfigSanitizer
 import kotlinx.coroutines.delay
@@ -139,6 +153,8 @@ fun ConnectScreen(
     onSelectWarpProvider: () -> Unit,
     onSelectProtonProvider: () -> Unit,
     onSelectSelfHostedProvider: () -> Unit = {},
+    onOpenVless: () -> Unit = {},
+    vlessSummaryLabel: String? = null,
     onOpenVpsDeploy: () -> Unit = {},
     selfHostedServerState: SelfHostedServerUiState = SelfHostedServerUiState(),
     onOpenMyServer: (SelfHostedServerTab?) -> Unit = {},
@@ -156,11 +172,11 @@ fun ConnectScreen(
     onRerollSni: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
-    val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
-    val connectedAccent = if (isDark) Color(0xFF5CE08E) else Color(0xFF1E7E45)
-    val connectedOnAccent = if (isDark) Color(0xFF052E16) else Color.White
-    val warningAmber = if (isDark) Color(0xFFFFB74D) else Color(0xFFEF6C00)
-    val warningOnAmber = if (isDark) Color(0xFF2B1700) else Color.White
+    val semantic = GlwarpTheme.colors
+    val connectedAccent = semantic.connected
+    val connectedOnAccent = semantic.onConnected
+    val warningAmber = semantic.warning
+    val warningOnAmber = semantic.onWarning
 
     var showProviderSheet by remember { mutableStateOf(false) }
     var showJunkSheet by remember { mutableStateOf(false) }
@@ -180,15 +196,20 @@ fun ConnectScreen(
             ?: CountryCatalog.normalizeCode(vpnStatus.exitCountryCode)
             ?: CountryCatalog.normalizeCode(diagnosticReport.exitCountryCode)
     }
-    val providerCardSubtitle = remember(activeProvider, selectedConfig?.content) {
-        if (activeProvider == VpnProvider.SELF_HOSTED) {
-            "Свой сервер · ${selectedConfig?.awgPresetShortLabel() ?: "AWG 3.1"}"
-        } else {
-            "Провайдер и локация"
+    val isVlessActive = vpnStatus.activeVlessNodeId != null &&
+        (vpnStatus.state == VpnConnectionState.CONNECTED || vpnStatus.state == VpnConnectionState.CONNECTING)
+    val providerCardSubtitle = remember(activeProvider, selectedConfig?.content, isVlessActive, vpnStatus.activeVlessCascadeLabel) {
+        when {
+            isVlessActive -> vpnStatus.activeVlessCascadeLabel ?: "VLESS"
+            activeProvider == VpnProvider.SELF_HOSTED ->
+                "Свой сервер · ${selectedConfig?.awgPresetShortLabel() ?: "AWG 3.1"}"
+            else -> "Провайдер и локация"
         }
     }
-    val providerCardTitle = remember(selectedConfig, settings.provider, activeCountryCode) {
-        if (activeProvider == VpnProvider.SELF_HOSTED) {
+    val providerCardTitle = remember(selectedConfig, settings.provider, activeCountryCode, isVlessActive, vpnStatus.activeVlessTitle) {
+        if (isVlessActive) {
+            vpnStatus.activeVlessTitle ?: "VLESS"
+        } else if (activeProvider == VpnProvider.SELF_HOSTED) {
             val custom = selectedConfig?.customTitle?.trim()?.takeIf { it.isNotBlank() }
             if (custom != null) {
                 custom
@@ -237,11 +258,10 @@ fun ConnectScreen(
         modifier = modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = GlwarpTokens.ScreenPadding, vertical = 16.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.SpaceBetween
+            .padding(horizontal = GlwarpTokens.ScreenPadding, vertical = 12.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Spacer(modifier = Modifier.height(8.dp))
+        Spacer(modifier = Modifier.height(10.dp))
 
         ConnectPowerHero(
             vpnStatus = vpnStatus,
@@ -256,11 +276,26 @@ fun ConnectScreen(
             onToggleConnect = onToggleConnect
         )
 
-        Spacer(modifier = Modifier.height(20.dp))
+        Spacer(modifier = Modifier.height(18.dp))
+
+        AnimatedVisibility(
+            visible = vpnStatus.state == VpnConnectionState.CONNECTED ||
+                vpnStatus.state == VpnConnectionState.RECOVERING,
+            enter = expandVertically() + fadeIn(),
+            exit = shrinkVertically() + fadeOut()
+        ) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                VpnLiveStatsCard(
+                    vpnStatus = vpnStatus,
+                    trafficStatsFlow = trafficStatsFlow
+                )
+                Spacer(modifier = Modifier.height(GlwarpTokens.SectionSpacing))
+            }
+        }
 
         Column(
             modifier = Modifier.fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+            verticalArrangement = Arrangement.spacedBy(GlwarpTokens.SectionSpacing)
         ) {
             ProviderLocationCard(
                 provider = activeProvider,
@@ -303,7 +338,7 @@ fun ConnectScreen(
             )
         }
 
-        Spacer(modifier = Modifier.height(8.dp))
+        Spacer(modifier = Modifier.height(16.dp))
     }
 
     if (showProviderSheet) {
@@ -328,6 +363,11 @@ fun ConnectScreen(
             onSelectSelfHosted = {
                 showProviderSheet = false
                 onSelectSelfHostedProvider()
+            },
+            vlessSummaryLabel = vlessSummaryLabel,
+            onOpenVless = {
+                showProviderSheet = false
+                onOpenVless()
             },
             onDeployVps = {
                 showProviderSheet = false
@@ -419,6 +459,171 @@ fun ConnectScreen(
 }
 
 @Composable
+private fun VpnLiveStatsCard(
+    vpnStatus: VpnStatus,
+    trafficStatsFlow: StateFlow<VpnTrafficStats>,
+    modifier: Modifier = Modifier
+) {
+    // Strictly isolated inside VpnLiveStatsCard (AGENTS.md #1): never hoist to ConnectScreen or GlwarpApp.
+    val trafficStats by trafficStatsFlow.collectAsState()
+    var nowMillis by remember { mutableLongStateOf(System.currentTimeMillis()) }
+
+    LaunchedEffect(vpnStatus.state, vpnStatus.connectedSinceMillis) {
+        while (vpnStatus.state == VpnConnectionState.CONNECTED ||
+            vpnStatus.state == VpnConnectionState.RECOVERING
+        ) {
+            nowMillis = System.currentTimeMillis()
+            delay(1000L)
+        }
+    }
+
+    val elapsedSeconds = remember(vpnStatus.connectedSinceMillis, nowMillis) {
+        if (vpnStatus.connectedSinceMillis > 0L) {
+            ((nowMillis - vpnStatus.connectedSinceMillis).coerceAtLeast(0L)) / 1000L
+        } else {
+            0L
+        }
+    }
+    val semantic = GlwarpTheme.colors
+    val latencyMs = trafficStats.verifiedLatencyMs?.takeIf { it > 0L }
+
+    GlwarpGroupedCard(modifier = modifier) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            if (latencyMs != null) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    val (pillBg, pillFg) = when {
+                        latencyMs < 250L -> semantic.connectedContainer to semantic.connected
+                        latencyMs < 600L -> semantic.warningContainer to semantic.warning
+                        else -> semantic.dangerContainer to semantic.danger
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = pillBg
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Speed,
+                                contentDescription = null,
+                                tint = pillFg,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Text(
+                                text = "$latencyMs мс",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = pillFg
+                            )
+                        }
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                LiveStatColumn(
+                    icon = Icons.Rounded.ArrowDownward,
+                    iconTint = semantic.connected,
+                    label = "Скачано",
+                    value = formatTrafficBytes(trafficStats.rxBytes),
+                    modifier = Modifier.weight(1f)
+                )
+                VerticalDivider(
+                    modifier = Modifier.height(32.dp),
+                    thickness = 0.6.dp,
+                    color = semantic.divider
+                )
+                LiveStatColumn(
+                    icon = Icons.Rounded.ArrowUpward,
+                    iconTint = MaterialTheme.colorScheme.primary,
+                    label = "Отдано",
+                    value = formatTrafficBytes(trafficStats.txBytes),
+                    modifier = Modifier.weight(1f)
+                )
+                VerticalDivider(
+                    modifier = Modifier.height(32.dp),
+                    thickness = 0.6.dp,
+                    color = semantic.divider
+                )
+                LiveStatColumn(
+                    icon = Icons.Rounded.Schedule,
+                    iconTint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    label = "Время",
+                    value = formatSessionDuration(elapsedSeconds),
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun LiveStatColumn(
+    icon: ImageVector,
+    iconTint: Color,
+    label: String,
+    value: String,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        modifier = modifier.padding(horizontal = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+        Text(
+            text = value,
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(3.dp)
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = iconTint,
+                modifier = Modifier.size(12.dp)
+            )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1
+            )
+        }
+    }
+}
+
+private fun formatSessionDuration(totalSeconds: Long): String {
+    val hours = totalSeconds / 3600L
+    val minutes = (totalSeconds % 3600L) / 60L
+    val seconds = totalSeconds % 60L
+    return if (hours > 0L) {
+        String.format(Locale.US, "%d:%02d:%02d", hours, minutes, seconds)
+    } else {
+        String.format(Locale.US, "%02d:%02d", minutes, seconds)
+    }
+}
+
+@Composable
 private fun ConnectPowerHero(
     vpnStatus: VpnStatus,
     isRecovering: Boolean,
@@ -430,21 +635,22 @@ private fun ConnectPowerHero(
     warningOnAmber: Color,
     onToggleConnect: () -> Unit
 ) {
+    val semantic = GlwarpTheme.colors
     val targetContainerColor = when {
         isRecovering -> warningAmber
         vpnStatus.state == VpnConnectionState.DISCONNECTED ->
-            MaterialTheme.colorScheme.surfaceContainerHigh
+            MaterialTheme.colorScheme.surfaceContainerLow
         vpnStatus.state == VpnConnectionState.CONNECTING ||
             vpnStatus.state == VpnConnectionState.DISCONNECTING ->
-            MaterialTheme.colorScheme.tertiaryContainer
+            MaterialTheme.colorScheme.primaryContainer
         vpnStatus.state == VpnConnectionState.CONNECTED -> when (vpnStatus.verificationState) {
             TunnelVerificationState.VERIFIED -> connectedAccent
             TunnelVerificationState.CHECKING,
             TunnelVerificationState.RECOVERING,
             TunnelVerificationState.TELEGRAM_UNREACHABLE -> warningAmber
-            TunnelVerificationState.NO_TRAFFIC -> MaterialTheme.colorScheme.errorContainer
+            TunnelVerificationState.NO_TRAFFIC -> semantic.dangerContainer
         }
-        else -> MaterialTheme.colorScheme.errorContainer
+        else -> semantic.dangerContainer
     }
 
     val targetIconColor = when {
@@ -452,15 +658,15 @@ private fun ConnectPowerHero(
         vpnStatus.state == VpnConnectionState.DISCONNECTED -> MaterialTheme.colorScheme.primary
         vpnStatus.state == VpnConnectionState.CONNECTING ||
             vpnStatus.state == VpnConnectionState.DISCONNECTING ->
-            MaterialTheme.colorScheme.onTertiaryContainer
+            MaterialTheme.colorScheme.onPrimaryContainer
         vpnStatus.state == VpnConnectionState.CONNECTED -> when (vpnStatus.verificationState) {
             TunnelVerificationState.VERIFIED -> connectedOnAccent
             TunnelVerificationState.CHECKING,
             TunnelVerificationState.RECOVERING,
             TunnelVerificationState.TELEGRAM_UNREACHABLE -> warningOnAmber
-            TunnelVerificationState.NO_TRAFFIC -> MaterialTheme.colorScheme.error
+            TunnelVerificationState.NO_TRAFFIC -> semantic.danger
         }
-        else -> MaterialTheme.colorScheme.error
+        else -> semantic.danger
     }
 
     val targetHaloColor = when {
@@ -468,35 +674,50 @@ private fun ConnectPowerHero(
         vpnStatus.state == VpnConnectionState.DISCONNECTED -> MaterialTheme.colorScheme.primary
         vpnStatus.state == VpnConnectionState.CONNECTING ||
             vpnStatus.state == VpnConnectionState.DISCONNECTING ->
-            MaterialTheme.colorScheme.tertiary
+            MaterialTheme.colorScheme.primary
         vpnStatus.state == VpnConnectionState.CONNECTED -> when (vpnStatus.verificationState) {
             TunnelVerificationState.VERIFIED -> connectedAccent
             TunnelVerificationState.CHECKING,
             TunnelVerificationState.RECOVERING,
             TunnelVerificationState.TELEGRAM_UNREACHABLE -> warningAmber
-            TunnelVerificationState.NO_TRAFFIC -> MaterialTheme.colorScheme.error
+            TunnelVerificationState.NO_TRAFFIC -> semantic.danger
         }
-        else -> MaterialTheme.colorScheme.error
+        else -> semantic.danger
     }
 
-    val targetOuterHalo = when {
-        isRecovering -> 178.dp
-        vpnStatus.state == VpnConnectionState.CONNECTED -> 182.dp
-        vpnStatus.state == VpnConnectionState.CONNECTING -> 174.dp
-        else -> 164.dp
-    }
-    val targetInnerHalo = when {
-        isRecovering -> 160.dp
-        vpnStatus.state == VpnConnectionState.CONNECTED -> 164.dp
-        vpnStatus.state == VpnConnectionState.CONNECTING -> 156.dp
-        else -> 148.dp
-    }
+    val isPulsing = isRecovering ||
+        isTransitioning ||
+        vpnStatus.state == VpnConnectionState.CONNECTED
+
+    val pulseTransition = rememberInfiniteTransition(label = "heroHaloPulse")
+    val pulseScale by pulseTransition.animateFloat(
+        initialValue = 1f,
+        targetValue = 1.075f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(
+                durationMillis = if (isTransitioning || isRecovering) 1000 else 2200,
+                easing = FastOutSlowInEasing
+            ),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "pulseScale"
+    )
+    val pulseAlpha by pulseTransition.animateFloat(
+        initialValue = 0.08f,
+        targetValue = 0.20f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(
+                durationMillis = if (isTransitioning || isRecovering) 1000 else 2200,
+                easing = FastOutSlowInEasing
+            ),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "pulseAlpha"
+    )
 
     val containerColor by animateColorAsState(targetContainerColor, label = "powerContainer")
     val iconColor by animateColorAsState(targetIconColor, label = "powerIcon")
     val haloColor by animateColorAsState(targetHaloColor, label = "powerHalo")
-    val outerHaloSize by animateDpAsState(targetOuterHalo, label = "outerHalo")
-    val innerHaloSize by animateDpAsState(targetInnerHalo, label = "innerHalo")
 
     val statusText = when {
         isRecovering -> "Автопочинка…"
@@ -506,10 +727,10 @@ private fun ConnectPowerHero(
         vpnStatus.state == VpnConnectionState.ERROR -> "Ошибка подключения"
         vpnStatus.state == VpnConnectionState.CONNECTED -> when (vpnStatus.verificationState) {
             TunnelVerificationState.VERIFIED -> "Подключено"
-            TunnelVerificationState.CHECKING -> "Подключение…"
+            TunnelVerificationState.CHECKING -> "Проверка канала…"
             TunnelVerificationState.RECOVERING -> "Автопочинка…"
             TunnelVerificationState.TELEGRAM_UNREACHABLE -> "Подключено"
-            TunnelVerificationState.NO_TRAFFIC -> "Ошибка подключения"
+            TunnelVerificationState.NO_TRAFFIC -> "Нет трафика"
         }
         else -> "Отключено"
     }
@@ -518,11 +739,44 @@ private fun ConnectPowerHero(
         isRecovering -> warningAmber
         vpnStatus.state == VpnConnectionState.CONNECTED &&
             vpnStatus.verificationState == TunnelVerificationState.VERIFIED -> connectedAccent
+        vpnStatus.state == VpnConnectionState.CONNECTED &&
+            vpnStatus.verificationState == TunnelVerificationState.TELEGRAM_UNREACHABLE -> warningAmber
         vpnStatus.state == VpnConnectionState.ERROR ||
             (vpnStatus.state == VpnConnectionState.CONNECTED &&
                 vpnStatus.verificationState == TunnelVerificationState.NO_TRAFFIC) ->
-            MaterialTheme.colorScheme.error
+            semantic.danger
         else -> MaterialTheme.colorScheme.onSurface
+    }
+
+    val heroSubtitle = remember(
+        isRecovering,
+        recoveryDetail,
+        vpnStatus.state,
+        vpnStatus.verificationState,
+        vpnStatus.errorMessage,
+        vpnStatus.exitIp,
+        vpnStatus.exitCountryCode,
+        vpnStatus.exitColo
+    ) {
+        when {
+            isRecovering && !recoveryDetail.isNullOrBlank() -> recoveryDetail
+            vpnStatus.state == VpnConnectionState.ERROR && !vpnStatus.errorMessage.isNullOrBlank() ->
+                vpnStatus.errorMessage
+            vpnStatus.state == VpnConnectionState.CONNECTED &&
+                vpnStatus.verificationState == TunnelVerificationState.VERIFIED -> {
+                val loc = CountryCatalog.countryNameRu(vpnStatus.exitCountryCode) ?: vpnStatus.exitColo
+                buildList {
+                    if (!vpnStatus.exitIp.isNullOrBlank()) add(vpnStatus.exitIp)
+                    if (!loc.isNullOrBlank()) add(loc)
+                }.joinToString(" · ").ifBlank { "Защищённое соединение активно" }
+            }
+            vpnStatus.state == VpnConnectionState.CONNECTED &&
+                vpnStatus.verificationState == TunnelVerificationState.TELEGRAM_UNREACHABLE ->
+                "Туннель работает, Telegram недоступен"
+            vpnStatus.state == VpnConnectionState.DISCONNECTED ->
+                "Нажмите для подключения"
+            else -> null
+        }
     }
 
     Column(
@@ -530,42 +784,54 @@ private fun ConnectPowerHero(
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         Box(
-            modifier = Modifier.size(192.dp),
+            modifier = Modifier.size(214.dp),
             contentAlignment = Alignment.Center
         ) {
             Box(
                 modifier = Modifier
-                    .size(outerHaloSize)
+                    .size(192.dp)
+                    .graphicsLayer {
+                        val s = if (isPulsing) pulseScale else 1f
+                        scaleX = s
+                        scaleY = s
+                        alpha = if (isPulsing) pulseAlpha else 0.08f
+                    }
                     .clip(CircleShape)
-                    .background(haloColor.copy(alpha = 0.10f))
+                    .background(haloColor)
             )
             Box(
                 modifier = Modifier
-                    .size(innerHaloSize)
+                    .size(168.dp)
+                    .graphicsLayer {
+                        val s = if (isPulsing) 1f + (pulseScale - 1f) * 0.55f else 1f
+                        scaleX = s
+                        scaleY = s
+                        alpha = if (isPulsing) 0.17f else 0.10f
+                    }
                     .clip(CircleShape)
-                    .background(haloColor.copy(alpha = 0.16f))
+                    .background(haloColor)
             )
             Surface(
                 onClick = onToggleConnect,
                 enabled = !isTransitioning,
                 shape = CircleShape,
                 color = containerColor,
-                shadowElevation = 6.dp,
-                modifier = Modifier.size(134.dp)
+                shadowElevation = if (vpnStatus.state == VpnConnectionState.DISCONNECTED) 2.dp else 6.dp,
+                modifier = Modifier.size(144.dp)
             ) {
                 Box(contentAlignment = Alignment.Center) {
                     if (isTransitioning || isRecovering) {
                         CircularProgressIndicator(
-                            modifier = Modifier.size(60.dp),
+                            modifier = Modifier.size(68.dp),
                             strokeWidth = 3.dp,
-                            color = iconColor.copy(alpha = 0.7f)
+                            color = iconColor.copy(alpha = 0.72f)
                         )
                     }
                     Icon(
                         imageVector = Icons.Rounded.PowerSettingsNew,
                         contentDescription = statusText,
                         tint = iconColor,
-                        modifier = Modifier.size(48.dp)
+                        modifier = Modifier.size(54.dp)
                     )
                 }
             }
@@ -577,30 +843,22 @@ private fun ConnectPowerHero(
         ) {
             Text(
                 text = statusText,
-                style = MaterialTheme.typography.headlineSmall,
-                fontWeight = FontWeight.SemiBold,
+                style = MaterialTheme.typography.headlineMedium,
+                fontWeight = FontWeight.Bold,
                 color = statusTextColor,
                 textAlign = TextAlign.Center
             )
 
-            if (isRecovering && !recoveryDetail.isNullOrBlank()) {
+            if (!heroSubtitle.isNullOrBlank()) {
+                val isError = vpnStatus.state == VpnConnectionState.ERROR
                 Text(
-                    text = recoveryDetail,
+                    text = heroSubtitle,
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    textAlign = TextAlign.Center
-                )
-            } else if (vpnStatus.state == VpnConnectionState.ERROR && !vpnStatus.errorMessage.isNullOrBlank()) {
-                Text(
-                    text = vpnStatus.errorMessage,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.error,
-                    maxLines = 2,
+                    color = if (isError) semantic.danger else MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = if (isError) 2 else 1,
                     overflow = TextOverflow.Ellipsis,
                     textAlign = TextAlign.Center,
-                    modifier = Modifier.padding(horizontal = 16.dp)
+                    modifier = Modifier.padding(horizontal = 20.dp)
                 )
             }
         }
@@ -616,15 +874,7 @@ private fun ProviderLocationCard(
     onClick: () -> Unit
 ) {
     val flagEmoji = remember(countryCode) { CountryCatalog.flagEmoji(countryCode) }
-    Card(
-        onClick = onClick,
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(GlwarpTokens.CardRadius),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainerLow
-        ),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
-    ) {
+    GlwarpGroupedCard(onClick = onClick) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -634,8 +884,8 @@ private fun ProviderLocationCard(
         ) {
             if (flagEmoji.isNotEmpty()) {
                 Surface(
-                    modifier = Modifier.size(40.dp),
-                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.size(42.dp),
+                    shape = RoundedCornerShape(13.dp),
                     color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.75f)
                 ) {
                     Box(contentAlignment = Alignment.Center) {
@@ -648,7 +898,7 @@ private fun ProviderLocationCard(
             } else {
                 ProviderBrandIcon(
                     provider = provider,
-                    size = 40.dp
+                    size = 42.dp
                 )
             }
 
@@ -664,7 +914,7 @@ private fun ProviderLocationCard(
                 Text(
                     text = title,
                     style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Medium,
+                    fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.onSurface,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
@@ -674,7 +924,8 @@ private fun ProviderLocationCard(
             Icon(
                 imageVector = Icons.Rounded.ChevronRight,
                 contentDescription = "Выбрать",
-                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
+                modifier = Modifier.size(20.dp)
             )
         }
     }
@@ -690,6 +941,7 @@ private fun CompactStatusRow(
     warningAmber: Color,
     onClick: () -> Unit
 ) {
+    val semantic = GlwarpTheme.colors
     val dotColor = when {
         isRecovering -> warningAmber
         vpnStatus.state == VpnConnectionState.CONNECTED -> when (vpnStatus.verificationState) {
@@ -697,11 +949,11 @@ private fun CompactStatusRow(
             TunnelVerificationState.CHECKING,
             TunnelVerificationState.RECOVERING,
             TunnelVerificationState.TELEGRAM_UNREACHABLE -> warningAmber
-            TunnelVerificationState.NO_TRAFFIC -> MaterialTheme.colorScheme.error
+            TunnelVerificationState.NO_TRAFFIC -> semantic.danger
         }
         vpnStatus.state == VpnConnectionState.CONNECTING -> warningAmber
-        vpnStatus.state == VpnConnectionState.ERROR -> MaterialTheme.colorScheme.error
-        else -> MaterialTheme.colorScheme.outline
+        vpnStatus.state == VpnConnectionState.ERROR -> semantic.danger
+        else -> MaterialTheme.colorScheme.outline.copy(alpha = 0.55f)
     }
 
     val exitIp = vpnStatus.exitIp ?: diagnosticReport.exitIp
@@ -713,7 +965,7 @@ private fun CompactStatusRow(
         isRecovering -> "Автопочинка туннеля…"
         vpnStatus.state == VpnConnectionState.CONNECTING -> "Установка защищённого канала…"
         vpnStatus.state == VpnConnectionState.ERROR -> "Ошибка связи · Открыть диагностику"
-        vpnStatus.state == VpnConnectionState.DISCONNECTED -> "Туннель отключён · Диагностика"
+        vpnStatus.state == VpnConnectionState.DISCONNECTED -> "Диагностика соединения"
         vpnStatus.state == VpnConnectionState.CONNECTED -> when (vpnStatus.verificationState) {
             TunnelVerificationState.CHECKING -> "Проверка соединения…"
             TunnelVerificationState.NO_TRAFFIC -> "Нет трафика · Открыть диагностику"
@@ -753,19 +1005,13 @@ private fun CompactStatusRow(
         else -> "Диагностика"
     }
 
-    Surface(
-        onClick = onClick,
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerLowest,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-    ) {
+    GlwarpGroupedCard(onClick = onClick) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 12.dp),
+                .padding(horizontal = 16.dp, vertical = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Box(
                 modifier = Modifier
@@ -776,6 +1022,7 @@ private fun CompactStatusRow(
             Text(
                 text = statusLine,
                 style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Medium,
                 color = MaterialTheme.colorScheme.onSurface,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -784,8 +1031,8 @@ private fun CompactStatusRow(
             Icon(
                 imageVector = Icons.Rounded.ChevronRight,
                 contentDescription = "Диагностика",
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.size(18.dp)
+                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
+                modifier = Modifier.size(20.dp)
             )
         }
     }
@@ -975,6 +1222,8 @@ private fun ProviderLocationSheet(
     onSelectWarp: () -> Unit,
     onSelectProton: () -> Unit,
     onSelectSelfHosted: () -> Unit = {},
+    vlessSummaryLabel: String? = null,
+    onOpenVless: () -> Unit = {},
     onDeployVps: () -> Unit = {},
     onImportProfile: () -> Unit,
     onDismiss: () -> Unit
@@ -990,55 +1239,93 @@ private fun ProviderLocationSheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
-                .padding(horizontal = 16.dp)
+                .padding(horizontal = GlwarpTokens.ScreenPadding)
                 .padding(bottom = 20.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+            GlwarpSheetHeader(
+                title = "Выбор провайдера",
+                subtitle = "Маршрут подключения и профиль",
+                onDismiss = onDismiss
+            )
+
+            GlwarpGroupedCard(
+                containerColor = MaterialTheme.colorScheme.surfaceContainer
             ) {
-                Text(
-                    text = "Выбор провайдера",
-                    style = MaterialTheme.typography.titleLarge
+                ProviderChoiceRow(
+                    provider = VpnProvider.CLOUDFLARE_WARP,
+                    title = "Cloudflare WARP",
+                    subtitle = "Быстро, без выбора страны",
+                    selected = activeProvider == VpnProvider.CLOUDFLARE_WARP,
+                    onClick = onSelectWarp
                 )
-                IconButton(onClick = onDismiss) {
+                GlwarpInsetDivider(startIndent = 68.dp)
+                ProviderChoiceRow(
+                    provider = VpnProvider.PROTON_VPN,
+                    title = "Proton VPN",
+                    subtitle = currentProtonLabel ?: "Выбор страны и сервера",
+                    selected = activeProvider == VpnProvider.PROTON_VPN,
+                    onClick = onSelectProton
+                )
+                GlwarpInsetDivider(startIndent = 68.dp)
+                ProviderChoiceRow(
+                    provider = VpnProvider.SELF_HOSTED,
+                    title = "Свой сервер (VPS)",
+                    subtitle = currentSelfHostedLabel ?: "AWG 3.1 макс. обфускация",
+                    selected = activeProvider == VpnProvider.SELF_HOSTED,
+                    onClick = onSelectSelfHosted
+                )
+                GlwarpInsetDivider(startIndent = 68.dp)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(onClick = onOpenVless)
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(MaterialTheme.colorScheme.primaryContainer),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Hub,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Text(
+                            text = "VLESS · WARP → VLESS",
+                            style = MaterialTheme.typography.bodyLarge,
+                            fontWeight = FontWeight.Medium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = vlessSummaryLabel ?: "Подписки VLESS и каскад через WARP",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                     Icon(
-                        imageVector = Icons.Rounded.Close,
-                        contentDescription = "Закрыть"
+                        imageVector = Icons.Rounded.ChevronRight,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
+                        modifier = Modifier.size(20.dp)
                     )
                 }
             }
-
-            ProviderChoiceCard(
-                provider = VpnProvider.CLOUDFLARE_WARP,
-                title = "Cloudflare WARP",
-                subtitle = "Быстро, без выбора страны",
-                selected = activeProvider == VpnProvider.CLOUDFLARE_WARP,
-                onClick = onSelectWarp
-            )
-
-            ProviderChoiceCard(
-                provider = VpnProvider.PROTON_VPN,
-                title = "Proton VPN",
-                subtitle = currentProtonLabel ?: "Выбор страны и сервера",
-                selected = activeProvider == VpnProvider.PROTON_VPN,
-                onClick = onSelectProton
-            )
-
-            ProviderChoiceCard(
-                provider = VpnProvider.SELF_HOSTED,
-                title = "Свой сервер (VPS)",
-                subtitle = currentSelfHostedLabel ?: "AWG 3.1 макс. обфускация",
-                selected = activeProvider == VpnProvider.SELF_HOSTED,
-                onClick = onSelectSelfHosted
-            )
-
-            HorizontalDivider(
-                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
-                modifier = Modifier.padding(vertical = 2.dp)
-            )
 
             FilledTonalButton(
                 onClick = onDeployVps,
@@ -1074,74 +1361,63 @@ private fun ProviderLocationSheet(
 }
 
 @Composable
-private fun ProviderChoiceCard(
+private fun ProviderChoiceRow(
     provider: VpnProvider,
     title: String,
     subtitle: String,
     selected: Boolean,
     onClick: () -> Unit
 ) {
-    val borderColor = if (selected) {
-        MaterialTheme.colorScheme.primary
-    } else {
-        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
-    }
-    val containerColor = if (selected) {
-        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
-    } else {
-        MaterialTheme.colorScheme.surfaceContainer
-    }
-
-    Surface(
-        onClick = onClick,
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
-        color = containerColor,
-        border = BorderStroke(if (selected) 1.5.dp else 1.dp, borderColor)
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            ProviderBrandIcon(
-                provider = provider,
-                size = 38.dp
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(
+                if (selected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.40f)
+                else Color.Transparent
             )
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(2.dp)
-            ) {
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
-                Text(
-                    text = subtitle,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-            if (selected) {
-                Icon(
-                    imageVector = Icons.Rounded.CheckCircle,
-                    contentDescription = "Активен",
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(20.dp)
-                )
-            } else {
-                Icon(
-                    imageVector = Icons.Rounded.ChevronRight,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        ProviderBrandIcon(
+            provider = provider,
+            size = 40.dp
+        )
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyLarge,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        if (selected) {
+            Icon(
+                imageVector = Icons.Rounded.CheckCircle,
+                contentDescription = "Активен",
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(20.dp)
+            )
+        } else {
+            Icon(
+                imageVector = Icons.Rounded.ChevronRight,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
+                modifier = Modifier.size(20.dp)
+            )
         }
     }
 }
@@ -1206,45 +1482,28 @@ fun DiagnosticsBottomSheet(
                 .fillMaxWidth()
                 .navigationBarsPadding()
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp)
+                .padding(horizontal = GlwarpTokens.ScreenPadding)
                 .padding(bottom = 20.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Shield,
-                        contentDescription = null,
-                        tint = if (vpnStatus.state == VpnConnectionState.CONNECTED &&
-                            vpnStatus.verificationState == TunnelVerificationState.VERIFIED
-                        ) {
-                            connectedAccent
-                        } else {
-                            MaterialTheme.colorScheme.primary
-                        }
-                    )
-                    Text(
-                        text = "Диагностика",
-                        style = MaterialTheme.typography.titleLarge
-                    )
-                }
-                IconButton(onClick = onDismiss) {
-                    Icon(
-                        imageVector = Icons.Rounded.Close,
-                        contentDescription = "Закрыть"
-                    )
-                }
-            }
+            GlwarpSheetHeader(
+                title = "Диагностика",
+                subtitle = when {
+                    vpnStatus.state == VpnConnectionState.CONNECTED &&
+                        vpnStatus.verificationState == TunnelVerificationState.VERIFIED -> "Туннель активен и проверен"
+                    vpnStatus.state == VpnConnectionState.CONNECTED -> "Туннель подключён"
+                    vpnStatus.state == VpnConnectionState.RECOVERING -> "Выполняется автопочинка"
+                    else -> "Состояние и быстрая починка"
+                },
+                onDismiss = onDismiss
+            )
 
             if (diagnosticReport.isRunning || autoPortPickerState.isRunning) {
-                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                LinearProgressIndicator(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(4.dp))
+                )
                 if (autoPortPickerState.isRunning && autoPortPickerState.statusText.isNotBlank()) {
                     Text(
                         text = autoPortPickerState.statusText,
@@ -1254,38 +1513,35 @@ fun DiagnosticsBottomSheet(
                 }
             }
 
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(16.dp),
-                color = MaterialTheme.colorScheme.surfaceContainer
+            GlwarpGroupedCard(
+                containerColor = MaterialTheme.colorScheme.surfaceContainer
             ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
                     DiagnosticMetricRow(
                         label = "Выходной IP",
                         value = exitIp ?: "—"
                     )
+                    GlwarpInsetDivider(startIndent = 16.dp)
                     DiagnosticMetricRow(
                         label = "Страна / узел",
                         value = locationDisplay
                     )
+                    GlwarpInsetDivider(startIndent = 16.dp)
                     DiagnosticMetricRow(
                         label = "Протокол",
                         value = selectedConfig?.protocolSummaryLabel() ?: "AWG 3.1"
                     )
+                    GlwarpInsetDivider(startIndent = 16.dp)
                     DiagnosticMetricRow(
                         label = "Активный профиль",
                         value = selectedConfig?.v2LocationCardTitle() ?: "Не выбран"
                     )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                    GlwarpInsetDivider(startIndent = 16.dp)
                     DiagnosticMetricRow(
                         label = "Handshake",
                         value = handshakeLabel
                     )
+                    GlwarpInsetDivider(startIndent = 16.dp)
                     DiagnosticMetricRow(
                         label = "Трафик",
                         value = "↓ ${formatTrafficBytes(trafficStats.rxBytes)}  •  ↑ ${formatTrafficBytes(trafficStats.txBytes)}"
@@ -1294,21 +1550,20 @@ fun DiagnosticsBottomSheet(
             }
 
             if (diagnosticReport.summaryTitle.isNotBlank()) {
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(14.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainerHigh
+                GlwarpGroupedCard(
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
                 ) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(12.dp),
+                            .padding(14.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         Text(
                             text = diagnosticReport.summaryTitle,
                             style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface
                         )
                         if (diagnosticReport.summaryAdvice.isNotBlank()) {
                             Text(
@@ -1398,7 +1653,9 @@ private fun DiagnosticMetricRow(
     value: String
 ) {
     Row(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 12.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -1443,22 +1700,11 @@ private fun QuickBypassParamsCard(
     onSniClick: () -> Unit,
     onQuickRerollSni: () -> Unit
 ) {
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(GlwarpTokens.CardRadius),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainerLow
-        ),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
-    ) {
-        Column(modifier = Modifier.fillMaxWidth()) {
-            Text(
-                text = if (showJunkAndPort) "Параметры обхода" else "Маскировка трафика",
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 4.dp)
-            )
-
+    Column(modifier = Modifier.fillMaxWidth()) {
+        GlwarpSectionHeader(
+            title = if (showJunkAndPort) "Параметры обхода" else "Маскировка трафика"
+        )
+        GlwarpGroupedCard {
             if (showJunkAndPort) {
                 QuickBypassRow(
                     icon = Icons.Rounded.Tune,
@@ -1470,10 +1716,7 @@ private fun QuickBypassParamsCard(
                     onQuickReroll = onQuickCycleJunk
                 )
 
-                HorizontalDivider(
-                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
-                    modifier = Modifier.padding(horizontal = 16.dp)
-                )
+                GlwarpInsetDivider(startIndent = 64.dp)
 
                 QuickBypassRow(
                     icon = Icons.Rounded.Router,
@@ -1485,10 +1728,7 @@ private fun QuickBypassParamsCard(
                     onQuickReroll = onQuickRerollPort
                 )
 
-                HorizontalDivider(
-                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
-                    modifier = Modifier.padding(horizontal = 16.dp)
-                )
+                GlwarpInsetDivider(startIndent = 64.dp)
             }
 
             QuickBypassRow(
@@ -1518,23 +1758,23 @@ private fun QuickBypassRow(
         modifier = Modifier
             .fillMaxWidth()
             .clickable(enabled = enabled, onClick = onClick)
-            .padding(start = 16.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
+            .padding(start = 16.dp, end = 10.dp, top = 11.dp, bottom = 11.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Surface(
-            modifier = Modifier.size(34.dp),
-            shape = RoundedCornerShape(10.dp),
-            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.75f)
+        Box(
+            modifier = Modifier
+                .size(36.dp)
+                .clip(RoundedCornerShape(11.dp))
+                .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)),
+            contentAlignment = Alignment.Center
         ) {
-            Box(contentAlignment = Alignment.Center) {
-                Icon(
-                    imageVector = icon,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
-                    modifier = Modifier.size(18.dp)
-                )
-            }
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(19.dp)
+            )
         }
 
         Column(
@@ -1560,23 +1800,25 @@ private fun QuickBypassRow(
 
         IconButton(
             onClick = onQuickReroll,
-            enabled = enabled
+            enabled = enabled,
+            modifier = Modifier
+                .size(34.dp)
+                .clip(CircleShape)
+                .background(MaterialTheme.colorScheme.surfaceContainer)
         ) {
             Icon(
                 imageVector = Icons.Rounded.Shuffle,
                 contentDescription = rerollContentDescription,
                 tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(20.dp)
+                modifier = Modifier.size(17.dp)
             )
         }
 
         Icon(
             imageVector = Icons.Rounded.ChevronRight,
             contentDescription = null,
-            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier
-                .padding(end = 6.dp)
-                .size(18.dp)
+            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
+            modifier = Modifier.size(19.dp)
         )
     }
 }
@@ -1645,22 +1887,14 @@ private fun QuickJunkBottomSheet(
                 .padding(bottom = 20.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Text(
-                    text = "Мусорные пакеты",
-                    style = MaterialTheme.typography.titleLarge
-                )
-                IconButton(onClick = onDismiss) {
-                    Icon(imageVector = Icons.Rounded.Close, contentDescription = "Закрыть")
-                }
-            }
+            GlwarpSheetHeader(
+                title = "Мусорные пакеты",
+                subtitle = "Пресеты или ручные значения Jc / Jmin / Jmax",
+                onDismiss = onDismiss
+            )
 
             Text(
-                text = "Выберите пресет или задайте Jc / Jmin / Jmax вручную. При активном VPN туннель переподключится сразу.",
+                text = "При активном VPN туннель переподключится сразу после применения.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -1688,6 +1922,7 @@ private fun QuickJunkBottomSheet(
                         onValueChange = { customJc = it.filter(Char::isDigit).take(3) },
                         label = { Text("Jc") },
                         singleLine = true,
+                        shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         modifier = Modifier.weight(1f)
                     )
@@ -1696,6 +1931,7 @@ private fun QuickJunkBottomSheet(
                         onValueChange = { customJmin = it.filter(Char::isDigit).take(4) },
                         label = { Text("Jmin") },
                         singleLine = true,
+                        shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         modifier = Modifier.weight(1f)
                     )
@@ -1704,6 +1940,7 @@ private fun QuickJunkBottomSheet(
                         onValueChange = { customJmax = it.filter(Char::isDigit).take(4) },
                         label = { Text("Jmax") },
                         singleLine = true,
+                        shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         modifier = Modifier.weight(1f)
                     )
@@ -1713,24 +1950,24 @@ private fun QuickJunkBottomSheet(
             AnimatedVisibility(visible = previewSettings.hasJunkMtuConflict) {
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp),
-                    color = MaterialTheme.colorScheme.errorContainer
+                    shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
+                    color = GlwarpTheme.colors.dangerContainer
                 ) {
                     Row(
-                        modifier = Modifier.padding(10.dp),
+                        modifier = Modifier.padding(12.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.WarningAmber,
                             contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onErrorContainer,
+                            tint = GlwarpTheme.colors.danger,
                             modifier = Modifier.size(18.dp)
                         )
                         Text(
                             text = "Jmax (${previewSettings.effectiveJmax}) слишком велик для MTU ${previewSettings.resolvedMtu}.",
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onErrorContainer
+                            color = GlwarpTheme.colors.danger
                         )
                     }
                 }
@@ -1822,23 +2059,19 @@ private fun QuickPortBottomSheet(
                 .padding(bottom = 20.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Text(
-                    text = when (activeProvider) {
-                        VpnProvider.PROTON_VPN -> "Порт Proton VPN"
-                        VpnProvider.SELF_HOSTED -> "Порт своего сервера (VPS)"
-                        VpnProvider.CLOUDFLARE_WARP -> "Порт и эндпоинт WARP"
-                    },
-                    style = MaterialTheme.typography.titleLarge
-                )
-                IconButton(onClick = onDismiss) {
-                    Icon(imageVector = Icons.Rounded.Close, contentDescription = "Закрыть")
-                }
-            }
+            GlwarpSheetHeader(
+                title = when (activeProvider) {
+                    VpnProvider.PROTON_VPN -> "Порт Proton VPN"
+                    VpnProvider.SELF_HOSTED -> "Порт своего сервера"
+                    VpnProvider.CLOUDFLARE_WARP -> "Порт и эндпоинт WARP"
+                },
+                subtitle = when (activeProvider) {
+                    VpnProvider.PROTON_VPN -> "UDP-порт сервера Proton"
+                    VpnProvider.SELF_HOSTED -> "UDP-порт или IP:порт VPS"
+                    VpnProvider.CLOUDFLARE_WARP -> "Смена порта или IP:порт"
+                },
+                onDismiss = onDismiss
+            )
 
             Text(
                 text = when (activeProvider) {
@@ -1884,6 +2117,7 @@ private fun QuickPortBottomSheet(
                     )
                 },
                 singleLine = true,
+                shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
                 keyboardOptions = KeyboardOptions(
                     keyboardType = if (isProton) KeyboardType.Number else KeyboardType.Ascii
                 ),
@@ -1969,19 +2203,11 @@ private fun QuickSniBottomSheet(
                 .padding(bottom = 20.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Text(
-                    text = "SNI маскировка (I1)",
-                    style = MaterialTheme.typography.titleLarge
-                )
-                IconButton(onClick = onDismiss) {
-                    Icon(imageVector = Icons.Rounded.Close, contentDescription = "Закрыть")
-                }
-            }
+            GlwarpSheetHeader(
+                title = "SNI маскировка (I1)",
+                subtitle = "Домен для маскировки QUIC-хендшейка",
+                onDismiss = onDismiss
+            )
 
             Text(
                 text = "Выберите домен для маскировки QUIC-хендшейка (I1) или введите свой. При активном VPN туннель переподключится сразу.",
@@ -2008,6 +2234,7 @@ private fun QuickSniBottomSheet(
                 label = { Text("Свой домен SNI") },
                 placeholder = { Text("dnevnik.ru") },
                 singleLine = true,
+                shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
                 modifier = Modifier.fillMaxWidth()
             )

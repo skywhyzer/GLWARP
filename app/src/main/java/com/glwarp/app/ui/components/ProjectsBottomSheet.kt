@@ -1,6 +1,5 @@
 package com.glwarp.app.ui.components
 
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -16,15 +15,12 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Campaign
-import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.PhoneInTalk
 import androidx.compose.material.icons.rounded.VpnLock
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
@@ -40,6 +36,7 @@ import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.glwarp.app.ui.theme.GlwarpTheme
 import com.glwarp.app.ui.theme.GlwarpTokens
 
 private const val GEN_LIBERTY_URL = "https://t.me/gen_liberty"
@@ -79,7 +76,7 @@ fun ProjectsBottomSheet(
             handle = "@gen_liberty",
             url = GEN_LIBERTY_URL,
             icon = Icons.Rounded.Campaign,
-            accentColor = if (isDark) Color(0xFF5EC2F7) else Color(0xFF0088CC)
+            accentColor = MaterialTheme.colorScheme.primary
         ),
         ProjectItem(
             title = "GhostNodeVPN",
@@ -95,7 +92,7 @@ fun ProjectsBottomSheet(
             handle = "@turnplusbot",
             url = "https://t.me/turnplusbot",
             icon = Icons.Rounded.PhoneInTalk,
-            accentColor = if (isDark) Color(0xFF5CE08E) else Color(0xFF1E7E45)
+            accentColor = GlwarpTheme.colors.connected
         ),
         ProjectItem(
             title = "GitHub · GLWARP",
@@ -121,69 +118,22 @@ fun ProjectsBottomSheet(
                 .padding(bottom = 20.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Surface(
-                    modifier = Modifier.size(42.dp),
-                    shape = RoundedCornerShape(13.dp),
-                    color = heartTint.copy(alpha = 0.14f)
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = Icons.Rounded.Favorite,
-                            contentDescription = null,
-                            tint = heartTint,
-                            modifier = Modifier.size(22.dp)
-                        )
-                    }
-                }
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(2.dp)
-                ) {
-                    Text(
-                        text = "Наши проекты",
-                        style = MaterialTheme.typography.titleLarge,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = "Сервисы Generation Liberty и исходный код",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-                IconButton(onClick = onDismiss) {
-                    Icon(
-                        imageVector = Icons.Rounded.Close,
-                        contentDescription = "Закрыть"
-                    )
-                }
-            }
+            GlwarpSheetHeader(
+                title = "Наши проекты",
+                subtitle = "Сервисы Generation Liberty и исходный код",
+                onDismiss = onDismiss
+            )
 
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(GlwarpTokens.CardRadius),
-                color = MaterialTheme.colorScheme.surfaceContainer,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f))
+            GlwarpGroupedCard(
+                containerColor = MaterialTheme.colorScheme.surfaceContainer
             ) {
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    projects.forEachIndexed { index, project ->
-                        ProjectRow(
-                            project = project,
-                            onClick = { openUrl(project.url) }
-                        )
-                        if (index < projects.lastIndex) {
-                            HorizontalDivider(
-                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
-                                modifier = Modifier.padding(horizontal = 16.dp)
-                            )
-                        }
+                projects.forEachIndexed { index, project ->
+                    ProjectRow(
+                        project = project,
+                        onClick = { openUrl(project.url) }
+                    )
+                    if (index < projects.lastIndex) {
+                        GlwarpInsetDivider(startIndent = 68.dp)
                     }
                 }
             }
@@ -191,14 +141,13 @@ fun ProjectsBottomSheet(
             Surface(
                 onClick = { openUrl(GEN_LIBERTY_URL) },
                 modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(14.dp),
-                color = heartTint.copy(alpha = 0.08f),
-                border = BorderStroke(1.dp, heartTint.copy(alpha = 0.2f))
+                shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
+                color = heartTint.copy(alpha = 0.09f)
             ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(vertical = 10.dp, horizontal = 14.dp),
+                        .padding(vertical = 11.dp, horizontal = 14.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -230,7 +179,10 @@ private fun ProjectRow(
         modifier = Modifier
             .fillMaxWidth()
             .clickable(onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 13.dp),
+            .padding(
+                horizontal = GlwarpTokens.ListRowHorizontalPadding,
+                vertical = GlwarpTokens.ListRowVerticalPadding
+            ),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp)
     ) {
@@ -258,8 +210,8 @@ private fun ProjectRow(
             ) {
                 Text(
                     text = project.title,
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
+                    style = MaterialTheme.typography.bodyLarge,
+                    fontWeight = FontWeight.Medium,
                     color = MaterialTheme.colorScheme.onSurface,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -284,7 +236,7 @@ private fun ProjectRow(
         Icon(
             imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
             contentDescription = "Открыть",
-            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
             modifier = Modifier.size(18.dp)
         )
     }

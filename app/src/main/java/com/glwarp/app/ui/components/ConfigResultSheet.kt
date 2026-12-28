@@ -1,10 +1,11 @@
 package com.glwarp.app.ui.components
 
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -19,7 +20,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Edit
@@ -34,14 +34,12 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -64,9 +62,10 @@ import com.glwarp.app.model.displayMetaLine
 import com.glwarp.app.model.displayTitle
 import com.glwarp.app.model.formatAddedDateTime
 import com.glwarp.app.model.resolveSniDomain
+import com.glwarp.app.ui.theme.GlwarpTheme
 import com.glwarp.app.ui.theme.GlwarpTokens
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun ConfigResultSheet(
     config: GeneratedConfig,
@@ -87,6 +86,9 @@ fun ConfigResultSheet(
     var showExportHelp by remember { mutableStateOf(false) }
     var showRenameDialog by remember { mutableStateOf(false) }
     val sni = remember(config.id, config.usedSniDomain, config.content) { config.resolveSniDomain() }
+    val addedText = remember(config.id, config.createdAtMillis) {
+        formatAddedDateTime(config.createdAtMillis)
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -103,18 +105,24 @@ fun ConfigResultSheet(
                     .padding(bottom = GlwarpTokens.ScreenPadding),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                GlwarpSheetHeader(
+                    title = config.displayTitle(),
+                    subtitle = buildList {
+                        add(config.displayMetaLine())
+                        if (addedText.isNotBlank()) add(addedText)
+                    }.joinToString(" · "),
+                    onDismiss = onDismiss
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    FlowRow(
+                        modifier = Modifier.weight(1f),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         CompactInfoChip(
                             text = config.categoryLabel,
@@ -129,202 +137,225 @@ fun ConfigResultSheet(
                         if (!sni.isNullOrBlank()) {
                             CompactInfoChip(
                                 text = "SNI: $sni",
-                                containerColor = MaterialTheme.colorScheme.tertiaryContainer,
-                                contentColor = MaterialTheme.colorScheme.onTertiaryContainer
+                                containerColor = GlwarpTheme.colors.tealContainer,
+                                contentColor = GlwarpTheme.colors.teal
                             )
                         }
                     }
-                    Text(
-                        text = config.displayTitle(),
-                        style = MaterialTheme.typography.titleMedium,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = config.displayMetaLine(),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
 
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (onRename != null) {
-                        IconButton(onClick = { showRenameDialog = true }) {
-                            Icon(
-                                imageVector = Icons.Rounded.Edit,
-                                contentDescription = "Переименовать профиль"
-                            )
-                        }
-                    }
-                    HelpIconButton(
-                        onClick = { showExportHelp = true },
-                        contentDescription = "Справка о действиях с конфигом"
-                    )
-                    IconButton(onClick = onDismiss) {
-                        Icon(
-                            imageVector = Icons.Rounded.Close,
-                            contentDescription = "Закрыть"
-                        )
-                    }
-                }
-            }
-
-            if (config.summary.isNotBlank() && config.provider != VpnProvider.PROTON_VPN) {
-                Text(
-                    text = config.summary,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-
-            val addedText = remember(config.id, config.createdAtMillis) {
-                formatAddedDateTime(config.createdAtMillis)
-            }
-            if (addedText.isNotBlank()) {
-                Text(
-                    text = "Добавлен: $addedText",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-
-            Surface(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 120.dp, max = 260.dp),
-                shape = RoundedCornerShape(16.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerLowest,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
-            ) {
-                val verticalScroll = rememberScrollState()
-                val horizontalScroll = rememberScrollState()
-                Box(
-                    modifier = Modifier
-                        .verticalScroll(verticalScroll)
-                        .horizontalScroll(horizontalScroll)
-                        .padding(14.dp)
-                ) {
-                    SelectionContainer {
-                        Text(
-                            text = config.content,
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 12.sp,
-                            lineHeight = 18.sp,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                    }
-                }
-            }
-
-            if (config.target.supportsBuiltInVpn) {
-                val buttonColors = if (isConnectedToThis) {
-                    ButtonDefaults.buttonColors(
-                        containerColor = MaterialTheme.colorScheme.error,
-                        contentColor = MaterialTheme.colorScheme.onError
-                    )
-                } else {
-                    ButtonDefaults.buttonColors()
-                }
-
-                Button(
-                    onClick = { onConnectClick(config) },
-                    enabled = !isVpnTransitioning,
-                    colors = buttonColors,
-                    shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    if (isVpnTransitioning) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(18.dp),
-                            strokeWidth = 2.dp
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = if (isDisconnecting) {
-                                "Отключение…"
-                            } else {
-                                "Подключение…"
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (onRename != null) {
+                            TextButton(
+                                onClick = { showRenameDialog = true },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Edit,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Имя")
                             }
+                        }
+                        HelpIconButton(
+                            onClick = { showExportHelp = true },
+                            contentDescription = "Справка о действиях с конфигом"
                         )
-                    } else if (isConnectedToThis) {
-                        Icon(
-                            imageVector = Icons.Rounded.PowerSettingsNew,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(text = "Отключить")
-                    } else {
-                        Icon(
-                            imageVector = Icons.Rounded.VpnKey,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(text = "Подключить")
                     }
                 }
-            }
 
-            val actionPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                FilledTonalButton(
-                    onClick = { onShare(config) },
-                    modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
-                    contentPadding = actionPadding
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Share,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(modifier = Modifier.width(5.dp))
+                if (config.summary.isNotBlank() && config.provider != VpnProvider.PROTON_VPN) {
                     Text(
-                        text = "Поделиться (.conf)",
-                        style = MaterialTheme.typography.labelMedium,
-                        maxLines = 2,
-                        textAlign = TextAlign.Center,
-                        overflow = TextOverflow.Ellipsis
+                        text = config.summary,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
 
-                FilledTonalButton(
-                    onClick = { onSave(config) },
-                    modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
-                    contentPadding = actionPadding
+                GlwarpGroupedCard(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 120.dp, max = 260.dp),
+                    containerColor = MaterialTheme.colorScheme.surfaceContainer
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Download,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(modifier = Modifier.width(5.dp))
-                    Text(
-                        text = "Сохранить в Загрузки",
-                        style = MaterialTheme.typography.labelMedium,
-                        maxLines = 2,
-                        textAlign = TextAlign.Center,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    val verticalScroll = rememberScrollState()
+                    val horizontalScroll = rememberScrollState()
+                    Box(
+                        modifier = Modifier
+                            .verticalScroll(verticalScroll)
+                            .horizontalScroll(horizontalScroll)
+                            .padding(14.dp)
+                    ) {
+                        SelectionContainer {
+                            Text(
+                                text = config.content,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 12.sp,
+                                lineHeight = 18.sp,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
                 }
-            }
 
-            if (config.target.supportsBuiltInVpn) {
+                if (config.target.supportsBuiltInVpn) {
+                    val buttonColors = if (isConnectedToThis) {
+                        ButtonDefaults.buttonColors(
+                            containerColor = GlwarpTheme.colors.danger,
+                            contentColor = MaterialTheme.colorScheme.onError
+                        )
+                    } else {
+                        ButtonDefaults.buttonColors()
+                    }
+
+                    Button(
+                        onClick = { onConnectClick(config) },
+                        enabled = !isVpnTransitioning,
+                        colors = buttonColors,
+                        shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
+                        contentPadding = PaddingValues(vertical = 13.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        if (isVpnTransitioning) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = if (isDisconnecting) {
+                                    "Отключение…"
+                                } else {
+                                    "Подключение…"
+                                }
+                            )
+                        } else if (isConnectedToThis) {
+                            Icon(
+                                imageVector = Icons.Rounded.PowerSettingsNew,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(text = "Отключить")
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.VpnKey,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(text = "Подключить")
+                        }
+                    }
+                }
+
+                val actionPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     FilledTonalButton(
-                        onClick = { onCopy(config) },
+                        onClick = { onShare(config) },
                         modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
+                        contentPadding = actionPadding
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Share,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text(
+                            text = "Поделиться (.conf)",
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 2,
+                            textAlign = TextAlign.Center,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    FilledTonalButton(
+                        onClick = { onSave(config) },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
+                        contentPadding = actionPadding
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Download,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text(
+                            text = "Сохранить в Загрузки",
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 2,
+                            textAlign = TextAlign.Center,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
+                if (config.target.supportsBuiltInVpn) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        FilledTonalButton(
+                            onClick = { onCopy(config) },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
+                            contentPadding = actionPadding
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ContentCopy,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text(
+                                text = "Копировать текст",
+                                style = MaterialTheme.typography.labelMedium,
+                                maxLines = 2,
+                                textAlign = TextAlign.Center,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+
+                        FilledTonalButton(
+                            onClick = { onCopyWgUri(config) },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
+                            contentPadding = actionPadding
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Link,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text(
+                                text = "Скопировать wg://",
+                                style = MaterialTheme.typography.labelMedium,
+                                maxLines = 2,
+                                textAlign = TextAlign.Center,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = "Ссылка wg:// нужна для быстрого импорта в сторонние клиенты (например, WgTunnel).",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    FilledTonalButton(
+                        onClick = { onCopy(config) },
+                        modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
                         contentPadding = actionPadding
                     ) {
@@ -333,62 +364,13 @@ fun ConfigResultSheet(
                             contentDescription = null,
                             modifier = Modifier.size(16.dp)
                         )
-                        Spacer(modifier = Modifier.width(5.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
                         Text(
                             text = "Копировать текст",
-                            style = MaterialTheme.typography.labelMedium,
-                            maxLines = 2,
-                            textAlign = TextAlign.Center,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-
-                    FilledTonalButton(
-                        onClick = { onCopyWgUri(config) },
-                        modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
-                        contentPadding = actionPadding
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Link,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.width(5.dp))
-                        Text(
-                            text = "Скопировать wg://",
-                            style = MaterialTheme.typography.labelMedium,
-                            maxLines = 2,
-                            textAlign = TextAlign.Center,
-                            overflow = TextOverflow.Ellipsis
+                            style = MaterialTheme.typography.labelMedium
                         )
                     }
                 }
-
-                Text(
-                    text = "Ссылка wg:// нужна для быстрого импорта в сторонние клиенты (например, WgTunnel).",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            } else {
-                FilledTonalButton(
-                    onClick = { onCopy(config) },
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
-                    contentPadding = actionPadding
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.ContentCopy,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = "Копировать текст",
-                        style = MaterialTheme.typography.labelMedium
-                    )
-                }
-            }
             }
 
             if (snackbarHostState != null) {
@@ -401,13 +383,14 @@ fun ConfigResultSheet(
                 ) { data ->
                     Snackbar(
                         snackbarData = data,
+                        shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
                         containerColor = if (isSnackbarError) {
-                            MaterialTheme.colorScheme.errorContainer
+                            GlwarpTheme.colors.dangerContainer
                         } else {
                             MaterialTheme.colorScheme.surfaceContainerHigh
                         },
                         contentColor = if (isSnackbarError) {
-                            MaterialTheme.colorScheme.onErrorContainer
+                            GlwarpTheme.colors.danger
                         } else {
                             MaterialTheme.colorScheme.onSurface
                         }
@@ -430,6 +413,8 @@ fun ConfigResultSheet(
         }
         AlertDialog(
             onDismissRequest = { showRenameDialog = false },
+            shape = RoundedCornerShape(GlwarpTokens.CardRadius),
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
             title = { Text("Переименовать профиль") },
             text = {
                 OutlinedTextField(
@@ -438,6 +423,7 @@ fun ConfigResultSheet(
                     label = { Text("Название профиля") },
                     placeholder = { Text(config.copy(customTitle = null).displayTitle()) },
                     singleLine = true,
+                    shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
                     modifier = Modifier.fillMaxWidth()
                 )
             },

@@ -4,29 +4,44 @@
 
 # GLWARP
 
-**Личный менеджер AmneziaWG 3.1 VPS, генератор Cloudflare WARP и Proton VPN для Android**
+**Личный менеджер AmneziaWG 3.1 VPS, VLESS / `WARP → VLESS`, Cloudflare WARP и Proton VPN для Android**
 
 [![Android](https://img.shields.io/badge/Android-8.0%E2%80%9315_(API_26%E2%80%9335)-3DDC84?style=for-the-badge&logo=android&logoColor=white)](https://developer.android.com)
 [![Kotlin](https://img.shields.io/badge/Kotlin-JVM_17-7F52FF?style=for-the-badge&logo=kotlin&logoColor=white)](https://kotlinlang.org)
 [![Compose](https://img.shields.io/badge/Jetpack_Compose-Material_3-4285F4?style=for-the-badge&logo=jetpackcompose&logoColor=white)](https://developer.android.com/compose)
 [![AmneziaWG](https://img.shields.io/badge/AmneziaWG-3.1_%2F_2.0-1E7E45?style=for-the-badge)](https://github.com/amnezia-vpn/amneziawg-go)
+[![sing-box](https://img.shields.io/badge/sing--box-VLESS_%2F_Cascade-0F766E?style=for-the-badge)](https://github.com/SagerNet/sing-box)
 [![Releases](https://img.shields.io/badge/GitHub-Releases-181717?style=for-the-badge&logo=github&logoColor=white)](https://github.com/skywhyzer/GLWARP/releases)
 
-[🖥️ Свой сервер](#-управление-своим-сервером) · [🤖 AI-прокси](#-как-работает-сервер-и-ai-прокси) · [🛡️ Обход DPI](#-обход-dpi-и-amneziawg-31) · [✂️ Сплит-туннель](#️-раздельное-туннелирование) · [⚡ Быстрый старт](#-быстрый-старт) · [🔨 Сборка](#-сборка-и-установка)
+[🖥️ Свой сервер](#-управление-своим-сервером) · [🔀 VLESS и каскад](#-vless-и-каскад-warp--vless) · [🤖 AI-прокси](#-как-работает-сервер-и-ai-прокси) · [🛡️ Обход DPI](#-обход-dpi-и-amneziawg-31) · [✂️ Сплит-туннель](#️-раздельное-туннелирование) · [⚡ Быстрый старт](#-быстрый-старт) · [🔨 Сборка](#-сборка-и-установка)
 
 </div>
 
 ---
 
-## ✨ Три режима в одном приложении
+## ✨ Четыре режима в одном приложении
 
 | Режим | Назначение | Ключевые фишки |
 | :--- | :--- | :--- |
 | 🖥️ **Свой VPS (AWG 3.1)** | **Основной режим** — личный сервер без чужих лимитов | SSH-деплой из приложения, API v3, устройства и QR, AI-прокси для Gemini/ChatGPT/Claude, ротация портов |
+| 🔀 **VLESS · Каскад** | Подписки `vless://` напрямую или поверх WARP | Переключатель `Обычный VLESS` / `WARP → VLESS`, выбор WARP-моста, пинг всех узлов, изолированный процесс `:glbox` (`sing-box`) |
 | ☁️ **Cloudflare WARP** | Быстрый бесплатный профиль на каждый день | Локальная генерация ключей X25519, 5 резервных зеркал, сканер эндпоинтов |
 | 🛡️ **Proton VPN (Free)** | Гостевой профиль с выбором страны | Сессия на 24 часа, список серверов с нагрузкой, маскировка AWG 3.1 |
 
-> 🧭 Нижняя навигация состоит из **4 вкладок**: **Подключение** · **Сервер** · **Локации** · **Настройки**
+> 🧭 Нижняя навигация состоит из **4 вкладок**: **Подключение** · **Сервер** · **Локации** · **Настройки** (раздел **VLESS · Каскад** открывается из карточки выбора маршрута на главном экране).
+
+---
+
+## 🔀 VLESS и каскад `WARP → VLESS`
+
+Встроенный клиент VLESS работает на базе **`sing-box`** в отдельном изолированном процессе `:glbox` (`libglbox.so` + AIDL IPC через `GlBoxVpnService` и `GlBoxControlService`).
+
+- **Подписки и ссылки:** импорт URL-подписок (с отображением трафика и даты обновления) и ручных ссылок `vless://`, быстрое обновление и удаление подписок.
+- **Два режима маршрута:**
+  - **Обычный VLESS** — прямое подключение к выбранному узлу.
+  - **`WARP → VLESS`** — каскад через входной мост Cloudflare WARP (AmneziaWG), когда провайдер ограничивает хостинг VLESS по ASN или DPI. Если WARP-профилей ещё нет, мост создаётся автоматически.
+- **Проверка задержки:** пинг отдельного узла или всех серверов сразу с цветовой индикацией в списке.
+- **Изоляция ядра:** нативная библиотека `libglbox.so` (`arm64-v8a`, `armeabi-v7a`) вынесена в процесс `:glbox`, чтобы не мешать основному UI и туннелю AmneziaWG.
 
 ---
 
@@ -96,11 +111,12 @@ flowchart LR
 ## 🩺 Диагностика и инструменты
 
 - 🔍 **Детектор белых списков (БС)** — честно различает отсутствие интернета, полный БС, частичную фильтрацию и норму (при отключённом VPN).
+- 🔐 **Надёжная диагностика API VPS** — разворачивает цепочку `SSLHandshakeException` и показывает точные префиксы ожидаемого/полученного TLS SHA-256 при несовпадении пина, распознаёт пустой ответ сервера (`EOFException`/`ProtocolException`), пишет безопасные логи (без токенов) в журнал, автообновляет статус после переключения VPN и добавляет кнопку **«Настройки API»** прямо в баннер ошибки.
 - 🌍 **Умное определение страны выхода** — для европейского VPS с устаревшим `loc=RU` учитывается зарубежный узел Cloudflare (`colo`), а в диагностике отображается бейдж **«Свой VPS»**.
 - ⚡ **Сканер эндпоинтов WARP** — поиск быстрых и рабочих пар `IP:port`.
 - 🎛️ **Мастер подбора настроек** — автоматический поиск рабочей связки пресета, порта и SNI под текущую сеть.
 - 🔄 **Обновления из GitHub Releases** — встроенная проверка, загрузка и установка свежих релизов.
-- 🎨 **Material 3 & Material You** — системная, светлая и тёмная темы, динамическая палитра, встроенная справка `?` в каждом разделе.
+- 🎨 **Новый дизайн (Material 3 / Pixel + Telegram)** — спокойные нейтральные поверхности (светлая и тёмная темы + Material You), сгруппированные карточки без лишних обводок, мягкие разделители, плавная анимированная кнопка подключения, изолированная живая панель статистики (`VpnLiveStatsCard`) и единый стиль всех шторок.
 
 ---
 
@@ -125,8 +141,8 @@ curl -fsSL https://raw.githubusercontent.com/skywhyzer/GLWARP/master/scripts/ins
 
 | Компонент | Технологии |
 | :--- | :--- |
-| **Android-клиент** | Kotlin (JVM 17), Jetpack Compose (BOM `2024.12.01`), Material 3, Coroutines `1.9.0` |
-| **VPN-ядро (`:tunnel`)** | Java 17, Go, `amneziawg-go/v3` (`v3.1.20261116`), 4 ABI |
+| **Android-клиент** | Kotlin (JVM 17), Jetpack Compose (BOM `2024.12.01`), Material 3, Coroutines `1.9.0`, AIDL IPC |
+| **VPN-ядро (`:tunnel`)** | Java 17, Go, `amneziawg-go/v3` (`v3.1.20261116`, 4 ABI), `sing-box` (`libglbox.so`, `arm64-v8a` / `armeabi-v7a`, процесс `:glbox`) |
 | **Сеть и SSH** | `OkHttp 5.3.0` (IPv4-first, TLS Pinning), `JSch` (SSH), `roscomvpn-geoip` |
 | **Серверная часть** | `scripts/install-awg31.sh`, AmneziaWG 3.1, Nginx HTTPS API v3, `glwarp-monitor.py`, Psiphon + `sing-box` |
 | **Платформа** | `minSdk 26` · `targetSdk 35` · `compileSdk 35` |
@@ -139,47 +155,56 @@ curl -fsSL https://raw.githubusercontent.com/skywhyzer/GLWARP/master/scripts/ins
 <summary><b>Раскрыть дерево репозитория</b></summary>
 
 ```text
-├── app/src/main/java/com/glwarp/app/
-│   ├── MainActivity.kt                  # Точка входа, разрешения, выбор .conf
-│   ├── core/
-│   │   ├── AwgConfigValidator.kt        # Валидация AWG-параметров, MTU и I1–I5
-│   │   ├── ConfigGenerator.kt           # Генерация AWG 3.1/2.0 и Proton VPN, wg://
-│   │   ├── ConfigImporter.kt            # Парсинг и валидация .conf и wg://
-│   │   ├── DiagnosticsEngine.kt         # Диагностика сети, БС, DNS/TG и resolveExitCountryForProvider
-│   │   ├── GitHubUpdateClient.kt        # Проверка релизов и загрузка APK с GitHub
-│   │   ├── NetworkBucketResolver.kt     # Определение типа сети (Wi-Fi / LTE)
-│   │   ├── ProtocolMaskGenerator.kt     # Маскировка STUN / DNS / протоколов
-│   │   ├── ProtonApiClient.kt           # Proton API (сессия 24ч, серверы, сертификаты)
-│   │   ├── ProtonKeyGenerator.kt        # Ed25519 и WireGuard X25519 из seed
-│   │   ├── QuicMaskGenerator.kt         # Синтез и расшифровка QUIC Initial (I1 / SNI)
-│   │   ├── ResilientDns.kt              # Отказоустойчивый DNS-резолвер
-│   │   ├── RussianAppsCatalog.kt        # Поиск приложений и каталог РФ-сервисов
-│   │   ├── ServerApiClient.kt           # HTTPS API v3 клиент своего VPS (pinning, AI-прокси)
-│   │   ├── SettingsTunerEngine.kt       # Мастер подбора рабочих рецептов
-│   │   ├── SplitTunnelRepository.kt     # CIDR-списки из assets/split_tunnel_ips.json
-│   │   ├── TlsSplitSocketFactory.kt     # Фрагментация TLS ClientHello
-│   │   ├── UpdateApkInstaller.kt        # Установка скачанного APK-обновления
-│   │   ├── VpsDeployEngine.kt           # SSH-деплой VPS и обновление API без сброса VPN
-│   │   ├── WarpApiClient.kt             # Регистрация ключей WARP + 5 резервных зеркал
-│   │   └── WarpEndpointScanner.kt       # Сканер быстрых эндпоинтов Cloudflare WARP
-│   ├── data/
-│   │   ├── ConfigExporter.kt            # Копирование, сохранение в Загрузки, Share Intent
-│   │   ├── EndpointStatsRepository.kt   # Изолированная память Wi-Fi/LTE
-│   │   ├── HistoryRepository.kt         # Асинхронное хранение профилей
-│   │   ├── ProtonSessionRepository.kt   # Кэш Proton-сессии и сертификата
-│   │   ├── RoscomGeoIpRepository.kt     # База подсетей roscomvpn-geoip
-│   │   ├── SelfHostedServerRepository.kt# Keystore-шифрование API VPS (async IO)
-│   │   └── SettingsRepository.kt        # Асинхронное хранение настроек
-│   ├── model/                           # ConfigModels, SelfHostedServerModels, ProtonModels, ...
-│   ├── ui/
-│   │   ├── GlwarpApp.kt                 # Корневой Scaffold, 4 вкладки и навигация
-│   │   ├── components/                  # SelfHostedServerComponents, ConfigResultSheet, ...
-│   │   ├── screens/                     # ConnectScreen, SelfHostedServerScreen, LocationsScreen,
-│   │   │                                # VpsDeployScreen, WarpScannerScreen, SettingsScreen, ...
-│   │   └── theme/                       # Цвета, GlwarpTokens, типографика, Material You
-│   ├── viewmodel/GlwarpViewModel.kt     # Единый ViewModel, сервер, автоподбор и VPN
-│   └── vpn/                             # AwgConfigSanitizer, GlwarpVpnManager, TunnelHealthTracker, ...
-├── tunnel/                              # Встроенный модуль бэкенда AmneziaWG 3.1 (libwg-go.so)
+├── app/src/main/
+│   ├── aidl/com/glwarp/app/vpn/         # AIDL-интерфейсы IPC для процесса :glbox
+│   └── java/com/glwarp/app/
+│       ├── MainActivity.kt              # Точка входа, разрешения, выбор .conf
+│       ├── core/
+│       │   ├── AwgConfigValidator.kt    # Валидация AWG-параметров, MTU и I1–I5
+│       │   ├── ConfigGenerator.kt       # Генерация AWG 3.1/2.0 и Proton VPN, wg://
+│       │   ├── ConfigImporter.kt        # Парсинг и валидация .conf и wg://
+│       │   ├── DiagnosticsEngine.kt     # Диагностика сети, БС, DNS/TG и resolveExitCountryForProvider
+│       │   ├── GitHubUpdateClient.kt    # Проверка релизов и загрузка APK с GitHub
+│       │   ├── NetworkBucketResolver.kt # Определение типа сети (Wi-Fi / LTE)
+│       │   ├── ProtocolMaskGenerator.kt # Маскировка STUN / DNS / протоколов
+│       │   ├── ProtonApiClient.kt       # Proton API (сессия 24ч, серверы, сертификаты)
+│       │   ├── ProtonKeyGenerator.kt    # Ed25519 и WireGuard X25519 из seed
+│       │   ├── QuicMaskGenerator.kt     # Синтез и расшифровка QUIC Initial (I1 / SNI)
+│       │   ├── ResilientDns.kt          # Отказоустойчивый DNS-резолвер
+│       │   ├── RussianAppsCatalog.kt    # Поиск приложений и каталог РФ-сервисов
+│       │   ├── ServerApiClient.kt       # HTTPS API v3 клиент (TLS pin unwrap, EOF-диагностика, AI-прокси)
+│       │   ├── SettingsTunerEngine.kt   # Мастер подбора рабочих рецептов
+│       │   ├── SplitTunnelRepository.kt # CIDR-списки из assets/split_tunnel_ips.json
+│       │   ├── TlsSplitSocketFactory.kt # Фрагментация TLS ClientHello
+│       │   ├── UpdateApkInstaller.kt    # Установка скачанного APK-обновления
+│       │   ├── VlessSingBoxConfigBuilder.kt # Генератор конфигов sing-box (VLESS / WARP → VLESS)
+│       │   ├── VlessSubscriptionFetcher.kt   # Загрузка и парсинг VLESS-подписок
+│       │   ├── VlessUriParser.kt        # Парсер ссылок vless://
+│       │   ├── VpsDeployEngine.kt       # SSH-деплой VPS и обновление API без сброса VPN
+│       │   ├── WarpApiClient.kt         # Регистрация ключей WARP + 5 резервных зеркал
+│       │   └── WarpEndpointScanner.kt   # Сканер быстрых эндпоинтов Cloudflare WARP
+│       ├── data/
+│       │   ├── ConfigExporter.kt        # Копирование, сохранение в Загрузки, Share Intent
+│       │   ├── EndpointStatsRepository.kt # Изолированная память Wi-Fi/LTE
+│       │   ├── HistoryRepository.kt     # Асинхронное хранение профилей
+│       │   ├── ProtonSessionRepository.kt # Кэш Proton-сессии и сертификата
+│       │   ├── RoscomGeoIpRepository.kt # База подсетей roscomvpn-geoip
+│       │   ├── SelfHostedServerRepository.kt # Keystore-шифрование API VPS (async IO)
+│       │   ├── SettingsRepository.kt    # Асинхронное хранение настроек
+│       │   └── VlessRepository.kt       # Хранение VLESS-подписок и выбранного узла
+│       ├── model/                       # ConfigModels, SelfHostedServerModels, VlessModels, ...
+│       ├── ui/
+│       │   ├── GlwarpApp.kt             # Корневой Scaffold, 4 вкладки и навигация
+│       │   ├── components/              # GlwarpSurface, SelfHostedServerComponents, ConfigResultSheet, ...
+│       │   ├── screens/                 # ConnectScreen, VlessScreen, SelfHostedServerScreen,
+│       │   │                            # LocationsScreen, VpsDeployScreen, WarpScannerScreen, SettingsScreen, ...
+│       │   └── theme/                   # Палитра Pixel/Telegram, GlwarpTokens, GlwarpTheme.colors
+│       ├── viewmodel/GlwarpViewModel.kt # Единый ViewModel, сервер, VLESS, автоподбор и VPN
+│       └── vpn/                         # AwgConfigSanitizer, GlwarpVpnManager, GlBoxClient,
+│                                        # GlBoxControlService, GlBoxVpnService, TunnelHealthTracker, ...
+├── tunnel/                              # Встроенные ядра AmneziaWG 3.1 (libwg-go.so) и sing-box (libglbox.so)
+│   ├── src/main/java/org/glwarp/box/    # JNI-обёртка GlBoxNative.kt
+│   └── tools/libglbox/                  # Исходники моста libglbox (Go + C)
 └── scripts/
     ├── install-awg31.sh                 # Установщик AWG 3.1 VPS, API v3 и AI-прокси
     ├── build-libwg-go.ps1               # Пересборка libwg-go.so через Android NDK

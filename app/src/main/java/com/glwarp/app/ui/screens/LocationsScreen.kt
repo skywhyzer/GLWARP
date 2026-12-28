@@ -1,7 +1,6 @@
 package com.glwarp.app.ui.screens
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -22,7 +21,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CheckCircle
-import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.Edit
@@ -34,13 +32,10 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -67,8 +62,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -92,6 +85,11 @@ import com.glwarp.app.model.formatAddedDateTime
 import com.glwarp.app.model.v2LocationCardTitle
 import com.glwarp.app.ui.components.CompactSelfHostedSummaryRow
 import com.glwarp.app.ui.components.ConfigHealthBadge
+import com.glwarp.app.ui.components.GlwarpGroupedCard
+import com.glwarp.app.ui.components.GlwarpInsetDivider
+import com.glwarp.app.ui.components.GlwarpSectionHeader
+import com.glwarp.app.ui.components.GlwarpSheetHeader
+import com.glwarp.app.ui.theme.GlwarpTheme
 import com.glwarp.app.ui.theme.GlwarpTokens
 import kotlinx.coroutines.delay
 
@@ -288,17 +286,11 @@ private fun WarpLocationsTab(
     ) {
         if (isBusy) {
             item(key = "warp_progress_card") {
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(GlwarpTokens.CardRadius),
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.surfaceContainerLow
-                    )
-                ) {
+                GlwarpGroupedCard {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(14.dp),
+                            .padding(GlwarpTokens.CardPadding),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         if (loadingTarget != null) {
@@ -388,26 +380,20 @@ private fun WarpLocationsTab(
         }
 
         item(key = "warp_list_header") {
-            Text(
-                text = "Сохранённые профили WARP (${warpConfigs.size})",
-                style = MaterialTheme.typography.titleSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            GlwarpSectionHeader(
+                title = "Сохранённые профили WARP (${warpConfigs.size})",
                 modifier = Modifier.padding(top = 4.dp)
             )
         }
 
         if (warpConfigs.isEmpty()) {
             item(key = "warp_empty") {
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(16.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainerLow
-                ) {
+                GlwarpGroupedCard {
                     Text(
                         text = "Профилей WARP пока нет. Нажмите «Новый WARP» или кнопку питания на главном экране.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(16.dp)
+                        modifier = Modifier.padding(GlwarpTokens.CardPadding)
                     )
                 }
             }
@@ -457,32 +443,25 @@ private fun LocationProfileItemCard(
     onRename: () -> Unit,
     onDelete: () -> Unit
 ) {
+    val colors = GlwarpTheme.colors
     val isHighlighted = isSelected || isActiveTunnel
-    val borderColor = if (isHighlighted) {
-        MaterialTheme.colorScheme.primary
-    } else {
-        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+    val containerColor = when {
+        isActiveTunnel -> colors.connectedContainer.copy(alpha = 0.65f)
+        isSelected -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+        else -> MaterialTheme.colorScheme.surfaceContainerLow
     }
+    val accentTint = if (isActiveTunnel) colors.connected else MaterialTheme.colorScheme.primary
 
-    Card(
-        onClick = onSelect,
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = if (isHighlighted) {
-                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f)
-            } else {
-                MaterialTheme.colorScheme.surfaceContainerLow
-            }
-        ),
-        border = BorderStroke(if (isHighlighted) 1.5.dp else 1.dp, borderColor)
+    GlwarpGroupedCard(
+        containerColor = containerColor,
+        onClick = onSelect
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 12.dp),
+                .padding(start = 16.dp, end = 6.dp, top = 12.dp, bottom = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
+            horizontalArrangement = Arrangement.spacedBy(2.dp)
         ) {
             Column(
                 modifier = Modifier
@@ -498,6 +477,7 @@ private fun LocationProfileItemCard(
                         text = title,
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false)
@@ -506,7 +486,7 @@ private fun LocationProfileItemCard(
                         Icon(
                             imageVector = Icons.Rounded.CheckCircle,
                             contentDescription = "Выбран",
-                            tint = MaterialTheme.colorScheme.primary,
+                            tint = accentTint,
                             modifier = Modifier.size(16.dp)
                         )
                     }
@@ -530,7 +510,7 @@ private fun LocationProfileItemCard(
                     imageVector = Icons.Rounded.PowerSettingsNew,
                     contentDescription = if (isActiveTunnel) "Отключить" else "Подключить",
                     tint = if (isActiveTunnel) {
-                        MaterialTheme.colorScheme.primary
+                        colors.connected
                     } else {
                         MaterialTheme.colorScheme.onSurfaceVariant
                     },
@@ -677,21 +657,18 @@ private fun ProtonLocationsTab(
             if (activeSubTab == ProtonSubTab.SAVED) {
                 if (protonHistory.isEmpty()) {
                     item(key = "proton_saved_empty") {
-                        Surface(
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(16.dp),
-                            color = MaterialTheme.colorScheme.surfaceContainerLow
-                        ) {
+                        GlwarpGroupedCard {
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(16.dp),
+                                    .padding(20.dp),
                                 verticalArrangement = Arrangement.spacedBy(10.dp),
                                 horizontalAlignment = Alignment.CenterHorizontally
                             ) {
                                 Text(
                                     text = "Сохранённых профилей Proton пока нет",
-                                    style = MaterialTheme.typography.titleSmall
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold
                                 )
                                 Text(
                                     text = "Перейдите во вкладку «Новый», чтобы выбрать страну и создать профиль.",
@@ -746,11 +723,11 @@ private fun ProtonLocationsTab(
                     }
 
                     item(key = "proton_add_new_btn") {
-                        OutlinedButton(
+                        FilledTonalButton(
                             onClick = { activeSubTab = ProtonSubTab.NEW },
                             modifier = Modifier.fillMaxWidth(),
                             shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
-                            contentPadding = PaddingValues(vertical = 11.dp)
+                            contentPadding = PaddingValues(vertical = 12.dp)
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.Add,
@@ -764,16 +741,12 @@ private fun ProtonLocationsTab(
                 }
             } else {
                 item(key = "proton_session_bar") {
-                    Surface(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(16.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainerLow
-                    ) {
+                    GlwarpGroupedCard {
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 14.dp, vertical = 12.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                                .padding(GlwarpTokens.CardPadding),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -805,7 +778,7 @@ private fun ProtonLocationsTab(
                                         if (protonServers.isEmpty()) onProtonLoadServers() else onProtonResetAndRefresh()
                                     },
                                     enabled = !protonServersLoading,
-                                    shape = RoundedCornerShape(12.dp),
+                                    shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
                                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
                                 ) {
                                     if (protonServersLoading) {
@@ -821,7 +794,7 @@ private fun ProtonLocationsTab(
                                         )
                                         Spacer(modifier = Modifier.width(6.dp))
                                         Text(
-                                            text = if (protonServers.isEmpty()) "Загрузить" else "Обновить сессию",
+                                            text = if (protonServers.isEmpty()) "Загрузить" else "Обновить",
                                             style = MaterialTheme.typography.labelMedium
                                         )
                                     }
@@ -840,24 +813,20 @@ private fun ProtonLocationsTab(
                         val flag = CountryCatalog.flagEmoji(selectedServer.exitCountry)
                         val countryRu = CountryCatalog.countryNameRu(selectedServer.exitCountry) ?: selectedServer.exitCountry
                         val shortName = formatShortProtonName(selectedServer.name)
-                        Card(
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(16.dp),
-                            colors = CardDefaults.cardColors(
-                                containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f)
-                            ),
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f))
+                        GlwarpGroupedCard(
+                            containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f)
                         ) {
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(14.dp),
+                                    .padding(GlwarpTokens.CardPadding),
                                 verticalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
                                 Text(
                                     text = "Выбран: $flag $countryRu ($shortName) · нагрузка ${selectedServer.load}%",
                                     style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.SemiBold
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurface
                                 )
                                 AnimatedVisibility(visible = loadingTarget != null) {
                                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -896,15 +865,11 @@ private fun ProtonLocationsTab(
 
                 if (groupedCountries.isEmpty() && protonServersLoading) {
                     item(key = "proton_loading_servers") {
-                        Surface(
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(16.dp),
-                            color = MaterialTheme.colorScheme.surfaceContainerLow
-                        ) {
+                        GlwarpGroupedCard {
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(16.dp),
+                                    .padding(GlwarpTokens.CardPadding),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(12.dp)
                             ) {
@@ -922,21 +887,18 @@ private fun ProtonLocationsTab(
                     }
                 } else if (groupedCountries.isEmpty() && !protonServersLoading) {
                     item(key = "proton_empty_servers") {
-                        Surface(
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(16.dp),
-                            color = MaterialTheme.colorScheme.surfaceContainerLow
-                        ) {
+                        GlwarpGroupedCard {
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(16.dp),
+                                    .padding(20.dp),
                                 verticalArrangement = Arrangement.spacedBy(10.dp),
                                 horizontalAlignment = Alignment.CenterHorizontally
                             ) {
                                 Text(
                                     text = "Список серверов Proton VPN не загружен",
-                                    style = MaterialTheme.typography.titleSmall
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold
                                 )
                                 Text(
                                     text = "Нажмите кнопку ниже, чтобы создать гостевую сессию и получить список доступных стран.",
@@ -994,133 +956,122 @@ private fun ProtonCountryAccordionCard(
     onToggleExpand: () -> Unit,
     onSelectServer: (String) -> Unit
 ) {
-    val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
-    val lowLoadColor = if (isDark) Color(0xFF5CE08E) else Color(0xFF1E7E45)
-    val midLoadColor = if (isDark) Color(0xFFFFB74D) else Color(0xFFEF6C00)
-    val highLoadColor = MaterialTheme.colorScheme.error
+    val colors = GlwarpTheme.colors
 
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainerLow
-        ),
-        border = BorderStroke(
-            if (hasSelectedInside) 1.5.dp else 1.dp,
-            if (hasSelectedInside) MaterialTheme.colorScheme.primary
-            else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
-        )
+    GlwarpGroupedCard(
+        containerColor = if (hasSelectedInside) {
+            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.28f)
+        } else {
+            MaterialTheme.colorScheme.surfaceContainerLow
+        }
     ) {
-        Column(modifier = Modifier.fillMaxWidth()) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable(onClick = onToggleExpand)
-                    .padding(horizontal = 14.dp, vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(onClick = onToggleExpand)
+                .padding(horizontal = GlwarpTokens.ListRowHorizontalPadding, vertical = 13.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text(
+                text = flag.ifEmpty { countryCode },
+                style = MaterialTheme.typography.titleLarge
+            )
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
             ) {
                 Text(
-                    text = flag.ifEmpty { countryCode },
-                    style = MaterialTheme.typography.titleLarge
+                    text = "$countryRu · $countryCode",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(2.dp)
-                ) {
-                    Text(
-                        text = "$countryRu · $countryCode",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = "Серверов: ${servers.size} · мин. нагрузка $minLoad%",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                Icon(
-                    imageVector = if (isExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                    contentDescription = if (isExpanded) "Свернуть" else "Развернуть",
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                Text(
+                    text = "Серверов: ${servers.size} · мин. нагрузка $minLoad%",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
+            Icon(
+                imageVector = if (isExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                contentDescription = if (isExpanded) "Свернуть" else "Развернуть",
+                tint = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
 
-            AnimatedVisibility(visible = isExpanded) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                    servers.forEach { server ->
-                        val isSelected = server.id == selectedServerId
-                        val loadColor = when {
-                            server.load < 50 -> lowLoadColor
-                            server.load < 80 -> midLoadColor
-                            else -> highLoadColor
+        AnimatedVisibility(visible = isExpanded) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 8.dp)
+            ) {
+                GlwarpInsetDivider(startIndent = 16.dp, endIndent = 16.dp)
+                servers.forEachIndexed { index, server ->
+                    val isSelected = server.id == selectedServerId
+                    val loadColor = when {
+                        server.load < 50 -> colors.connected
+                        server.load < 80 -> colors.warning
+                        else -> colors.danger
+                    }
+                    val cityRu = CountryCatalog.cityNameRu(server.city)
+                    Surface(
+                        onClick = { onSelectServer(server.id) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 8.dp, vertical = 2.dp),
+                        shape = RoundedCornerShape(GlwarpTokens.InnerRadius),
+                        color = if (isSelected) {
+                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
+                        } else {
+                            MaterialTheme.colorScheme.surfaceContainerLow
                         }
-                        val cityRu = CountryCatalog.cityNameRu(server.city)
-                        Surface(
-                            onClick = { onSelectServer(server.id) },
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(12.dp),
-                            color = if (isSelected) {
-                                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
-                            } else {
-                                MaterialTheme.colorScheme.surfaceContainer
-                            },
-                            border = if (isSelected) {
-                                BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary)
-                            } else {
-                                null
-                            }
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = formatShortProtonName(server.name),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium
+                                )
+                                if (!cityRu.isNullOrBlank()) {
                                     Text(
-                                        text = formatShortProtonName(server.name),
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium
+                                        text = cityRu,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
-                                    if (!cityRu.isNullOrBlank()) {
-                                        Text(
-                                            text = cityRu,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    }
                                 }
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    Text(
-                                        text = "${server.load}%",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = loadColor
+                            }
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = "${server.load}%",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = loadColor
+                                )
+                                if (isSelected) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.CheckCircle,
+                                        contentDescription = "Выбран",
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(18.dp)
                                     )
-                                    if (isSelected) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.CheckCircle,
-                                            contentDescription = "Выбран",
-                                            tint = MaterialTheme.colorScheme.primary,
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                    }
                                 }
                             }
                         }
+                    }
+                    if (index < servers.lastIndex && !isSelected) {
+                        GlwarpInsetDivider(startIndent = 20.dp, endIndent = 20.dp)
                     }
                 }
             }
@@ -1151,95 +1102,86 @@ private fun NewWarpProfileSheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
-                .padding(horizontal = 16.dp)
+                .padding(horizontal = GlwarpTokens.ScreenPadding)
                 .padding(bottom = 20.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
+            GlwarpSheetHeader(
+                title = "Новый профиль WARP",
+                subtitle = "Выберите маскировку I1 и пресет AmneziaWG",
+                onDismiss = onDismiss
+            )
+
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    text = "Новый профиль WARP",
-                    style = MaterialTheme.typography.titleLarge
+                    text = "Вариант маскировки I1",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.primary
                 )
-                IconButton(onClick = onDismiss) {
-                    Icon(
-                        imageVector = Icons.Rounded.Close,
-                        contentDescription = "Закрыть"
-                    )
+
+                val variants = listOf(
+                    2 to "QUIC",
+                    5 to "STUN",
+                    6 to "DNS",
+                    3 to "SIP",
+                    1 to "Статика",
+                    4 to "Комби"
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    variants.forEach { (variant, label) ->
+                        FilterChip(
+                            selected = selectedVariant == variant,
+                            onClick = { onVariantSelected(variant) },
+                            label = { Text(label) }
+                        )
+                    }
                 }
             }
 
-            Text(
-                text = "Вариант маскировки I1",
-                style = MaterialTheme.typography.titleSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "Пресет маскировки AmneziaWG",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.primary
+                )
 
-            val variants = listOf(
-                2 to "QUIC",
-                5 to "STUN",
-                6 to "DNS",
-                3 to "SIP",
-                1 to "Статика",
-                4 to "Комби"
-            )
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                variants.forEach { (variant, label) ->
-                    FilterChip(
-                        selected = selectedVariant == variant,
-                        onClick = { onVariantSelected(variant) },
-                        label = { Text(label) }
-                    )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Awg3Mode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = selectedPreset == mode,
+                            onClick = { selectedPreset = mode },
+                            label = { Text(mode.label) }
+                        )
+                    }
                 }
+
+                Text(
+                    text = when (selectedPreset) {
+                        Awg3Mode.AUTO -> "Оптимальные параметры AWG 3.1 с автоматическим фолбэком при сбое."
+                        Awg3Mode.STANDARD -> "Сбалансированный AWG 3.1 для повседневной работы."
+                        Awg3Mode.ENHANCED -> "Максимальная маскировка таймингов и размеров пакетов."
+                        Awg3Mode.OFF -> "Классический AWG 2.0 для максимальной совместимости."
+                        Awg3Mode.CUSTOM -> "Используются ваши ручные параметры из Настройки → Обход DPI."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
 
-            Text(
-                text = "Пресет маскировки AmneziaWG",
-                style = MaterialTheme.typography.titleSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Awg3Mode.entries.forEach { mode ->
-                    FilterChip(
-                        selected = selectedPreset == mode,
-                        onClick = { selectedPreset = mode },
-                        label = { Text(mode.label) }
-                    )
-                }
-            }
-
-            Text(
-                text = when (selectedPreset) {
-                    Awg3Mode.AUTO -> "Оптимальные параметры AWG 3.1 с автоматическим фолбэком при сбое."
-                    Awg3Mode.STANDARD -> "Сбалансированный AWG 3.1 для повседневной работы."
-                    Awg3Mode.ENHANCED -> "Максимальная маскировка таймингов и размеров пакетов."
-                    Awg3Mode.OFF -> "Классический AWG 2.0 для максимальной совместимости."
-                    Awg3Mode.CUSTOM -> "Используются ваши ручные параметры из Настройки → Обход DPI."
-                },
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(14.dp),
-                color = MaterialTheme.colorScheme.surfaceContainer
+            GlwarpGroupedCard(
+                containerColor = MaterialTheme.colorScheme.surfaceContainer,
+                onClick = { autoPickAndVerify = !autoPickAndVerify }
             ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable { autoPickAndVerify = !autoPickAndVerify }
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
@@ -1295,6 +1237,8 @@ private fun RenameProfileDialog(
     }
     AlertDialog(
         onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        shape = RoundedCornerShape(GlwarpTokens.CardRadius),
         title = { Text("Переименовать профиль") },
         text = {
             OutlinedTextField(
@@ -1303,6 +1247,7 @@ private fun RenameProfileDialog(
                 label = { Text("Название профиля") },
                 placeholder = { Text(defaultTitle) },
                 singleLine = true,
+                shape = RoundedCornerShape(GlwarpTokens.InnerRadius),
                 modifier = Modifier.fillMaxWidth()
             )
         },
@@ -1406,25 +1351,19 @@ private fun SelfHostedLocationsTab(
         }
 
         item(key = "self_hosted_list_header") {
-            Text(
-                text = "Свои серверы VPS (${selfHostedConfigs.size})",
-                style = MaterialTheme.typography.titleSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            GlwarpSectionHeader(
+                title = "Свои серверы VPS (${selfHostedConfigs.size})",
                 modifier = Modifier.padding(top = 4.dp)
             )
         }
 
         if (selfHostedConfigs.isEmpty()) {
             item(key = "self_hosted_empty") {
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(16.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainerLow
-                ) {
+                GlwarpGroupedCard {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(16.dp),
+                            .padding(20.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {

@@ -19,6 +19,7 @@ import com.glwarp.app.core.DiagnosticsEngine
 import com.glwarp.app.core.NetworkBucketResolver
 import com.glwarp.app.core.ProtocolMaskGenerator
 import com.glwarp.app.core.QuicMaskGenerator
+import com.glwarp.app.core.VlessSingBoxConfigBuilder
 import com.glwarp.app.data.EndpointStatsRepository
 import com.glwarp.app.data.RoscomGeoIpRepository
 import com.glwarp.app.data.SettingsRepository
@@ -27,6 +28,8 @@ import com.glwarp.app.model.GeneratedConfig
 import com.glwarp.app.model.GeoIpBypassMode
 import com.glwarp.app.model.NetworkBucket
 import com.glwarp.app.model.TunnelVerificationState
+import com.glwarp.app.model.VlessCascadeMode
+import com.glwarp.app.model.VlessNode
 import com.glwarp.app.model.VpnConnectionState
 import com.glwarp.app.model.VpnProvider
 import com.glwarp.app.model.VpnStatus
@@ -53,6 +56,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.net.Inet4Address
+import java.net.InetAddress
 import org.amnezia.awg.backend.BackendException
 import org.amnezia.awg.backend.GoBackend
 import org.amnezia.awg.backend.Tunnel
@@ -75,6 +80,7 @@ class GlwarpVpnManager private constructor(private val appContext: Context) {
     private val mutex = Mutex()
     private val endpointStatsRepo = EndpointStatsRepository.getInstance(appContext)
     private val geoIpRepo = RoscomGeoIpRepository.getInstance(appContext)
+    private val glBoxClient = GlBoxClient(appContext)
 
     private fun applyGeoIpExcludedRoutes() {
         val mode = SettingsRepository.readGeoIpBypassMode(appContext)
@@ -264,6 +270,7 @@ class GlwarpVpnManager private constructor(private val appContext: Context) {
         ignoringExpectedDown = true
         try {
             runCatching { goBackend.setState(tunnel, Tunnel.State.DOWN, null) }
+            glBoxClient.stopVpnIfConnected()
         } finally {
             ignoringExpectedDown = false
         }
@@ -691,6 +698,267 @@ class GlwarpVpnManager private constructor(private val appContext: Context) {
     fun disconnectAsync() {
         scope.launch {
             disconnect()
+        }
+    }
+
+    private fun resolveHostIpv4(host: String): String? {
+        if (host.isBlank() || host.contains(':')) return null
+        val parts = host.split('.')
+        if (parts.size == 4 && parts.all { it.toIntOrNull() in 0..255 }) return host
+        return runCatching {
+            val addrs = InetAddress.getAllByName(host)
+            addrs.firstOrNull { it is Inet4Address }?.hostAddress
+                ?: addrs.firstOrNull()?.hostAddress
+        }.getOrNull()
+    }
+
+    suspend fun testVlessLatency(
+        node: VlessNode,
+        cascadeMode: VlessCascadeMode,
+        warpConfigContent: String?,
+        timeoutMs: Int = 5500
+    ): Int = withContext(Dispatchers.IO) {
+        val boxService = glBoxClient.getService() ?: return@withContext -1
+        val resolvedIp = if (cascadeMode == VlessCascadeMode.DIRECT) resolveHostIpv4(node.host) else null
+        val configJson = runCatching {
+            VlessSingBoxConfigBuilder.buildVpnConfig(
+                node = node,
+                cascadeMode = cascadeMode,
+                warpConfigContent = warpConfigContent,
+                forUrlTest = true,
+                resolvedHostIp = resolvedIp
+            )
+        }.getOrNull() ?: return@withContext -1
+
+        runCatching {
+            boxService.urlTest(
+                configJson,
+                VlessSingBoxConfigBuilder.TAG_VLESS_OUT,
+                "http://cp.cloudflare.com/generate_204",
+                timeoutMs
+            )
+        }.getOrDefault(-1)
+    }
+
+    suspend fun connectVless(
+        node: VlessNode,
+        cascadeMode: VlessCascadeMode,
+        warpConfigContent: String?,
+        appSplitMode: AppSplitMode = AppSplitMode.ALL,
+        splitAppPackages: Set<String> = emptySet()
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            resetAutoRecoveryBackoff()
+            stopStatsPolling()
+            stopNetworkMonitoring()
+            activeSession = null
+            val myGeneration = ++sessionGeneration
+
+            val validPackages = if (appSplitMode == AppSplitMode.ALL || splitAppPackages.isEmpty()) {
+                emptySet()
+            } else {
+                val pm = appContext.packageManager
+                splitAppPackages.filterTo(mutableSetOf()) { pkg ->
+                    pkg != appContext.packageName && isPackageInstalled(pm, pkg)
+                }
+            }
+            if (appSplitMode == AppSplitMode.INCLUDE && validPackages.isEmpty()) {
+                val reason = if (splitAppPackages.isEmpty()) {
+                    "В режиме «Только выбранные» нужно выбрать хотя бы одно приложение"
+                } else {
+                    "Выбранные приложения не установлены на устройстве"
+                }
+                return@withLock Result.failure(IllegalStateException(reason))
+            }
+
+            val cascadeLabel = cascadeMode.shortLabel
+            val displayLabel = if (cascadeMode == VlessCascadeMode.VIA_WARP) {
+                "WARP → ${node.name}"
+            } else {
+                node.name
+            }
+
+            _vpnStatus.value = VpnStatus(
+                state = VpnConnectionState.CONNECTING,
+                endpoint = node.endpointLabel,
+                activeVlessNodeId = node.id,
+                activeVlessTitle = displayLabel,
+                activeVlessCascadeLabel = cascadeLabel
+            )
+            _vpnTrafficStats.value = VpnTrafficStats(sessionId = myGeneration)
+
+            try {
+                tearDownTunnelUnlocked()
+
+                val resolvedIp = if (cascadeMode == VlessCascadeMode.DIRECT) resolveHostIpv4(node.host) else null
+                val cacheDbPath = java.io.File(appContext.cacheDir, "glbox_cache.db").absolutePath
+                val configJson = VlessSingBoxConfigBuilder.buildVpnConfig(
+                    node = node,
+                    cascadeMode = cascadeMode,
+                    warpConfigContent = warpConfigContent,
+                    forUrlTest = false,
+                    resolvedHostIp = resolvedIp,
+                    cacheFilePath = cacheDbPath
+                )
+
+                val geoMode = SettingsRepository.readGeoIpBypassMode(appContext)
+                val excludedRoutes = if (geoMode != GeoIpBypassMode.OFF && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    geoIpRepo.loadCachedExcludedRoutes(geoMode).map { it.toString() }
+                } else {
+                    emptyList()
+                }
+
+                startTunnelService(
+                    title = "GLWARP • $displayLabel",
+                    subtitle = "Подключение ($cascadeLabel)..."
+                )
+
+                val boxService = glBoxClient.getService()
+                    ?: throw IllegalStateException("Не удалось подключиться к VLESS-сервису (:glbox)")
+
+                val boxCallback = object : IGlBoxCallback.Stub() {
+                    override fun onLog(level: Int, message: String?) {
+                        val trimmed = message?.trim().orEmpty()
+                        if (trimmed.isEmpty()) return
+                        if (level <= 2) {
+                            logStore.error("VLESS", trimmed)
+                        } else if (level == 3) {
+                            logStore.warning("VLESS", trimmed)
+                        }
+                    }
+
+                    override fun onRevoked() {
+                        scope.launch {
+                            disconnect(persistConnectionState = false)
+                        }
+                    }
+                }
+
+                val startErr = boxService.startVpn(
+                    configJson,
+                    1280,
+                    appSplitMode.id,
+                    validPackages.toTypedArray(),
+                    excludedRoutes.toTypedArray(),
+                    boxCallback
+                )
+                if (startErr != null) {
+                    throw IllegalStateException(startErr)
+                }
+
+                val connectedAt = System.currentTimeMillis()
+                _vpnStatus.value = VpnStatus(
+                    state = VpnConnectionState.CONNECTED,
+                    endpoint = node.endpointLabel,
+                    connectedSinceMillis = connectedAt,
+                    verificationState = TunnelVerificationState.CHECKING,
+                    activeVlessNodeId = node.id,
+                    activeVlessTitle = displayLabel,
+                    activeVlessCascadeLabel = cascadeLabel
+                )
+
+                GlwarpTunnelService.updateNotificationIfRunning(
+                    context = appContext,
+                    title = "GLWARP • $displayLabel",
+                    subtitle = "$cascadeLabel · ${node.endpointLabel}"
+                )
+
+                logStore.info(
+                    title = "Старт $cascadeLabel · ${node.name}",
+                    detail = "${node.endpointLabel} · ${node.transportSummary}"
+                )
+
+                startVlessStatsAndVerification(
+                    generation = myGeneration,
+                    displayLabel = displayLabel,
+                    cascadeLabel = cascadeLabel,
+                    endpoint = node.endpointLabel
+                )
+                Result.success(Unit)
+            } catch (e: CancellationException) {
+                val nextGen = ++sessionGeneration
+                stopStatsPolling()
+                tearDownTunnelUnlocked()
+                stopTunnelService()
+                _vpnTrafficStats.value = VpnTrafficStats(sessionId = nextGen)
+                _vpnStatus.value = VpnStatus(state = VpnConnectionState.DISCONNECTED)
+                throw e
+            } catch (e: Exception) {
+                val nextGen = ++sessionGeneration
+                stopStatsPolling()
+                tearDownTunnelUnlocked()
+                stopTunnelService()
+                _vpnTrafficStats.value = VpnTrafficStats(sessionId = nextGen)
+                val msg = e.localizedMessage?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
+                logStore.error("Ошибка VLESS", "${node.endpointLabel}: $msg")
+                _vpnStatus.value = VpnStatus(
+                    state = VpnConnectionState.ERROR,
+                    endpoint = node.endpointLabel,
+                    errorMessage = msg,
+                    activeVlessNodeId = node.id,
+                    activeVlessTitle = displayLabel,
+                    activeVlessCascadeLabel = cascadeLabel
+                )
+                Result.failure(e)
+            }
+        }
+    }
+
+    private suspend fun startVlessStatsAndVerification(
+        generation: Long,
+        displayLabel: String,
+        cascadeLabel: String,
+        endpoint: String
+    ) {
+        stopStatsPolling()
+        statsJob = scope.launch {
+            while (isActive && sessionGeneration == generation) {
+                val stats = glBoxClient.getStatsIfConnected()
+                if (stats != null && stats.size >= 2) {
+                    _vpnTrafficStats.update { prev ->
+                        prev.copy(
+                            rxBytes = stats[0].coerceAtLeast(0L),
+                            txBytes = stats[1].coerceAtLeast(0L),
+                            sessionId = generation
+                        )
+                    }
+                }
+                delay(1_000L)
+            }
+        }
+
+        verificationJob?.cancel()
+        verificationJob = scope.launch {
+            delay(1_500L)
+            if (!isActive || sessionGeneration != generation) return@launch
+            val probe = runCatching {
+                DiagnosticsEngine(appContext).verifyTunnelTrafficDetailed(requireTelegram = false)
+            }.getOrNull()
+            if (!isActive || sessionGeneration != generation) return@launch
+            if (probe != null && probe.httpsOk) {
+                _vpnStatus.update { cur ->
+                    if (cur.state == VpnConnectionState.CONNECTED && cur.activeVlessNodeId != null) {
+                        cur.copy(
+                            verificationState = TunnelVerificationState.VERIFIED,
+                            exitCountryCode = probe.exitCountryCode,
+                            exitColo = probe.exitColo
+                        )
+                    } else cur
+                }
+                _vpnTrafficStats.update { prev ->
+                    prev.copy(
+                        verificationState = TunnelVerificationState.VERIFIED,
+                        verifiedLatencyMs = probe.latencyMs
+                    )
+                }
+                val locTag = probe.exitCountryCode?.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
+                val latTag = probe.latencyMs?.let { " · ${it} мс" }.orEmpty()
+                GlwarpTunnelService.updateNotificationIfRunning(
+                    context = appContext,
+                    title = "GLWARP • $displayLabel",
+                    subtitle = "$cascadeLabel$locTag$latTag"
+                )
+            }
         }
     }
 

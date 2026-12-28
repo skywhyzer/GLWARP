@@ -9,74 +9,131 @@ import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.ReadOnlyComposable
+import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.core.view.WindowCompat
 import com.glwarp.app.model.AppThemeMode
 
+@Immutable
+data class GlwarpSemanticColors(
+    val connected: Color,
+    val onConnected: Color,
+    val connectedContainer: Color,
+    val warning: Color,
+    val onWarning: Color,
+    val warningContainer: Color,
+    val danger: Color,
+    val dangerContainer: Color,
+    val teal: Color,
+    val tealContainer: Color,
+    val divider: Color
+)
+
+private val LightGlwarpColors = GlwarpSemanticColors(
+    connected = GlConnectedLight,
+    onConnected = GlOnConnectedLight,
+    connectedContainer = GlConnectedContainerLight,
+    warning = GlWarningLight,
+    onWarning = GlOnWarningLight,
+    warningContainer = GlWarningContainerLight,
+    danger = GlDangerLight,
+    dangerContainer = GlDangerContainerLight,
+    teal = GlTealLight,
+    tealContainer = GlTealContainerLight,
+    divider = GlOutlineVariantLight.copy(alpha = 0.55f)
+)
+
+private val DarkGlwarpColors = GlwarpSemanticColors(
+    connected = GlConnectedDark,
+    onConnected = GlOnConnectedDark,
+    connectedContainer = GlConnectedContainerDark,
+    warning = GlWarningDark,
+    onWarning = GlOnWarningDark,
+    warningContainer = GlWarningContainerDark,
+    danger = GlDangerDark,
+    dangerContainer = GlDangerContainerDark,
+    teal = GlTealDark,
+    tealContainer = GlTealContainerDark,
+    divider = GlOutlineVariantDark.copy(alpha = 0.55f)
+)
+
+val LocalGlwarpColors = staticCompositionLocalOf { LightGlwarpColors }
+
+object GlwarpTheme {
+    val colors: GlwarpSemanticColors
+        @Composable
+        @ReadOnlyComposable
+        get() = LocalGlwarpColors.current
+}
+
 private val LightColorScheme = lightColorScheme(
-    primary = WarpOrangeLight,
-    onPrimary = WarpOnOrangeLight,
-    primaryContainer = WarpOrangeContainerLight,
-    onPrimaryContainer = WarpOnOrangeContainerLight,
-    secondary = WarpSecondaryLight,
-    onSecondary = WarpOnSecondaryLight,
-    secondaryContainer = WarpSecondaryContainerLight,
-    onSecondaryContainer = WarpOnSecondaryContainerLight,
-    tertiary = WarpTertiaryLight,
-    onTertiary = WarpOnTertiaryLight,
-    tertiaryContainer = WarpTertiaryContainerLight,
-    onTertiaryContainer = WarpOnTertiaryContainerLight,
-    error = WarpErrorLight,
-    onError = WarpOnErrorLight,
-    errorContainer = WarpErrorContainerLight,
-    onErrorContainer = WarpOnErrorContainerLight,
-    background = WarpBackgroundLight,
-    onBackground = WarpOnBackgroundLight,
-    surface = WarpSurfaceLight,
-    onSurface = WarpOnSurfaceLight,
-    surfaceVariant = WarpSurfaceVariantLight,
-    onSurfaceVariant = WarpOnSurfaceVariantLight,
-    outline = WarpOutlineLight,
-    outlineVariant = WarpOutlineVariantLight,
-    surfaceContainerLowest = WarpSurfaceContainerLowestLight,
-    surfaceContainerLow = WarpSurfaceContainerLowLight,
-    surfaceContainer = WarpSurfaceContainerLight,
-    surfaceContainerHigh = WarpSurfaceContainerHighLight,
-    surfaceContainerHighest = WarpSurfaceContainerHighestLight
+    primary = GlPrimaryLight,
+    onPrimary = GlOnPrimaryLight,
+    primaryContainer = GlPrimaryContainerLight,
+    onPrimaryContainer = GlOnPrimaryContainerLight,
+    secondary = GlSecondaryLight,
+    onSecondary = GlOnSecondaryLight,
+    secondaryContainer = GlSecondaryContainerLight,
+    onSecondaryContainer = GlOnSecondaryContainerLight,
+    tertiary = GlTertiaryLight,
+    onTertiary = GlOnTertiaryLight,
+    tertiaryContainer = GlTertiaryContainerLight,
+    onTertiaryContainer = GlOnTertiaryContainerLight,
+    error = GlErrorLight,
+    onError = GlOnErrorLight,
+    errorContainer = GlErrorContainerLight,
+    onErrorContainer = GlOnErrorContainerLight,
+    background = GlBackgroundLight,
+    onBackground = GlOnBackgroundLight,
+    surface = GlSurfaceLight,
+    onSurface = GlOnSurfaceLight,
+    surfaceVariant = GlSurfaceVariantLight,
+    onSurfaceVariant = GlOnSurfaceVariantLight,
+    outline = GlOutlineLight,
+    outlineVariant = GlOutlineVariantLight,
+    surfaceContainerLowest = GlSurfaceContainerLowestLight,
+    surfaceContainerLow = GlSurfaceContainerLowLight,
+    surfaceContainer = GlSurfaceContainerLight,
+    surfaceContainerHigh = GlSurfaceContainerHighLight,
+    surfaceContainerHighest = GlSurfaceContainerHighestLight
 )
 
 private val DarkColorScheme = darkColorScheme(
-    primary = WarpOrangeDark,
-    onPrimary = WarpOnOrangeDark,
-    primaryContainer = WarpOrangeContainerDark,
-    onPrimaryContainer = WarpOnOrangeContainerDark,
-    secondary = WarpSecondaryDark,
-    onSecondary = WarpOnSecondaryDark,
-    secondaryContainer = WarpSecondaryContainerDark,
-    onSecondaryContainer = WarpOnSecondaryContainerDark,
-    tertiary = WarpTertiaryDark,
-    onTertiary = WarpOnTertiaryDark,
-    tertiaryContainer = WarpTertiaryContainerDark,
-    onTertiaryContainer = WarpOnTertiaryContainerDark,
-    error = WarpErrorDark,
-    onError = WarpOnErrorDark,
-    errorContainer = WarpErrorContainerDark,
-    onErrorContainer = WarpOnErrorContainerDark,
-    background = WarpBackgroundDark,
-    onBackground = WarpOnBackgroundDark,
-    surface = WarpSurfaceDark,
-    onSurface = WarpOnSurfaceDark,
-    surfaceVariant = WarpSurfaceVariantDark,
-    onSurfaceVariant = WarpOnSurfaceVariantDark,
-    outline = WarpOutlineDark,
-    outlineVariant = WarpOutlineVariantDark,
-    surfaceContainerLowest = WarpSurfaceContainerLowestDark,
-    surfaceContainerLow = WarpSurfaceContainerLowDark,
-    surfaceContainer = WarpSurfaceContainerDark,
-    surfaceContainerHigh = WarpSurfaceContainerHighDark,
-    surfaceContainerHighest = WarpSurfaceContainerHighestDark
+    primary = GlPrimaryDark,
+    onPrimary = GlOnPrimaryDark,
+    primaryContainer = GlPrimaryContainerDark,
+    onPrimaryContainer = GlOnPrimaryContainerDark,
+    secondary = GlSecondaryDark,
+    onSecondary = GlOnSecondaryDark,
+    secondaryContainer = GlSecondaryContainerDark,
+    onSecondaryContainer = GlOnSecondaryContainerDark,
+    tertiary = GlTertiaryDark,
+    onTertiary = GlOnTertiaryDark,
+    tertiaryContainer = GlTertiaryContainerDark,
+    onTertiaryContainer = GlOnTertiaryContainerDark,
+    error = GlErrorDark,
+    onError = GlOnErrorDark,
+    errorContainer = GlErrorContainerDark,
+    onErrorContainer = GlOnErrorContainerDark,
+    background = GlBackgroundDark,
+    onBackground = GlOnBackgroundDark,
+    surface = GlSurfaceDark,
+    onSurface = GlOnSurfaceDark,
+    surfaceVariant = GlSurfaceVariantDark,
+    onSurfaceVariant = GlOnSurfaceVariantDark,
+    outline = GlOutlineDark,
+    outlineVariant = GlOutlineVariantDark,
+    surfaceContainerLowest = GlSurfaceContainerLowestDark,
+    surfaceContainerLow = GlSurfaceContainerLowDark,
+    surfaceContainer = GlSurfaceContainerDark,
+    surfaceContainerHigh = GlSurfaceContainerHighDark,
+    surfaceContainerHighest = GlSurfaceContainerHighestDark
 )
 
 @Composable
@@ -100,6 +157,10 @@ fun GlwarpTheme(
         else -> LightColorScheme
     }
 
+    val semanticColors = (if (darkTheme) DarkGlwarpColors else LightGlwarpColors).copy(
+        divider = colorScheme.outlineVariant.copy(alpha = 0.55f)
+    )
+
     val view = LocalView.current
     if (!view.isInEditMode) {
         LaunchedEffect(darkTheme) {
@@ -112,10 +173,12 @@ fun GlwarpTheme(
         }
     }
 
-    MaterialTheme(
-        colorScheme = colorScheme,
-        typography = GlwarpTypography,
-        shapes = GlwarpShapes,
-        content = content
-    )
+    CompositionLocalProvider(LocalGlwarpColors provides semanticColors) {
+        MaterialTheme(
+            colorScheme = colorScheme,
+            typography = GlwarpTypography,
+            shapes = GlwarpShapes,
+            content = content
+        )
+    }
 }

@@ -15,14 +15,12 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
@@ -40,8 +38,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.glwarp.app.ui.theme.GlwarpTheme
+import com.glwarp.app.ui.theme.GlwarpTokens
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -69,53 +68,26 @@ fun ImportConfigSheet(
                 .navigationBarsPadding()
                 .imePadding()
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp)
-                .padding(bottom = 16.dp),
+                .padding(horizontal = GlwarpTokens.ScreenPadding)
+                .padding(bottom = 20.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Text(
-                    text = "Загрузить свой конфиг",
-                    style = MaterialTheme.typography.titleLarge,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
+            GlwarpSheetHeader(
+                title = "Загрузить свой конфиг",
+                subtitle = "Файл .conf, текст конфигурации или ссылка wg://",
+                onDismiss = onDismiss
+            )
 
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    HelpIconButton(
-                        onClick = { showImportHelp = true },
-                        contentDescription = "Справка по загрузке конфига"
-                    )
-                    IconButton(onClick = onDismiss) {
-                        Icon(
-                            imageVector = Icons.Rounded.Close,
-                            contentDescription = "Закрыть"
-                        )
-                    }
-                }
-            }
-
-            Button(
-                onClick = onPickFile,
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(14.dp),
-                contentPadding = PaddingValues(vertical = 13.dp)
+            GlwarpGroupedCard(
+                containerColor = MaterialTheme.colorScheme.surfaceContainer
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.UploadFile,
-                    contentDescription = null,
-                    modifier = Modifier.size(20.dp)
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(
-                    text = "Выбрать файл .conf",
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold
+                GlwarpListRow(
+                    title = "Выбрать файл .conf",
+                    subtitle = "Открыть из памяти устройства",
+                    icon = Icons.Rounded.UploadFile,
+                    iconTint = MaterialTheme.colorScheme.primary,
+                    showChevron = true,
+                    onClick = onPickFile
                 )
             }
 
@@ -128,16 +100,18 @@ fun ImportConfigSheet(
             ) {
                 HorizontalDivider(
                     modifier = Modifier.weight(1f),
-                    color = MaterialTheme.colorScheme.outlineVariant
+                    thickness = 0.6.dp,
+                    color = GlwarpTheme.colors.divider
                 )
                 Text(
-                    text = "или вставьте текст / wg:// вручную",
+                    text = "или вставьте вручную",
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 HorizontalDivider(
                     modifier = Modifier.weight(1f),
-                    color = MaterialTheme.colorScheme.outlineVariant
+                    thickness = 0.6.dp,
+                    color = GlwarpTheme.colors.divider
                 )
             }
 
@@ -150,7 +124,7 @@ fun ImportConfigSheet(
                 label = { Text("Название (необязательно)") },
                 placeholder = { Text("my-warp.conf") },
                 singleLine = true,
-                shape = RoundedCornerShape(14.dp),
+                shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
                 modifier = Modifier.fillMaxWidth()
             )
 
@@ -165,23 +139,29 @@ fun ImportConfigSheet(
                         style = MaterialTheme.typography.labelLarge,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    TextButton(
-                        onClick = {
-                            val clipText = clipboardManager.getText()?.text
-                            if (!clipText.isNullOrBlank()) {
-                                rawText = clipText
-                                errorMessage = null
-                            }
-                        },
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.ContentPaste,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        HelpIconButton(
+                            onClick = { showImportHelp = true },
+                            contentDescription = "Справка по загрузке конфига"
                         )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Вставить из буфера")
+                        TextButton(
+                            onClick = {
+                                val clipText = clipboardManager.getText()?.text
+                                if (!clipText.isNullOrBlank()) {
+                                    rawText = clipText
+                                    errorMessage = null
+                                }
+                            },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ContentPaste,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Вставить")
+                        }
                     }
                 }
 
@@ -200,7 +180,7 @@ fun ImportConfigSheet(
                     minLines = 4,
                     maxLines = 7,
                     textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                    shape = RoundedCornerShape(14.dp),
+                    shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
                     modifier = Modifier.fillMaxWidth()
                 )
             }
@@ -208,13 +188,13 @@ fun ImportConfigSheet(
             errorMessage?.let { error ->
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp),
-                    color = MaterialTheme.colorScheme.errorContainer
+                    shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
+                    color = GlwarpTheme.colors.dangerContainer
                 ) {
                     Text(
                         text = error,
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onErrorContainer,
+                        color = GlwarpTheme.colors.danger,
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
                     )
                 }
@@ -231,7 +211,7 @@ fun ImportConfigSheet(
                 },
                 enabled = rawText.isNotBlank(),
                 modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(14.dp),
+                shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
                 contentPadding = PaddingValues(vertical = 13.dp)
             ) {
                 Text(

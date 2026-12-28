@@ -3,7 +3,6 @@ package com.glwarp.app.ui.components
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.Base64
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -64,14 +63,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -86,6 +83,7 @@ import com.glwarp.app.model.ServerPeerInfo
 import com.glwarp.app.model.VpsAuthMethod
 import com.glwarp.app.model.formatCompactServerMetrics
 import com.glwarp.app.model.staleAgeMinutes
+import com.glwarp.app.ui.theme.GlwarpTheme
 import com.glwarp.app.ui.theme.GlwarpTokens
 
 internal data class ServerChoiceOption(
@@ -128,20 +126,16 @@ fun CompactSelfHostedSummaryRow(
     onAiProxyClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
-    val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
-    val activeGreen = if (isDark) Color(0xFF5CE08E) else Color(0xFF1E7E45)
-    val warningAmber = if (isDark) Color(0xFFFFB74D) else Color(0xFFEF6C00)
-    val tealAccent = if (isDark) Color(0xFF5EEAD4) else Color(0xFF0F766E)
-
+    val colors = GlwarpTheme.colors
     val status = state.status
     val isAwgActive = status?.server?.awgStatus.equals("active", ignoreCase = true)
     val aiProxy = status?.aiProxy
 
     val dotColor = when {
         !state.isConfigured -> MaterialTheme.colorScheme.outline
-        state.errorMessage != null || state.isLoading -> warningAmber
-        status != null && isAwgActive -> activeGreen
-        status != null -> MaterialTheme.colorScheme.error
+        state.errorMessage != null || state.isLoading -> colors.warning
+        status != null && isAwgActive -> colors.connected
+        status != null -> colors.danger
         else -> MaterialTheme.colorScheme.outline
     }
 
@@ -159,26 +153,35 @@ fun CompactSelfHostedSummaryRow(
         else -> "Статистика недоступна"
     }
 
-    Surface(
-        onClick = onClick,
-        modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(GlwarpTokens.InnerRadius),
-        color = MaterialTheme.colorScheme.surfaceContainerLowest,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+    GlwarpGroupedCard(
+        modifier = modifier,
+        onClick = onClick
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 12.dp),
+                .padding(
+                    horizontal = GlwarpTokens.ListRowHorizontalPadding,
+                    vertical = GlwarpTokens.ListRowVerticalPadding
+                ),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Box(
                 modifier = Modifier
-                    .size(10.dp)
+                    .size(28.dp)
                     .clip(CircleShape)
-                    .background(dotColor)
-            )
+                    .background(dotColor.copy(alpha = 0.14f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(10.dp)
+                        .clip(CircleShape)
+                        .background(dotColor)
+                )
+            }
+
             Column(
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(3.dp)
@@ -201,8 +204,7 @@ fun CompactSelfHostedSummaryRow(
                         val badgeCountry = aiProxy.exitCountry.ifBlank { aiProxy.country }.uppercase()
                         Surface(
                             shape = RoundedCornerShape(8.dp),
-                            color = tealAccent.copy(alpha = 0.14f),
-                            border = BorderStroke(0.5.dp, tealAccent.copy(alpha = 0.4f)),
+                            color = colors.tealContainer,
                             modifier = if (onAiProxyClick != null) {
                                 Modifier
                                     .clip(RoundedCornerShape(8.dp))
@@ -212,20 +214,21 @@ fun CompactSelfHostedSummaryRow(
                             }
                         ) {
                             Row(
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(3.dp)
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.AutoAwesome,
                                     contentDescription = null,
-                                    tint = tealAccent,
+                                    tint = colors.teal,
                                     modifier = Modifier.size(11.dp)
                                 )
                                 Text(
                                     text = "AI · $badgeCountry",
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = tealAccent,
+                                    fontWeight = FontWeight.Medium,
+                                    color = colors.teal,
                                     maxLines = 1
                                 )
                             }
@@ -233,14 +236,15 @@ fun CompactSelfHostedSummaryRow(
                     } else if (status?.hasApiUpdate == true) {
                         Surface(
                             shape = RoundedCornerShape(8.dp),
-                            color = warningAmber.copy(alpha = 0.14f)
+                            color = colors.warningContainer
                         ) {
                             Text(
                                 text = "API v$LATEST_SERVER_API_VERSION",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = warningAmber,
+                                fontWeight = FontWeight.Medium,
+                                color = colors.warning,
                                 maxLines = 1,
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
                             )
                         }
                     }
@@ -248,20 +252,25 @@ fun CompactSelfHostedSummaryRow(
                 Text(
                     text = subtitleText,
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
+                    color = if (status == null && state.errorMessage != null) {
+                        colors.danger
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
                 if (status != null && state.errorMessage != null) {
                     Text(
-                        text = "Данные устарели ${staleAgeMinutes(status.fetchedAtMillis)} мин.",
+                        text = "${state.errorMessage} (${staleAgeMinutes(status.fetchedAtMillis)} мин. назад)",
                         style = MaterialTheme.typography.labelSmall,
-                        color = warningAmber,
-                        maxLines = 1,
+                        color = colors.warning,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
             }
+
             if (state.isLoading && status == null) {
                 CircularProgressIndicator(
                     modifier = Modifier.size(18.dp),
@@ -271,7 +280,7 @@ fun CompactSelfHostedSummaryRow(
                 Icon(
                     imageVector = Icons.Rounded.ChevronRight,
                     contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
                     modifier = Modifier.size(20.dp)
                 )
             }
@@ -296,6 +305,7 @@ fun ApiCredentialsForm(
     var validationError by remember { mutableStateOf<String?>(null) }
 
     val existingHost = remember(state.apiBaseUrl) { extractHostFromApiUrl(state.apiBaseUrl) }
+    val fieldShape = RoundedCornerShape(GlwarpTokens.InnerRadius)
 
     Column(
         modifier = Modifier.fillMaxWidth(),
@@ -304,6 +314,7 @@ fun ApiCredentialsForm(
         Text(
             text = title,
             style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.SemiBold,
             color = MaterialTheme.colorScheme.onSurface
         )
         Text(
@@ -321,6 +332,7 @@ fun ApiCredentialsForm(
             label = { Text("Адрес API") },
             placeholder = { Text("https://203.0.113.10/api/glwarp") },
             singleLine = true,
+            shape = fieldShape,
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
             modifier = Modifier.fillMaxWidth()
         )
@@ -343,6 +355,7 @@ fun ApiCredentialsForm(
                 )
             },
             singleLine = true,
+            shape = fieldShape,
             visualTransformation = if (tokenVisible) {
                 VisualTransformation.None
             } else {
@@ -366,6 +379,7 @@ fun ApiCredentialsForm(
             label = { Text("SHA-256 отпечаток TLS (необязательно)") },
             placeholder = { Text("AA:BB:CC:… или hex") },
             singleLine = true,
+            shape = fieldShape,
             modifier = Modifier.fillMaxWidth()
         )
 
@@ -373,7 +387,7 @@ fun ApiCredentialsForm(
             Text(
                 text = validationError.orEmpty(),
                 style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.error
+                color = GlwarpTheme.colors.danger
             )
         }
 
@@ -441,17 +455,14 @@ fun CreatedClientResultCard(
         decodeBase64Png(result.qrPngBase64)
     }
 
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(GlwarpTokens.CardRadius),
-        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f))
+    GlwarpGroupedCard(
+        containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f)
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(GlwarpTokens.CardPadding),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
@@ -476,16 +487,15 @@ fun CreatedClientResultCard(
                     contentAlignment = Alignment.Center
                 ) {
                     Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = Color.White,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                        shape = RoundedCornerShape(GlwarpTokens.InnerRadius),
+                        color = Color.White
                     ) {
                         Image(
                             bitmap = qrBitmap.asImageBitmap(),
                             contentDescription = "QR-код конфигурации ${result.name}",
                             contentScale = ContentScale.Fit,
                             modifier = Modifier
-                                .padding(16.dp)
+                                .padding(14.dp)
                                 .size(180.dp)
                         )
                     }
@@ -496,9 +506,8 @@ fun CreatedClientResultCard(
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(min = 96.dp, max = 200.dp),
-                shape = RoundedCornerShape(12.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerLowest,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                shape = RoundedCornerShape(GlwarpTokens.InnerRadius),
+                color = MaterialTheme.colorScheme.surfaceContainerLowest
             ) {
                 Box(
                     modifier = Modifier
@@ -598,7 +607,7 @@ fun CreatedClientResultCard(
                     )
                 }
 
-                OutlinedButton(
+                TextButton(
                     onClick = onDone,
                     modifier = Modifier.weight(1f),
                     shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
@@ -627,6 +636,8 @@ fun MonthlyLimitDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        shape = RoundedCornerShape(GlwarpTokens.CardRadius),
         title = { Text("Месячный лимит трафика") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -639,6 +650,7 @@ fun MonthlyLimitDialog(
                     label = { Text("Лимит (ГБ)") },
                     placeholder = { Text("Например, 1000") },
                     singleLine = true,
+                    shape = RoundedCornerShape(GlwarpTokens.InnerRadius),
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -651,7 +663,7 @@ fun MonthlyLimitDialog(
                     Text(
                         text = errorText.orEmpty(),
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error
+                        color = GlwarpTheme.colors.danger
                     )
                 }
             }
@@ -701,6 +713,8 @@ fun RenamePeerDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        shape = RoundedCornerShape(GlwarpTokens.CardRadius),
         title = { Text("Переименовать устройство") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -715,13 +729,14 @@ fun RenamePeerDialog(
                     label = { Text("Имя устройства") },
                     placeholder = { Text(peer.publicKeyPrefix) },
                     singleLine = true,
+                    shape = RoundedCornerShape(GlwarpTokens.InnerRadius),
                     modifier = Modifier.fillMaxWidth()
                 )
                 if (errorText != null) {
                     Text(
                         text = errorText.orEmpty(),
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error
+                        color = GlwarpTheme.colors.danger
                     )
                 }
             }
@@ -760,9 +775,12 @@ fun CreateClientDialog(
     var sni by remember { mutableStateOf("") }
     var portInput by remember { mutableStateOf("") }
     var errorText by remember { mutableStateOf<String?>(null) }
+    val fieldShape = RoundedCornerShape(GlwarpTokens.InnerRadius)
 
     AlertDialog(
         onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        shape = RoundedCornerShape(GlwarpTokens.CardRadius),
         title = { Text("Новое устройство") },
         text = {
             Column(
@@ -783,6 +801,7 @@ fun CreateClientDialog(
                     placeholder = { Text("phone-main") },
                     supportingText = { Text("Латиница, цифры, ., _, -") },
                     singleLine = true,
+                    shape = fieldShape,
                     modifier = Modifier.fillMaxWidth()
                 )
 
@@ -828,6 +847,7 @@ fun CreateClientDialog(
                     label = { Text("SNI домен (необязательно)") },
                     placeholder = { Text("example.com") },
                     singleLine = true,
+                    shape = fieldShape,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -841,6 +861,7 @@ fun CreateClientDialog(
                     label = { Text("Порт (необязательно)") },
                     placeholder = { Text("По умолчанию") },
                     singleLine = true,
+                    shape = fieldShape,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -849,13 +870,14 @@ fun CreateClientDialog(
                     Text(
                         text = errorText.orEmpty(),
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error
+                        color = GlwarpTheme.colors.danger
                     )
                 }
             }
         },
         confirmButton = {
             Button(
+                shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
                 onClick = {
                     val trimmedName = name.trim()
                     val trimmedSni = sni.trim()
@@ -909,9 +931,12 @@ fun RotatePortDialog(
     var portInput by remember(currentPort) { mutableStateOf(currentPort?.toString().orEmpty()) }
     var rangeInput by remember(currentRange) { mutableStateOf(currentRange.orEmpty()) }
     var errorText by remember { mutableStateOf<String?>(null) }
+    val fieldShape = RoundedCornerShape(GlwarpTokens.InnerRadius)
 
     AlertDialog(
         onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        shape = RoundedCornerShape(GlwarpTokens.CardRadius),
         title = { Text("Сменить порт / диапазон") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -948,6 +973,7 @@ fun RotatePortDialog(
                             label = { Text("UDP порт") },
                             placeholder = { Text("443") },
                             singleLine = true,
+                            shape = fieldShape,
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                             modifier = Modifier.fillMaxWidth()
                         )
@@ -963,6 +989,7 @@ fun RotatePortDialog(
                             placeholder = { Text("20000-40000") },
                             supportingText = { Text("От 1024 до 65535, START < END") },
                             singleLine = true,
+                            shape = fieldShape,
                             modifier = Modifier.fillMaxWidth()
                         )
                     }
@@ -979,13 +1006,14 @@ fun RotatePortDialog(
                     Text(
                         text = errorText.orEmpty(),
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error
+                        color = GlwarpTheme.colors.danger
                     )
                 }
             }
         },
         confirmButton = {
             Button(
+                shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
                 onClick = {
                     when (mode) {
                         RotatePortMode.SINGLE -> {
@@ -1076,9 +1104,12 @@ fun ServerApiUpdateDialog(
     }
 
     val formEnabled = !updateState.isRunning
+    val fieldShape = RoundedCornerShape(GlwarpTokens.InnerRadius)
 
     AlertDialog(
         onDismissRequest = { if (!updateState.isRunning) onDismiss() },
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        shape = RoundedCornerShape(GlwarpTokens.CardRadius),
         title = { Text("Обновление API сервера") },
         text = {
             Column(
@@ -1099,6 +1130,7 @@ fun ServerApiUpdateDialog(
                     enabled = formEnabled,
                     label = { Text("IP или хост сервера") },
                     singleLine = true,
+                    shape = fieldShape,
                     modifier = Modifier.fillMaxWidth()
                 )
 
@@ -1112,6 +1144,7 @@ fun ServerApiUpdateDialog(
                         enabled = formEnabled,
                         label = { Text("Порт") },
                         singleLine = true,
+                        shape = fieldShape,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         modifier = Modifier.weight(0.4f)
                     )
@@ -1121,6 +1154,7 @@ fun ServerApiUpdateDialog(
                         enabled = formEnabled,
                         label = { Text("Логин") },
                         singleLine = true,
+                        shape = fieldShape,
                         modifier = Modifier.weight(0.6f)
                     )
                 }
@@ -1146,6 +1180,7 @@ fun ServerApiUpdateDialog(
                         enabled = formEnabled,
                         label = { Text("Пароль SSH") },
                         singleLine = true,
+                        shape = fieldShape,
                         visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                         trailingIcon = {
@@ -1166,6 +1201,7 @@ fun ServerApiUpdateDialog(
                         label = { Text("Приватный SSH-ключ") },
                         minLines = 3,
                         maxLines = 5,
+                        shape = fieldShape,
                         textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -1175,6 +1211,7 @@ fun ServerApiUpdateDialog(
                         enabled = formEnabled,
                         label = { Text("Passphrase (необязательно)") },
                         singleLine = true,
+                        shape = fieldShape,
                         visualTransformation = PasswordVisualTransformation(),
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -1184,7 +1221,7 @@ fun ServerApiUpdateDialog(
                     Text(
                         text = validationError.orEmpty(),
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error
+                        color = GlwarpTheme.colors.danger
                     )
                 }
 
@@ -1197,8 +1234,8 @@ fun ServerApiUpdateDialog(
                             text = updateState.statusText,
                             style = MaterialTheme.typography.labelMedium,
                             color = when (updateState.phase) {
-                                ServerApiUpdatePhase.ERROR -> MaterialTheme.colorScheme.error
-                                ServerApiUpdatePhase.SUCCESS -> MaterialTheme.colorScheme.primary
+                                ServerApiUpdatePhase.ERROR -> GlwarpTheme.colors.danger
+                                ServerApiUpdatePhase.SUCCESS -> GlwarpTheme.colors.connected
                                 else -> MaterialTheme.colorScheme.onSurface
                             }
                         )
@@ -1208,7 +1245,7 @@ fun ServerApiUpdateDialog(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .heightIn(max = 140.dp),
-                            shape = RoundedCornerShape(8.dp),
+                            shape = RoundedCornerShape(GlwarpTokens.ChipRadius),
                             color = MaterialTheme.colorScheme.surfaceContainerHighest
                         ) {
                             Text(
@@ -1220,7 +1257,7 @@ fun ServerApiUpdateDialog(
                                 ),
                                 modifier = Modifier
                                     .verticalScroll(rememberScrollState())
-                                    .padding(8.dp)
+                                    .padding(10.dp)
                             )
                         }
                     }
@@ -1229,11 +1266,15 @@ fun ServerApiUpdateDialog(
         },
         confirmButton = {
             if (updateState.phase == ServerApiUpdatePhase.SUCCESS) {
-                Button(onClick = onDismiss) {
+                Button(
+                    shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
+                    onClick = onDismiss
+                ) {
                     Text("Готово")
                 }
             } else {
                 Button(
+                    shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
                     enabled = formEnabled,
                     onClick = {
                         val cleanHost = host.trim()

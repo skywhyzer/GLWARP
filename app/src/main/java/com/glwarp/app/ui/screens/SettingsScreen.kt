@@ -2,11 +2,11 @@ package com.glwarp.app.ui.screens
 
 import android.os.Build
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
@@ -27,8 +27,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.HelpOutline
 import androidx.compose.material.icons.rounded.Apps
-import androidx.compose.material.icons.rounded.ChevronRight
-import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ExpandLess
@@ -38,21 +36,13 @@ import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Share
-import androidx.compose.material.icons.rounded.Visibility
-import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material.icons.rounded.WarningAmber
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
-import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
@@ -64,7 +54,6 @@ import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -76,13 +65,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -104,9 +90,15 @@ import com.glwarp.app.model.SelfHostedServerUiState
 import com.glwarp.app.model.UpdateCheckState
 import com.glwarp.app.model.UpdateInstallState
 import com.glwarp.app.model.VpnProvider
+import com.glwarp.app.ui.components.GlwarpGroupedCard
 import com.glwarp.app.ui.components.GlwarpHelpTopics
+import com.glwarp.app.ui.components.GlwarpInsetDivider
+import com.glwarp.app.ui.components.GlwarpListRow
+import com.glwarp.app.ui.components.GlwarpSectionHeader
+import com.glwarp.app.ui.components.GlwarpSheetHeader
 import com.glwarp.app.ui.components.HelpBottomSheet
 import com.glwarp.app.ui.components.HelpTopic
+import com.glwarp.app.ui.theme.GlwarpTheme
 import com.glwarp.app.ui.theme.GlwarpTokens
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -160,60 +152,67 @@ fun SettingsScreen(
     var showHelpCatalog by remember { mutableStateOf(false) }
     var selectedHelpTopic by remember { mutableStateOf<HelpTopic?>(null) }
 
+    val colors = GlwarpTheme.colors
     val showProtonCompatibilityNotice = isProtonActive || settings.provider == VpnProvider.PROTON_VPN
-    val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
-    val heartTint = if (isDark) Color(0xFFFF6B81) else Color(0xFFE53935)
+    val fieldShape = RoundedCornerShape(GlwarpTokens.InnerRadius)
 
     LazyColumn(
         modifier = modifier
             .fillMaxSize()
             .imePadding(),
-        contentPadding = PaddingValues(horizontal = GlwarpTokens.ScreenPadding, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
+        contentPadding = PaddingValues(horizontal = GlwarpTokens.ScreenPadding, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(GlwarpTokens.SectionSpacing)
     ) {
         // 5.1. Маршрутизация (Split Tunneling)
         item(key = "settings_routing") {
             SettingsGroupCard(
                 title = "Маршрутизация",
-                subtitle = "Split Tunneling — какие приложения идут через VPN"
+                subtitle = "Split Tunneling — какие приложения и подсети идут через VPN"
             ) {
-                val modes = listOf(
-                    AppSplitMode.ALL to "Весь трафик",
-                    AppSplitMode.INCLUDE to "Только выбранные",
-                    AppSplitMode.EXCLUDE to "Исключить"
-                )
-                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                    modes.forEachIndexed { index, (mode, label) ->
-                        SegmentedButton(
-                            selected = settings.appSplitMode == mode,
-                            onClick = { onAppSplitModeChanged(mode) },
-                            shape = SegmentedButtonDefaults.itemShape(index = index, count = modes.size)
-                        ) {
-                            Text(
-                                text = label,
-                                style = MaterialTheme.typography.labelSmall,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = GlwarpTokens.CardPadding, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    val modes = listOf(
+                        AppSplitMode.ALL to "Весь трафик",
+                        AppSplitMode.INCLUDE to "Выбранные",
+                        AppSplitMode.EXCLUDE to "Исключить"
+                    )
+                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                        modes.forEachIndexed { index, (mode, label) ->
+                            SegmentedButton(
+                                selected = settings.appSplitMode == mode,
+                                onClick = { onAppSplitModeChanged(mode) },
+                                shape = SegmentedButtonDefaults.itemShape(index = index, count = modes.size)
+                            ) {
+                                Text(
+                                    text = label,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
+                    }
+
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        AssistChip(
+                            onClick = onApplyPopularAppsPreset,
+                            label = { Text("Telegram + YouTube + Discord") }
+                        )
+                        AssistChip(
+                            onClick = onExcludeRussianApps,
+                            label = { Text("Исключить РФ-приложения") }
+                        )
                     }
                 }
 
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    AssistChip(
-                        onClick = onApplyPopularAppsPreset,
-                        label = { Text("Telegram + YouTube + Discord") }
-                    )
-                    AssistChip(
-                        onClick = onExcludeRussianApps,
-                        label = { Text("Исключить РФ-приложения") }
-                    )
-                }
-
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                GlwarpInsetDivider()
 
                 val countSummary = when (settings.appSplitMode) {
                     AppSplitMode.ALL -> "Весь трафик через VPN"
@@ -228,9 +227,14 @@ fun SettingsScreen(
                     onClick = onOpenAppSplitTunnel
                 )
 
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                GlwarpInsetDivider(startIndent = 16.dp)
 
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = GlwarpTokens.CardPadding, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     Text(
                         text = "Обход подсетей (roscomvpn-geoip)",
                         style = MaterialTheme.typography.titleSmall,
@@ -270,7 +274,7 @@ fun SettingsScreen(
                             Text(
                                 text = "Нативное исключение подсетей требует Android 13 или новее.",
                                 style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.error
+                                color = colors.danger
                             )
                         } else {
                             val meta = geoIpState.metaFor(settings.geoIpBypassMode)
@@ -284,7 +288,7 @@ fun SettingsScreen(
                             } else if (geoIpState.isUpdating) {
                                 "Загрузка базы roscomvpn-geoip..."
                             } else {
-                                "База ещё не загружена — нажмите «Обновить базу»"
+                                "База ещё не загружена — нажмите «Обновить»"
                             }
 
                             Row(
@@ -299,9 +303,10 @@ fun SettingsScreen(
                                     modifier = Modifier.weight(1f)
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
-                                OutlinedButton(
+                                FilledTonalButton(
                                     onClick = onRefreshGeoIpDatabase,
                                     enabled = !geoIpState.isUpdating,
+                                    shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
                                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                                 ) {
                                     if (geoIpState.isUpdating) {
@@ -329,7 +334,7 @@ fun SettingsScreen(
                                 Text(
                                     text = err,
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.error
+                                    color = colors.danger
                                 )
                             }
                         }
@@ -344,61 +349,71 @@ fun SettingsScreen(
                 title = "Обход DPI (AmneziaWG)",
                 subtitle = "Пресет маскировки и параметры протокола"
             ) {
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = GlwarpTokens.CardPadding, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Awg3Mode.entries.forEach { mode ->
-                        FilterChip(
-                            selected = settings.awg3Mode == mode,
-                            onClick = { onAwg3ModeSelected(mode) },
-                            label = { Text(mode.label) }
-                        )
-                    }
-                }
-
-                AnimatedVisibility(visible = showProtonCompatibilityNotice) {
-                    Surface(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp),
-                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        Awg3Mode.entries.forEach { mode ->
+                            FilterChip(
+                                selected = settings.awg3Mode == mode,
+                                onClick = { onAwg3ModeSelected(mode) },
+                                label = { Text(mode.label) }
+                            )
+                        }
+                    }
+
+                    AnimatedVisibility(visible = showProtonCompatibilityNotice) {
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(GlwarpTokens.InnerRadius),
+                            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f)
                         ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Info,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onSecondaryContainer,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Text(
-                                text = "Для Proton используются совместимые параметры (стандартные H1–H4, S1/S2 = 0, без HeaderProtectionKey и RandomTrailers).",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSecondaryContainer
-                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Info,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = "Для Proton используются совместимые параметры (стандартные H1–H4, S1/S2 = 0, без HeaderProtectionKey и RandomTrailers).",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                                )
+                            }
                         }
                     }
                 }
 
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                GlwarpInsetDivider(startIndent = 16.dp)
 
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clickable { advancedExpanded = !advancedExpanded }
-                        .padding(vertical = 4.dp),
+                        .padding(
+                            horizontal = GlwarpTokens.ListRowHorizontalPadding,
+                            vertical = GlwarpTokens.ListRowVerticalPadding
+                        ),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = "Дополнительно (экспертно)",
-                            style = MaterialTheme.typography.titleSmall,
+                            style = MaterialTheme.typography.bodyLarge,
                             fontWeight = FontWeight.Medium
                         )
                         Text(
@@ -416,9 +431,17 @@ fun SettingsScreen(
 
                 AnimatedVisibility(visible = advancedExpanded) {
                     Column(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(
+                                start = GlwarpTokens.CardPadding,
+                                end = GlwarpTokens.CardPadding,
+                                bottom = GlwarpTokens.CardPadding
+                            ),
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
+                        GlwarpInsetDivider(startIndent = 0.dp, endIndent = 0.dp)
+
                         // Вариант маскировки
                         Text(
                             text = "Вариант маскировки",
@@ -477,6 +500,7 @@ fun SettingsScreen(
                                     },
                                     label = { Text("Jc") },
                                     singleLine = true,
+                                    shape = fieldShape,
                                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                                     modifier = Modifier.weight(1f)
                                 )
@@ -487,6 +511,7 @@ fun SettingsScreen(
                                     },
                                     label = { Text("Jmin") },
                                     singleLine = true,
+                                    shape = fieldShape,
                                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                                     modifier = Modifier.weight(1f)
                                 )
@@ -497,6 +522,7 @@ fun SettingsScreen(
                                     },
                                     label = { Text("Jmax") },
                                     singleLine = true,
+                                    shape = fieldShape,
                                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                                     modifier = Modifier.weight(1f)
                                 )
@@ -506,24 +532,24 @@ fun SettingsScreen(
                         AnimatedVisibility(visible = settings.hasJunkMtuConflict) {
                             Surface(
                                 modifier = Modifier.fillMaxWidth(),
-                                shape = RoundedCornerShape(12.dp),
-                                color = MaterialTheme.colorScheme.errorContainer
+                                shape = RoundedCornerShape(GlwarpTokens.InnerRadius),
+                                color = colors.dangerContainer
                             ) {
                                 Row(
-                                    modifier = Modifier.padding(10.dp),
+                                    modifier = Modifier.padding(12.dp),
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Icon(
                                         imageVector = Icons.Rounded.WarningAmber,
                                         contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.onErrorContainer,
+                                        tint = colors.danger,
                                         modifier = Modifier.size(18.dp)
                                     )
                                     Text(
                                         text = "Jmax (${settings.effectiveJmax}) слишком велик для MTU ${settings.resolvedMtu}.",
                                         style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onErrorContainer
+                                        color = MaterialTheme.colorScheme.onSurface
                                     )
                                 }
                             }
@@ -540,6 +566,7 @@ fun SettingsScreen(
                                     label = { Text("ContentPaddingAddition (байт)") },
                                     placeholder = { Text("27-97") },
                                     singleLine = true,
+                                    shape = fieldShape,
                                     modifier = Modifier.fillMaxWidth()
                                 )
                                 OutlinedTextField(
@@ -550,10 +577,11 @@ fun SettingsScreen(
                                     label = { Text("RekeyAfterTime (сек.)") },
                                     placeholder = { Text("110-140") },
                                     singleLine = true,
+                                    shape = fieldShape,
                                     modifier = Modifier.fillMaxWidth()
                                 )
                                 if (!showProtonCompatibilityNotice) {
-                                    SwitchRow(
+                                    InlineSwitchRow(
                                         title = "DisableCookies (экспериментально)",
                                         subtitle = "Только для своего AWG-сервера (WARP/Proton отключают автоматически)",
                                         checked = settings.customDisableCookies,
@@ -564,7 +592,7 @@ fun SettingsScreen(
                         }
 
                         // Custom SNI (I1)
-                        SwitchRow(
+                        InlineSwitchRow(
                             title = "Свой SNI-домен (I1)",
                             subtitle = "Маскировка QUIC под выбранный домен",
                             checked = settings.customI1Enabled,
@@ -577,11 +605,12 @@ fun SettingsScreen(
                                 label = { Text("Домен SNI") },
                                 placeholder = { Text("ozon.ru") },
                                 singleLine = true,
+                                shape = fieldShape,
                                 modifier = Modifier.fillMaxWidth()
                             )
                         }
 
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                        GlwarpInsetDivider(startIndent = 0.dp, endIndent = 0.dp)
 
                         // DNS
                         Text(
@@ -618,6 +647,7 @@ fun SettingsScreen(
                                     label = { Text("IP-адреса DNS через запятую") },
                                     placeholder = { Text("94.140.14.14, 94.140.15.15") },
                                     singleLine = true,
+                                    shape = fieldShape,
                                     isError = !customValid,
                                     supportingText = {
                                         Text(
@@ -665,6 +695,7 @@ fun SettingsScreen(
                             label = { Text("MTU (пусто = 1280)") },
                             placeholder = { Text("1280") },
                             singleLine = true,
+                            shape = fieldShape,
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                             modifier = Modifier.fillMaxWidth()
                         )
@@ -675,17 +706,18 @@ fun SettingsScreen(
                             label = { Text("Свой WARP Endpoint (опционально)") },
                             placeholder = { Text("162.159.192.1:2408") },
                             singleLine = true,
+                            shape = fieldShape,
                             modifier = Modifier.fillMaxWidth()
                         )
 
-                        SwitchRow(
+                        InlineSwitchRow(
                             title = "IPv6",
                             subtitle = "Маршрутизировать IPv6 внутри туннеля",
                             checked = settings.ipv6Enabled,
                             onCheckedChange = onIpv6Toggled
                         )
 
-                        SwitchRow(
+                        InlineSwitchRow(
                             title = "PersistentKeepalive",
                             subtitle = "Поддерживать NAT-сессию активной",
                             checked = settings.keepaliveEnabled,
@@ -698,19 +730,20 @@ fun SettingsScreen(
                                 label = { Text("Интервал Keepalive (сек.)") },
                                 placeholder = { Text("25") },
                                 singleLine = true,
+                                shape = fieldShape,
                                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                                 modifier = Modifier.fillMaxWidth()
                             )
                         }
 
-                        SwitchRow(
+                        InlineSwitchRow(
                             title = "Исключить локальную сеть (LAN)",
                             subtitle = "Прямой доступ к роутеру и локальным устройствам",
                             checked = settings.excludeLan,
                             onCheckedChange = onExcludeLanToggled
                         )
 
-                        SwitchRow(
+                        InlineSwitchRow(
                             title = "Автопочинка и резерв",
                             subtitle = "Автоматическая ротация при сбое Handshake",
                             checked = settings.autoFailoverEnabled,
@@ -719,7 +752,7 @@ fun SettingsScreen(
                     }
                 }
 
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                GlwarpInsetDivider()
 
                 val myServerSubtitle = when {
                     !selfHostedServerState.isConfigured -> "Не настроен · подключить API или развернуть VPS"
@@ -731,7 +764,8 @@ fun SettingsScreen(
                     title = "Мой сервер (API и управление)",
                     subtitle = myServerSubtitle,
                     icon = Icons.Rounded.Dns,
-                    iconTint = if (isDark) Color(0xFF5EEAD4) else Color(0xFF0F766E),
+                    iconTint = colors.teal,
+                    iconBackground = colors.tealContainer,
                     onClick = { onOpenMyServer(SelfHostedServerTab.SETTINGS) }
                 )
             }
@@ -768,57 +802,53 @@ fun SettingsScreen(
                     onCheckedChange = onAutoStartOnBootToggled
                 )
 
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(14.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainer
+                GlwarpInsetDivider(startIndent = 16.dp)
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = GlwarpTokens.CardPadding, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Text(
-                            text = "Фоновая работа",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Text(
-                            text = if (ignoringBattery) {
-                                "Ограничения батареи отключены — туннель защищён от остановки системой."
-                            } else {
-                                "Оптимизация батареи активна — система может прерывать VPN в фоне."
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = if (ignoringBattery) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            }
-                        )
-                        if (!ignoringBattery) {
-                            FilledTonalButton(
-                                onClick = { BackgroundWorkHelper.openBatteryOptimizationSettings(context) },
-                                modifier = Modifier.fillMaxWidth(),
-                                shape = RoundedCornerShape(GlwarpTokens.ButtonRadius)
-                            ) {
-                                Text("Отключить ограничения батареи")
-                            }
+                    Text(
+                        text = "Фоновая работа",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Text(
+                        text = if (ignoringBattery) {
+                            "Ограничения батареи отключены — туннель защищён от остановки системой."
+                        } else {
+                            "Оптимизация батареи активна — система может прерывать VPN в фоне."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (ignoringBattery) {
+                            colors.connected
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
                         }
-                        if (autostartAvailable) {
-                            OutlinedButton(
-                                onClick = { BackgroundWorkHelper.openAutostartSettings(context) },
-                                modifier = Modifier.fillMaxWidth(),
-                                shape = RoundedCornerShape(GlwarpTokens.ButtonRadius)
-                            ) {
-                                Text("Настройки автозапуска")
-                            }
+                    )
+                    if (!ignoringBattery) {
+                        FilledTonalButton(
+                            onClick = { BackgroundWorkHelper.openBatteryOptimizationSettings(context) },
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(GlwarpTokens.ButtonRadius)
+                        ) {
+                            Text("Отключить ограничения батареи")
+                        }
+                    }
+                    if (autostartAvailable) {
+                        OutlinedButton(
+                            onClick = { BackgroundWorkHelper.openAutostartSettings(context) },
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(GlwarpTokens.ButtonRadius)
+                        ) {
+                            Text("Настройки автозапуска")
                         }
                     }
                 }
 
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                GlwarpInsetDivider()
 
                 SettingsNavigationRow(
                     icon = Icons.AutoMirrored.Rounded.HelpOutline,
@@ -827,17 +857,18 @@ fun SettingsScreen(
                     onClick = { showHelpCatalog = true }
                 )
 
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                GlwarpInsetDivider()
 
                 SettingsNavigationRow(
                     icon = Icons.Rounded.Favorite,
-                    iconTint = heartTint,
+                    iconTint = colors.danger,
+                    iconBackground = colors.dangerContainer,
                     title = "Наши проекты",
                     subtitle = "Telegram-канал, GhostNodeVPN, TurnPlus, GitHub",
                     onClick = onOpenProjectsSheet
                 )
 
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                GlwarpInsetDivider()
 
                 SettingsNavigationRow(
                     icon = Icons.Rounded.Share,
@@ -846,32 +877,40 @@ fun SettingsScreen(
                     onClick = onExportDiagnosticLogs
                 )
 
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                GlwarpInsetDivider(startIndent = 16.dp)
 
                 // Theme selector
-                Text(
-                    text = "Тема оформления",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                val themes = listOf(
-                    AppThemeMode.SYSTEM to "Системная",
-                    AppThemeMode.LIGHT to "Светлая",
-                    AppThemeMode.DARK to "Тёмная"
-                )
-                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                    themes.forEachIndexed { index, (mode, label) ->
-                        SegmentedButton(
-                            selected = settings.themeMode == mode,
-                            onClick = { onThemeModeChanged(mode) },
-                            shape = SegmentedButtonDefaults.itemShape(index = index, count = themes.size)
-                        ) {
-                            Text(label, style = MaterialTheme.typography.labelSmall, maxLines = 1)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = GlwarpTokens.CardPadding, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "Тема оформления",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    val themes = listOf(
+                        AppThemeMode.SYSTEM to "Системная",
+                        AppThemeMode.LIGHT to "Светлая",
+                        AppThemeMode.DARK to "Тёмная"
+                    )
+                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                        themes.forEachIndexed { index, (mode, label) ->
+                            SegmentedButton(
+                                selected = settings.themeMode == mode,
+                                onClick = { onThemeModeChanged(mode) },
+                                shape = SegmentedButtonDefaults.itemShape(index = index, count = themes.size)
+                            ) {
+                                Text(label, style = MaterialTheme.typography.labelSmall, maxLines = 1)
+                            }
                         }
                     }
                 }
 
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    GlwarpInsetDivider(startIndent = 16.dp)
                     SwitchRow(
                         title = "Динамические цвета (Material You)",
                         subtitle = "Подстраивать палитру под обои",
@@ -880,7 +919,7 @@ fun SettingsScreen(
                     )
                 }
 
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                GlwarpInsetDivider(startIndent = 16.dp)
 
                 // Updates + Version
                 UpdateSection(
@@ -893,18 +932,26 @@ fun SettingsScreen(
                     onInstallDownloadedUpdate = onInstallDownloadedUpdate
                 )
 
-                OutlinedButton(
-                    onClick = onResetSettings,
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(GlwarpTokens.ButtonRadius)
+                GlwarpInsetDivider(startIndent = 16.dp)
+
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = GlwarpTokens.CardPadding, vertical = 12.dp)
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.RestartAlt,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Сбросить настройки")
+                    OutlinedButton(
+                        onClick = onResetSettings,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(GlwarpTokens.ButtonRadius)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.RestartAlt,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Сбросить настройки")
+                    }
                 }
             }
         }
@@ -932,35 +979,19 @@ fun SettingsScreen(
 @Composable
 private fun SettingsGroupCard(
     title: String,
-    subtitle: String,
-    content: @Composable () -> Unit
+    subtitle: String? = null,
+    content: @Composable ColumnScope.() -> Unit
 ) {
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(GlwarpTokens.CardRadius),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainerLow
-        )
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold
-                )
-                Text(
-                    text = subtitle,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-            content()
+    Column(modifier = Modifier.fillMaxWidth()) {
+        GlwarpSectionHeader(title = title)
+        GlwarpGroupedCard(content = content)
+        if (!subtitle.isNullOrBlank()) {
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 6.dp)
+            )
         }
     }
 }
@@ -971,57 +1002,62 @@ private fun SettingsNavigationRow(
     title: String,
     subtitle: String,
     iconTint: Color = MaterialTheme.colorScheme.primary,
+    iconBackground: Color = iconTint.copy(alpha = 0.12f),
     onClick: () -> Unit
 ) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onClick)
-            .padding(vertical = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
-        Surface(
-            modifier = Modifier.size(36.dp),
-            shape = RoundedCornerShape(10.dp),
-            color = iconTint.copy(alpha = 0.14f)
-        ) {
-            Box(contentAlignment = Alignment.Center) {
-                Icon(
-                    imageVector = icon,
-                    contentDescription = null,
-                    tint = iconTint,
-                    modifier = Modifier.size(20.dp)
-                )
-            }
-        }
-        Column(
-            modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(2.dp)
-        ) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.Medium
-            )
-            Text(
-                text = subtitle,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
-        Icon(
-            imageVector = Icons.Rounded.ChevronRight,
-            contentDescription = null,
-            tint = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-    }
+    GlwarpListRow(
+        title = title,
+        subtitle = subtitle,
+        icon = icon,
+        iconTint = iconTint,
+        iconBackground = iconBackground,
+        showChevron = true,
+        onClick = onClick
+    )
 }
 
 @Composable
 private fun SwitchRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onCheckedChange(!checked) }
+            .padding(
+                horizontal = GlwarpTokens.ListRowHorizontalPadding,
+                vertical = 10.dp
+            ),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .padding(end = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyLarge,
+                fontWeight = FontWeight.Medium,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}
+
+@Composable
+private fun InlineSwitchRow(
     title: String,
     subtitle: String,
     checked: Boolean,
@@ -1044,7 +1080,8 @@ private fun SwitchRow(
             Text(
                 text = title,
                 style = MaterialTheme.typography.bodyMedium,
-                fontWeight = FontWeight.Medium
+                fontWeight = FontWeight.Medium,
+                color = MaterialTheme.colorScheme.onSurface
             )
             Text(
                 text = subtitle,
@@ -1066,7 +1103,13 @@ private fun UpdateSection(
     onCancelUpdateDownload: () -> Unit,
     onInstallDownloadedUpdate: () -> Unit
 ) {
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    val colors = GlwarpTheme.colors
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = GlwarpTokens.CardPadding, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -1075,7 +1118,7 @@ private fun UpdateSection(
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = "Версия приложения",
-                    style = MaterialTheme.typography.bodyMedium,
+                    style = MaterialTheme.typography.bodyLarge,
                     fontWeight = FontWeight.Medium
                 )
                 Text(
@@ -1088,7 +1131,7 @@ private fun UpdateSection(
                 onClick = onCheckForUpdates,
                 enabled = updateCheckState !is UpdateCheckState.Checking &&
                     updateInstallState !is UpdateInstallState.Downloading,
-                shape = RoundedCornerShape(12.dp),
+                shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
             ) {
                 if (updateCheckState is UpdateCheckState.Checking) {
@@ -1110,7 +1153,7 @@ private fun UpdateSection(
                 Text(
                     text = "Установлена актуальная версия",
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.primary
+                    color = colors.connected
                 )
             }
 
@@ -1118,7 +1161,7 @@ private fun UpdateSection(
                 Text(
                     text = updateCheckState.message,
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.error
+                    color = colors.danger
                 )
             }
 
@@ -1126,9 +1169,8 @@ private fun UpdateSection(
                 val release = updateCheckState.release
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp),
-                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.4f),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.4f))
+                    shape = RoundedCornerShape(GlwarpTokens.InnerRadius),
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
                 ) {
                     Column(
                         modifier = Modifier.padding(12.dp),
@@ -1137,7 +1179,8 @@ private fun UpdateSection(
                         Text(
                             text = "Доступна версия ${release.version}",
                             style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface
                         )
                         when (updateInstallState) {
                             is UpdateInstallState.Downloading -> {
@@ -1152,6 +1195,7 @@ private fun UpdateSection(
                                 }
                                 OutlinedButton(
                                     onClick = onCancelUpdateDownload,
+                                    shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
                                     Text("Отменить загрузку")
@@ -1161,6 +1205,7 @@ private fun UpdateSection(
                             is UpdateInstallState.ReadyToInstall -> {
                                 FilledTonalButton(
                                     onClick = onInstallDownloadedUpdate,
+                                    shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
                                     Text("Установить обновление")
@@ -1170,6 +1215,7 @@ private fun UpdateSection(
                             else -> {
                                 FilledTonalButton(
                                     onClick = { onDownloadAndInstallUpdate(release) },
+                                    shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
                                     Icon(
@@ -1203,70 +1249,33 @@ private fun HelpCatalogBottomSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+        containerColor = MaterialTheme.colorScheme.background
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp)
-                .padding(bottom = 20.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+                .padding(horizontal = GlwarpTokens.ScreenPadding)
+                .padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Text(
-                    text = "Справка и FAQ",
-                    style = MaterialTheme.typography.titleLarge
-                )
-                IconButton(onClick = onDismiss) {
-                    Icon(
-                        imageVector = Icons.Rounded.Close,
-                        contentDescription = "Закрыть"
-                    )
-                }
-            }
+            GlwarpSheetHeader(
+                title = "Справка и FAQ",
+                subtitle = "Выберите тему для подробного ответа",
+                onDismiss = onDismiss
+            )
 
-            topics.forEach { topic ->
-                Surface(
-                    onClick = { onSelectTopic(topic) },
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(14.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainer
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Column(
-                            modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(2.dp)
-                        ) {
-                            Text(
-                                text = topic.title,
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            if (!topic.subtitle.isNullOrBlank()) {
-                                Text(
-                                    text = topic.subtitle,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
-                        Icon(
-                            imageVector = Icons.Rounded.ChevronRight,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+            GlwarpGroupedCard {
+                topics.forEachIndexed { index, topic ->
+                    GlwarpListRow(
+                        title = topic.title,
+                        subtitle = topic.subtitle,
+                        showChevron = true,
+                        onClick = { onSelectTopic(topic) }
+                    )
+                    if (index < topics.lastIndex) {
+                        GlwarpInsetDivider(startIndent = 16.dp)
                     }
                 }
             }

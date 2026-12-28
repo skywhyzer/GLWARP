@@ -133,7 +133,8 @@ enum class AppRoute {
     APP_SPLIT_TUNNEL,
     SETTINGS_TUNER,
     WARP_SCANNER,
-    VPS_DEPLOY
+    VPS_DEPLOY,
+    VLESS
 }
 
 object AppBackStack {
@@ -560,7 +561,10 @@ data class VpnStatus(
     val fallbackFromConfigId: String? = null,
     val fallbackFromConfigName: String? = null,
     val fallbackReason: String? = null,
-    val recoveryStepText: String? = null
+    val recoveryStepText: String? = null,
+    val activeVlessNodeId: String? = null,
+    val activeVlessTitle: String? = null,
+    val activeVlessCascadeLabel: String? = null
 )
 
 enum class TunnelVerificationState {

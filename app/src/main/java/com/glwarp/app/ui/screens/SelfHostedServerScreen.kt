@@ -1,7 +1,6 @@
 package com.glwarp.app.ui.screens
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -50,14 +49,11 @@ import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.InputChip
@@ -80,10 +76,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.luminance
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -92,8 +85,6 @@ import androidx.compose.ui.unit.sp
 import com.glwarp.app.core.DiagnosticsEngine
 import com.glwarp.app.model.AI_PROXY_COUNTRIES
 import com.glwarp.app.model.AI_PROXY_PRESETS
-import com.glwarp.app.model.AiProxyCheckResult
-import com.glwarp.app.model.AiProxyStatus
 import com.glwarp.app.model.AiProxyVerdictKind
 import com.glwarp.app.model.DEFAULT_AI_PROXY_COUNTRY
 import com.glwarp.app.model.LATEST_SERVER_API_VERSION
@@ -114,16 +105,36 @@ import com.glwarp.app.ui.components.ApiCredentialsForm
 import com.glwarp.app.ui.components.CompactInfoChip
 import com.glwarp.app.ui.components.CreateClientDialog
 import com.glwarp.app.ui.components.CreatedClientResultCard
+import com.glwarp.app.ui.components.GlwarpGroupedCard
+import com.glwarp.app.ui.components.GlwarpInsetDivider
+import com.glwarp.app.ui.components.GlwarpListRow
+import com.glwarp.app.ui.components.GlwarpSectionHeader
 import com.glwarp.app.ui.components.MonthlyLimitDialog
 import com.glwarp.app.ui.components.RenamePeerDialog
 import com.glwarp.app.ui.components.RotatePortDialog
 import com.glwarp.app.ui.components.ServerApiUpdateDialog
 import com.glwarp.app.ui.components.extractHostFromApiUrl
 import com.glwarp.app.ui.components.sanitizeExportFileName
+import com.glwarp.app.ui.theme.GlwarpTheme
 import com.glwarp.app.ui.theme.GlwarpTokens
 import java.util.Locale
 
 private val DomainRegex = Regex("^[a-z0-9]([a-z0-9.-]*[a-z0-9])?\\.[a-z]{2,}$")
+
+private val ApiSettingsHintKeywords = listOf(
+    "TLS",
+    "сертификат",
+    "токен",
+    "401",
+    "403",
+    "соединение",
+    "HTTP-ответа",
+    "порт",
+    "хост"
+)
+
+private fun shouldOfferApiSettings(errorMessage: String): Boolean =
+    ApiSettingsHintKeywords.any { errorMessage.contains(it, ignoreCase = true) }
 
 @Composable
 fun SelfHostedServerScreen(
@@ -180,7 +191,7 @@ fun SelfHostedServerScreen(
         SingleChoiceSegmentedButtonRow(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = GlwarpTokens.ScreenPadding, vertical = 8.dp)
+                .padding(horizontal = GlwarpTokens.ScreenPadding, vertical = 10.dp)
         ) {
             tabs.forEachIndexed { index, tab ->
                 SegmentedButton(
@@ -217,6 +228,7 @@ fun SelfHostedServerScreen(
                 },
                 onOpenRotatePort = { showRotatePortDialog = true },
                 onOpenAiProxyTab = { onSelectTab(SelfHostedServerTab.AI_PROXY) },
+                onOpenApiSettings = { onSelectTab(SelfHostedServerTab.SETTINGS) },
                 onOpenDiagnostics = onOpenServerDiagnostics,
                 onOpenLimitDialog = { showLimitDialog = true },
                 onOpenApiUpdate = {
@@ -306,6 +318,7 @@ fun SelfHostedServerScreen(
     }
 
     deleteTarget?.let { peer ->
+        val colors = GlwarpTheme.colors
         val isCurrentDevice = isPeerCurrentDevice(
             peer = peer,
             currentPubKeyPrefix = state.currentDevicePublicKeyPrefix,
@@ -313,35 +326,43 @@ fun SelfHostedServerScreen(
         )
         AlertDialog(
             onDismissRequest = { deleteTarget = null },
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+            shape = RoundedCornerShape(GlwarpTokens.CardRadius),
             title = { Text("Удалить устройство?") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
                         text = "Доступ для «${peer.name.ifBlank { peer.publicKeyPrefix }}» (${peer.allowedIps}) будет сразу отозван на сервере."
                     )
                     if (isCurrentDevice) {
-                        val warningAmber = if (MaterialTheme.colorScheme.surface.luminance() < 0.5f) {
-                            Color(0xFFFFB74D)
-                        } else {
-                            Color(0xFFEF6C00)
-                        }
                         Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = warningAmber.copy(alpha = 0.14f),
-                            border = BorderStroke(1.dp, warningAmber.copy(alpha = 0.45f))
+                            shape = RoundedCornerShape(GlwarpTokens.InnerRadius),
+                            color = colors.warningContainer
                         ) {
-                            Text(
-                                text = "Внимание: это похоже на профиль текущего устройства. После удаления соединение VPN перестанет работать.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurface,
-                                modifier = Modifier.padding(10.dp)
-                            )
+                            Row(
+                                modifier = Modifier.padding(12.dp),
+                                verticalAlignment = Alignment.Top,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.WarningAmber,
+                                    contentDescription = null,
+                                    tint = colors.warning,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = "Внимание: это похоже на профиль текущего устройства. После удаления соединение VPN перестанет работать.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
                         }
                     }
                 }
             },
             confirmButton = {
                 Button(
+                    shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = MaterialTheme.colorScheme.error,
                         contentColor = MaterialTheme.colorScheme.onError
@@ -398,12 +419,15 @@ fun SelfHostedServerScreen(
     if (showDisconnectApiDialog) {
         AlertDialog(
             onDismissRequest = { showDisconnectApiDialog = false },
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+            shape = RoundedCornerShape(GlwarpTokens.CardRadius),
             title = { Text("Отключить API сервера?") },
             text = {
                 Text("Сохранённый адрес API, токен и отпечаток сертификата будут удалены из приложения. Сам сервер и VPN-профили останутся без изменений.")
             },
             confirmButton = {
                 Button(
+                    shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = MaterialTheme.colorScheme.error,
                         contentColor = MaterialTheme.colorScheme.onError
@@ -432,10 +456,7 @@ private fun ServerOnboardingContent(
     onSaveApiConfig: (apiBaseUrl: String, apiToken: String, certSha256Pin: String) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
-    val tealStart = Color(0xFF14B8A6)
-    val tealEnd = Color(0xFF0F766E)
-    val accent = if (isDark) Color(0xFF5EEAD4) else Color(0xFF0F766E)
+    val colors = GlwarpTheme.colors
 
     LazyColumn(
         modifier = modifier.fillMaxSize(),
@@ -443,12 +464,7 @@ private fun ServerOnboardingContent(
         verticalArrangement = Arrangement.spacedBy(GlwarpTokens.SectionSpacing)
     ) {
         item(key = "onboarding_hero") {
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(GlwarpTokens.CardRadius),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-            ) {
+            GlwarpGroupedCard {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -463,13 +479,13 @@ private fun ServerOnboardingContent(
                             modifier = Modifier
                                 .size(48.dp)
                                 .clip(RoundedCornerShape(14.dp))
-                                .background(Brush.linearGradient(listOf(tealStart, tealEnd))),
+                                .background(colors.tealContainer),
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.Dns,
                                 contentDescription = null,
-                                tint = Color.White,
+                                tint = colors.teal,
                                 modifier = Modifier.size(26.dp)
                             )
                         }
@@ -483,12 +499,12 @@ private fun ServerOnboardingContent(
                             Text(
                                 text = "Личный VPS под полным контролем",
                                 style = MaterialTheme.typography.bodySmall,
-                                color = accent
+                                color = colors.teal
                             )
                         }
                     }
 
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         OnboardingBullet("Личный туннель AmneziaWG 3.1 без чужих лимитов")
                         OnboardingBullet("AI-прокси для Gemini, ChatGPT и Claude в один тап")
                         OnboardingBullet("Создание QR/конфигов устройств и ротация портов")
@@ -513,19 +529,17 @@ private fun ServerOnboardingContent(
         }
 
         item(key = "onboarding_api_form") {
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(GlwarpTokens.CardRadius),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-            ) {
-                Box(modifier = Modifier.padding(GlwarpTokens.CardPadding)) {
-                    ApiCredentialsForm(
-                        state = state,
-                        showCancel = false,
-                        onCancel = {},
-                        onSave = onSaveApiConfig
-                    )
+            Column {
+                GlwarpSectionHeader(title = "Подключение по API")
+                GlwarpGroupedCard {
+                    Box(modifier = Modifier.padding(GlwarpTokens.CardPadding)) {
+                        ApiCredentialsForm(
+                            state = state,
+                            showCancel = false,
+                            onCancel = {},
+                            onSave = onSaveApiConfig
+                        )
+                    }
                 }
             }
         }
@@ -534,17 +548,16 @@ private fun ServerOnboardingContent(
 
 @Composable
 private fun OnboardingBullet(text: String) {
-    val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
-    val accent = if (isDark) Color(0xFF5EEAD4) else Color(0xFF0F766E)
+    val colors = GlwarpTheme.colors
     Row(
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         Icon(
             imageVector = Icons.Rounded.CheckCircle,
             contentDescription = null,
-            tint = accent,
-            modifier = Modifier.size(16.dp)
+            tint = colors.teal,
+            modifier = Modifier.size(17.dp)
         )
         Text(
             text = text,
@@ -562,6 +575,7 @@ private fun OverviewTabContent(
     onOpenCreateClient: () -> Unit,
     onOpenRotatePort: () -> Unit,
     onOpenAiProxyTab: () -> Unit,
+    onOpenApiSettings: () -> Unit,
     onOpenDiagnostics: () -> Unit,
     onOpenLimitDialog: () -> Unit,
     onOpenApiUpdate: () -> Unit,
@@ -569,28 +583,23 @@ private fun OverviewTabContent(
     onCopyText: (label: String, text: String, toastMessage: String) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
-    val activeGreen = if (isDark) Color(0xFF5CE08E) else Color(0xFF1E7E45)
-    val warningAmber = if (isDark) Color(0xFFFFB74D) else Color(0xFFEF6C00)
+    val colors = GlwarpTheme.colors
     val status = state.status
 
     LazyColumn(
         modifier = modifier.fillMaxWidth(),
-        contentPadding = PaddingValues(horizontal = GlwarpTokens.ScreenPadding, vertical = 8.dp),
+        contentPadding = PaddingValues(horizontal = GlwarpTokens.ScreenPadding, vertical = 6.dp),
         verticalArrangement = Arrangement.spacedBy(GlwarpTokens.SectionSpacing)
     ) {
         if (status?.hasApiUpdate == true) {
             item(key = "overview_api_update") {
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(GlwarpTokens.CardRadius),
-                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f))
+                GlwarpGroupedCard(
+                    containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
                 ) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(14.dp),
+                            .padding(GlwarpTokens.CardPadding),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Row(
@@ -631,25 +640,21 @@ private fun OverviewTabContent(
                 StatusErrorBanner(
                     errorMessage = state.errorMessage,
                     cachedFetchedAtMillis = status?.fetchedAtMillis,
-                    onRetry = onRefresh
+                    onRetry = onRefresh,
+                    onOpenApiSettings = onOpenApiSettings
                 )
             }
         }
 
         if (status == null) {
             item(key = "overview_loading_placeholder") {
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(GlwarpTokens.CardRadius),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                ) {
+                GlwarpGroupedCard {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(20.dp),
+                            .padding(24.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         if (state.isLoading) {
                             LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
@@ -664,7 +669,7 @@ private fun OverviewTabContent(
                                 style = MaterialTheme.typography.titleSmall,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
-                            OutlinedButton(
+                            FilledTonalButton(
                                 onClick = onRefresh,
                                 shape = RoundedCornerShape(GlwarpTokens.ButtonRadius)
                             ) {
@@ -681,7 +686,7 @@ private fun OverviewTabContent(
 
         item(key = "overview_hero") {
             val awgActive = status.server.awgStatus.equals("active", ignoreCase = true)
-            val dotColor = if (awgActive) activeGreen else MaterialTheme.colorScheme.error
+            val dotColor = if (awgActive) colors.connected else colors.danger
             val latestHandshake = status.peers.maxOfOrNull { it.latestHandshakeEpochSec } ?: 0L
             val portSummary = if (status.server.hoppingRange.isNotBlank()) {
                 "${status.server.listenPort} (hop ${status.server.hoppingRange})"
@@ -689,12 +694,7 @@ private fun OverviewTabContent(
                 "${status.server.listenPort}/udp"
             }
 
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(GlwarpTokens.CardRadius),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-            ) {
+            GlwarpGroupedCard {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -708,15 +708,23 @@ private fun OverviewTabContent(
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
                             modifier = Modifier.weight(1f)
                         ) {
                             Box(
                                 modifier = Modifier
-                                    .size(12.dp)
+                                    .size(34.dp)
                                     .clip(CircleShape)
-                                    .background(dotColor)
-                            )
+                                    .background(dotColor.copy(alpha = 0.14f)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(12.dp)
+                                        .clip(CircleShape)
+                                        .background(dotColor)
+                                )
+                            }
                             Column {
                                 Text(
                                     text = status.server.externalIp.ifBlank { "Мой сервер" },
@@ -770,11 +778,11 @@ private fun OverviewTabContent(
                         CompactInfoChip(text = "API v${status.apiVersion}")
                     }
 
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+                    GlwarpInsetDivider(startIndent = 0.dp, endIndent = 0.dp)
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         MetricTile(
                             label = "Аптайм",
@@ -789,7 +797,7 @@ private fun OverviewTabContent(
                     }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         MetricTile(
                             label = "Активные пиры",
@@ -807,39 +815,45 @@ private fun OverviewTabContent(
         }
 
         item(key = "overview_quick_actions") {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    QuickActionTile(
+            Column {
+                GlwarpSectionHeader(title = "Быстрые действия")
+                GlwarpGroupedCard {
+                    GlwarpListRow(
+                        title = "Создать устройство",
+                        subtitle = "Выпустить новый конфиг и QR-код",
                         icon = Icons.Rounded.Add,
-                        label = "Устройство",
-                        onClick = onOpenCreateClient,
-                        modifier = Modifier.weight(1f)
+                        iconTint = MaterialTheme.colorScheme.primary,
+                        showChevron = true,
+                        onClick = onOpenCreateClient
                     )
-                    QuickActionTile(
+                    GlwarpInsetDivider()
+                    GlwarpListRow(
+                        title = "Сменить порт",
+                        subtitle = "Ротация UDP-порта или Port-Hopping",
                         icon = Icons.Rounded.SwapHoriz,
-                        label = "Сменить порт",
-                        onClick = onOpenRotatePort,
-                        modifier = Modifier.weight(1f)
+                        iconTint = MaterialTheme.colorScheme.secondary,
+                        showChevron = true,
+                        onClick = onOpenRotatePort
                     )
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    QuickActionTile(
+                    GlwarpInsetDivider()
+                    GlwarpListRow(
+                        title = "AI-прокси",
+                        subtitle = "Маршрутизация Gemini, ChatGPT и Claude",
                         icon = Icons.Rounded.AutoAwesome,
-                        label = "AI-прокси",
-                        onClick = onOpenAiProxyTab,
-                        modifier = Modifier.weight(1f)
+                        iconTint = colors.teal,
+                        iconBackground = colors.tealContainer,
+                        showChevron = true,
+                        onClick = onOpenAiProxyTab
                     )
-                    QuickActionTile(
+                    GlwarpInsetDivider()
+                    GlwarpListRow(
+                        title = "Диагностика сервера",
+                        subtitle = "Проверить доступность и маршруты",
                         icon = Icons.Rounded.HealthAndSafety,
-                        label = "Диагностика",
-                        onClick = onOpenDiagnostics,
-                        modifier = Modifier.weight(1f)
+                        iconTint = colors.connected,
+                        iconBackground = colors.connectedContainer,
+                        showChevron = true,
+                        onClick = onOpenDiagnostics
                     )
                 }
             }
@@ -849,9 +863,7 @@ private fun OverviewTabContent(
             TrafficSummaryCard(
                 status = status,
                 monthlyLimitGb = state.monthlyLimitGb,
-                onEditLimit = onOpenLimitDialog,
-                activeGreen = activeGreen,
-                warningAmber = warningAmber
+                onEditLimit = onOpenLimitDialog
             )
         }
 
@@ -861,118 +873,59 @@ private fun OverviewTabContent(
             val accentColor = when (verdict.kind) {
                 AiProxyVerdictKind.ACTIVE_WORKING,
                 AiProxyVerdictKind.DIRECT_OK,
-                AiProxyVerdictKind.DIRECT_OK_GEO_MISMATCH -> activeGreen
+                AiProxyVerdictKind.DIRECT_OK_GEO_MISMATCH -> colors.connected
                 AiProxyVerdictKind.ACTIVE_DEGRADED,
-                AiProxyVerdictKind.DIRECT_BLOCKED -> warningAmber
+                AiProxyVerdictKind.DIRECT_BLOCKED -> colors.warning
                 AiProxyVerdictKind.UNKNOWN -> MaterialTheme.colorScheme.onSurfaceVariant
             }
+            val accentBg = when (verdict.kind) {
+                AiProxyVerdictKind.ACTIVE_WORKING,
+                AiProxyVerdictKind.DIRECT_OK,
+                AiProxyVerdictKind.DIRECT_OK_GEO_MISMATCH -> colors.connectedContainer
+                AiProxyVerdictKind.ACTIVE_DEGRADED,
+                AiProxyVerdictKind.DIRECT_BLOCKED -> colors.warningContainer
+                AiProxyVerdictKind.UNKNOWN -> MaterialTheme.colorScheme.surfaceContainer
+            }
 
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(GlwarpTokens.CardRadius),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(GlwarpTokens.CardPadding),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.AutoAwesome,
-                                contentDescription = null,
-                                tint = accentColor,
-                                modifier = Modifier.size(20.dp)
-                            )
-                            Column {
-                                Text(
-                                    text = verdict.title,
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
-                                Text(
-                                    text = verdict.description,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+            Column {
+                GlwarpSectionHeader(title = "AI-прокси")
+                GlwarpGroupedCard {
+                    GlwarpListRow(
+                        title = verdict.title,
+                        subtitle = verdict.description,
+                        icon = Icons.Rounded.AutoAwesome,
+                        iconTint = accentColor,
+                        iconBackground = accentBg,
+                        trailing = if (aiProxy?.installed == true) {
+                            {
+                                Switch(
+                                    checked = aiProxy.enabled,
+                                    onCheckedChange = onToggleAiProxy,
+                                    enabled = !state.isAiProxyMutating
                                 )
                             }
-                        }
-                        if (aiProxy?.installed == true) {
-                            Switch(
-                                checked = aiProxy.enabled,
-                                onCheckedChange = onToggleAiProxy,
-                                enabled = !state.isAiProxyMutating
-                            )
-                        }
-                    }
-
-                    OutlinedButton(
-                        onClick = onOpenAiProxyTab,
-                        shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
-                        modifier = Modifier.fillMaxWidth()
+                        } else {
+                            null
+                        },
+                        showChevron = aiProxy?.installed != true,
+                        onClick = onOpenAiProxyTab
+                    )
+                    GlwarpInsetDivider(startIndent = 16.dp)
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = GlwarpTokens.CardPadding, vertical = 12.dp)
                     ) {
-                        Text(if (aiProxy?.installed == true) "Настроить AI-прокси" else "Открыть AI-прокси")
+                        FilledTonalButton(
+                            onClick = onOpenAiProxyTab,
+                            shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(if (aiProxy?.installed == true) "Настроить AI-прокси" else "Открыть AI-прокси")
+                        }
                     }
                 }
             }
-        }
-    }
-}
-
-@Composable
-private fun QuickActionTile(
-    icon: ImageVector,
-    label: String,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    Surface(
-        onClick = onClick,
-        modifier = modifier,
-        shape = RoundedCornerShape(GlwarpTokens.InnerRadius),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(34.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = icon,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(18.dp)
-                )
-            }
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
         }
     }
 }
@@ -985,8 +938,8 @@ private fun MetricTile(
 ) {
     Surface(
         modifier = modifier,
-        shape = RoundedCornerShape(12.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerLowest
+        shape = RoundedCornerShape(GlwarpTokens.InnerRadius),
+        color = MaterialTheme.colorScheme.surfaceContainer
     ) {
         Column(
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
@@ -1014,73 +967,70 @@ private fun MetricTile(
 private fun TrafficSummaryCard(
     status: ServerStatusSnapshot,
     monthlyLimitGb: Int?,
-    onEditLimit: () -> Unit,
-    activeGreen: Color,
-    warningAmber: Color
+    onEditLimit: () -> Unit
 ) {
+    val colors = GlwarpTheme.colors
     val traffic = status.traffic
     val monthTotalBytes = (traffic.rxMonth + traffic.txMonth).coerceAtLeast(0L)
     val limitBytes = monthlyLimitGb?.toLong()?.times(1024L * 1024L * 1024L) ?: 0L
     val progress = if (limitBytes > 0L) (monthTotalBytes.toFloat() / limitBytes.toFloat()).coerceIn(0f, 1f) else 0f
     val progressColor = when {
-        progress >= 0.9f -> MaterialTheme.colorScheme.error
-        progress >= 0.75f -> warningAmber
-        else -> activeGreen
+        progress >= 0.9f -> colors.danger
+        progress >= 0.75f -> colors.warning
+        else -> colors.connected
     }
 
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(GlwarpTokens.CardRadius),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(GlwarpTokens.CardPadding),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
+    Column {
+        GlwarpSectionHeader(
+            title = "Трафик",
+            trailing = {
                 Text(
-                    text = "Трафик",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold
+                    text = if (monthlyLimitGb != null && monthlyLimitGb > 0) {
+                        "Лимит: $monthlyLimitGb ГБ"
+                    } else {
+                        "Задать лимит"
+                    },
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Medium,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(onClick = onEditLimit)
+                        .padding(horizontal = 6.dp, vertical = 2.dp)
                 )
-                TextButton(onClick = onEditLimit) {
-                    Text(
-                        if (monthlyLimitGb != null && monthlyLimitGb > 0) {
-                            "Лимит: $monthlyLimitGb ГБ"
-                        } else {
-                            "Задать лимит"
-                        }
-                    )
-                }
             }
+        )
+        GlwarpGroupedCard {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(GlwarpTokens.CardPadding),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                TrafficRow("Сегодня", traffic.rxToday, traffic.txToday)
+                GlwarpInsetDivider(startIndent = 0.dp, endIndent = 0.dp)
+                TrafficRow("Месяц", traffic.rxMonth, traffic.txMonth)
+                GlwarpInsetDivider(startIndent = 0.dp, endIndent = 0.dp)
+                TrafficRow("Всего", traffic.rxBytes, traffic.txBytes)
 
-            TrafficRow("Сегодня", traffic.rxToday, traffic.txToday)
-            TrafficRow("Месяц", traffic.rxMonth, traffic.txMonth)
-            TrafficRow("Всего", traffic.rxBytes, traffic.txBytes)
-
-            if (monthlyLimitGb != null && monthlyLimitGb > 0) {
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    LinearProgressIndicator(
-                        progress = { progress },
-                        color = progressColor,
-                        trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(6.dp)
-                            .clip(RoundedCornerShape(3.dp))
-                    )
-                    Text(
-                        text = "${formatTrafficBytes(monthTotalBytes)} из $monthlyLimitGb ГБ (${(progress * 100).toInt()}%)",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                if (monthlyLimitGb != null && monthlyLimitGb > 0) {
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        LinearProgressIndicator(
+                            progress = { progress },
+                            color = progressColor,
+                            trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(6.dp)
+                                .clip(RoundedCornerShape(3.dp))
+                        )
+                        Text(
+                            text = "${formatTrafficBytes(monthTotalBytes)} из $monthlyLimitGb ГБ (${(progress * 100).toInt()}%)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                 }
             }
         }
@@ -1121,9 +1071,7 @@ private fun AiProxyTabContent(
     onOpenApiUpdate: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
-    val activeGreen = if (isDark) Color(0xFF5CE08E) else Color(0xFF1E7E45)
-    val warningAmber = if (isDark) Color(0xFFFFB74D) else Color(0xFFEF6C00)
+    val colors = GlwarpTheme.colors
     val status = state.status
     val aiProxy = status?.aiProxy
     val checkResult = state.aiProxyCheck
@@ -1146,17 +1094,12 @@ private fun AiProxyTabContent(
 
     LazyColumn(
         modifier = modifier.fillMaxWidth(),
-        contentPadding = PaddingValues(horizontal = GlwarpTokens.ScreenPadding, vertical = 8.dp),
+        contentPadding = PaddingValues(horizontal = GlwarpTokens.ScreenPadding, vertical = 6.dp),
         verticalArrangement = Arrangement.spacedBy(GlwarpTokens.SectionSpacing)
     ) {
         if (status != null && !status.supportsAiProxy) {
             item(key = "ai_legacy_upgrade") {
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(GlwarpTokens.CardRadius),
-                    colors = CardDefaults.cardColors(containerColor = warningAmber.copy(alpha = 0.14f)),
-                    border = BorderStroke(1.dp, warningAmber.copy(alpha = 0.45f))
-                ) {
+                GlwarpGroupedCard(containerColor = colors.warningContainer) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1166,7 +1109,8 @@ private fun AiProxyTabContent(
                         Text(
                             text = "Требуется обновление API сервера",
                             style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface
                         )
                         Text(
                             text = "На сервере установлена устаревшая версия glwarp-api (v${status.apiVersion}). Обновите API по SSH — VPN, пиры, токен и TLS-сертификат не изменятся.",
@@ -1191,7 +1135,7 @@ private fun AiProxyTabContent(
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(GlwarpTokens.InnerRadius),
-                    color = MaterialTheme.colorScheme.errorContainer
+                    color = colors.dangerContainer
                 ) {
                     Row(
                         modifier = Modifier
@@ -1203,20 +1147,20 @@ private fun AiProxyTabContent(
                         Icon(
                             imageVector = Icons.Rounded.ErrorOutline,
                             contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onErrorContainer,
+                            tint = colors.danger,
                             modifier = Modifier.size(18.dp)
                         )
                         Text(
                             text = state.aiProxyErrorMessage,
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            color = MaterialTheme.colorScheme.onSurface,
                             modifier = Modifier.weight(1f)
                         )
                         IconButton(onClick = onDismissError) {
                             Icon(
                                 imageVector = Icons.Rounded.Close,
                                 contentDescription = "Закрыть",
-                                tint = MaterialTheme.colorScheme.onErrorContainer,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.size(18.dp)
                             )
                         }
@@ -1231,10 +1175,18 @@ private fun AiProxyTabContent(
             val accent = when (verdict.kind) {
                 AiProxyVerdictKind.ACTIVE_WORKING,
                 AiProxyVerdictKind.DIRECT_OK,
-                AiProxyVerdictKind.DIRECT_OK_GEO_MISMATCH -> activeGreen
+                AiProxyVerdictKind.DIRECT_OK_GEO_MISMATCH -> colors.connected
                 AiProxyVerdictKind.ACTIVE_DEGRADED,
-                AiProxyVerdictKind.DIRECT_BLOCKED -> warningAmber
+                AiProxyVerdictKind.DIRECT_BLOCKED -> colors.warning
                 AiProxyVerdictKind.UNKNOWN -> MaterialTheme.colorScheme.onSurfaceVariant
+            }
+            val containerColor = when (verdict.kind) {
+                AiProxyVerdictKind.ACTIVE_WORKING,
+                AiProxyVerdictKind.DIRECT_OK,
+                AiProxyVerdictKind.DIRECT_OK_GEO_MISMATCH -> colors.connectedContainer
+                AiProxyVerdictKind.ACTIVE_DEGRADED,
+                AiProxyVerdictKind.DIRECT_BLOCKED -> colors.warningContainer
+                AiProxyVerdictKind.UNKNOWN -> MaterialTheme.colorScheme.surfaceContainerLow
             }
             val icon = when (verdict.kind) {
                 AiProxyVerdictKind.ACTIVE_WORKING,
@@ -1245,30 +1197,12 @@ private fun AiProxyTabContent(
                 AiProxyVerdictKind.UNKNOWN -> Icons.Rounded.AutoAwesome
             }
 
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(GlwarpTokens.CardRadius),
-                colors = CardDefaults.cardColors(
-                    containerColor = if (verdict.kind == AiProxyVerdictKind.UNKNOWN) {
-                        MaterialTheme.colorScheme.surfaceContainerLow
-                    } else {
-                        accent.copy(alpha = if (isDark) 0.14f else 0.10f)
-                    }
-                ),
-                border = BorderStroke(
-                    1.dp,
-                    if (verdict.kind == AiProxyVerdictKind.UNKNOWN) {
-                        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
-                    } else {
-                        accent.copy(alpha = 0.45f)
-                    }
-                )
-            ) {
+            GlwarpGroupedCard(containerColor = containerColor) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(GlwarpTokens.CardPadding),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     Row(
                         verticalAlignment = Alignment.Top,
@@ -1319,9 +1253,9 @@ private fun AiProxyTabContent(
                                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                                     verticalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
-                                    psiphon.geminiOk?.let { AiServiceChip("Gemini", it, activeGreen, warningAmber) }
-                                    psiphon.chatgptOk?.let { AiServiceChip("ChatGPT", it, activeGreen, warningAmber) }
-                                    psiphon.claudeOk?.let { AiServiceChip("Claude", it, activeGreen, warningAmber) }
+                                    psiphon.geminiOk?.let { AiServiceChip("Gemini", it) }
+                                    psiphon.chatgptOk?.let { AiServiceChip("ChatGPT", it) }
+                                    psiphon.claudeOk?.let { AiServiceChip("Claude", it) }
                                 }
                             }
                         }
@@ -1337,9 +1271,9 @@ private fun AiProxyTabContent(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 verticalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                AiServiceChip("Gemini", checkResult.direct.geminiOk, activeGreen, warningAmber)
-                                AiServiceChip("ChatGPT", checkResult.direct.chatgptOk, activeGreen, warningAmber)
-                                AiServiceChip("Claude", checkResult.direct.claudeOk, activeGreen, warningAmber)
+                                AiServiceChip("Gemini", checkResult.direct.geminiOk)
+                                AiServiceChip("ChatGPT", checkResult.direct.chatgptOk)
+                                AiServiceChip("Claude", checkResult.direct.claudeOk)
                             }
                         }
                     }
@@ -1348,7 +1282,7 @@ private fun AiProxyTabContent(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        OutlinedButton(
+                        FilledTonalButton(
                             onClick = onCheckAiProxy,
                             enabled = !isBusy,
                             shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
@@ -1359,7 +1293,7 @@ private fun AiProxyTabContent(
                             Text(if (state.isCheckingAiProxy) "Проверка…" else "Проверить")
                         }
                         if (aiProxy?.installed == true && aiProxy.enabled) {
-                            OutlinedButton(
+                            FilledTonalButton(
                                 onClick = onRotateAiProxyIp,
                                 enabled = !isBusy,
                                 shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
@@ -1377,80 +1311,75 @@ private fun AiProxyTabContent(
 
         if (aiProxy == null || !aiProxy.installed) {
             item(key = "ai_preinstall") {
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(GlwarpTokens.CardRadius),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(GlwarpTokens.CardPadding),
-                        verticalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        Text(
-                            text = "Прозрачный AI-прокси",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Text(
-                            text = "Направляет только трафик выбранных ИИ-сервисов через туннель Psiphon. Весь остальной интернет работает напрямую с максимальной скоростью VPS.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-
-                        CountrySelectorGrouped(
-                            selectedCode = preInstallCountry,
-                            onSelect = { preInstallCountry = it }
-                        )
-
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
-
-                        Text(
-                            text = "Какие сервисы направлять",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        AI_PROXY_PRESETS.forEach { preset ->
-                            val checked = preset.id in preInstallPresets
-                            PresetCheckboxRow(
-                                label = preset.label,
-                                description = preset.description,
-                                checked = checked,
-                                onToggle = {
-                                    preInstallPresets = if (checked) {
-                                        (preInstallPresets - preset.id).ifEmpty { setOf(preset.id) }
-                                    } else {
-                                        preInstallPresets + preset.id
-                                    }
-                                }
-                            )
-                        }
-
-                        Button(
-                            onClick = {
-                                onInstallAiProxy(
-                                    preInstallCountry,
-                                    preInstallPresets.toList(),
-                                    emptyList()
-                                )
-                            },
-                            enabled = !isBusy,
-                            shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
-                            modifier = Modifier.fillMaxWidth(),
-                            contentPadding = PaddingValues(vertical = 13.dp)
+                Column {
+                    GlwarpSectionHeader(title = "Установка AI-прокси")
+                    GlwarpGroupedCard {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(GlwarpTokens.CardPadding),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            Icon(Icons.Rounded.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                if (state.isAiProxyMutating) {
-                                    "Установка AI-прокси…"
-                                } else {
-                                    "Установить и включить ($preInstallCountry)"
-                                },
-                                fontWeight = FontWeight.SemiBold
+                                text = "Направляет только трафик выбранных ИИ-сервисов через туннель Psiphon. Весь остальной интернет работает напрямую с максимальной скоростью VPS.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
+
+                            CountrySelectorGrouped(
+                                selectedCode = preInstallCountry,
+                                onSelect = { preInstallCountry = it }
+                            )
+
+                            GlwarpInsetDivider(startIndent = 0.dp, endIndent = 0.dp)
+
+                            Text(
+                                text = "Какие сервисы направлять",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                AI_PROXY_PRESETS.forEach { preset ->
+                                    val checked = preset.id in preInstallPresets
+                                    PresetCheckboxRow(
+                                        label = preset.label,
+                                        description = preset.description,
+                                        checked = checked,
+                                        onToggle = {
+                                            preInstallPresets = if (checked) {
+                                                (preInstallPresets - preset.id).ifEmpty { setOf(preset.id) }
+                                            } else {
+                                                preInstallPresets + preset.id
+                                            }
+                                        }
+                                    )
+                                }
+                            }
+
+                            Button(
+                                onClick = {
+                                    onInstallAiProxy(
+                                        preInstallCountry,
+                                        preInstallPresets.toList(),
+                                        emptyList()
+                                    )
+                                },
+                                enabled = !isBusy,
+                                shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
+                                modifier = Modifier.fillMaxWidth(),
+                                contentPadding = PaddingValues(vertical = 13.dp)
+                            ) {
+                                Icon(Icons.Rounded.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    if (state.isAiProxyMutating) {
+                                        "Установка AI-прокси…"
+                                    } else {
+                                        "Установить и включить ($preInstallCountry)"
+                                    },
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
                         }
                     }
                 }
@@ -1460,17 +1389,12 @@ private fun AiProxyTabContent(
 
         // Installed state
         item(key = "ai_master_switch") {
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(GlwarpTokens.CardRadius),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-            ) {
+            GlwarpGroupedCard {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(GlwarpTokens.CardPadding),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -1514,116 +1438,110 @@ private fun AiProxyTabContent(
         }
 
         item(key = "ai_country_card") {
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(GlwarpTokens.CardRadius),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-            ) {
-                Box(modifier = Modifier.padding(GlwarpTokens.CardPadding)) {
-                    CountrySelectorGrouped(
-                        selectedCode = draftCountry,
-                        onSelect = { draftCountry = it }
-                    )
+            Column {
+                GlwarpSectionHeader(title = "Страна выхода")
+                GlwarpGroupedCard {
+                    Box(modifier = Modifier.padding(GlwarpTokens.CardPadding)) {
+                        CountrySelectorGrouped(
+                            selectedCode = draftCountry,
+                            onSelect = { draftCountry = it }
+                        )
+                    }
                 }
             }
         }
 
         item(key = "ai_presets_domains") {
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(GlwarpTokens.CardRadius),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(GlwarpTokens.CardPadding),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Text(
-                        text = "Сервисы и домены",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    AI_PROXY_PRESETS.forEach { preset ->
-                        val checked = preset.id in draftPresets
-                        PresetCheckboxRow(
-                            label = preset.label,
-                            description = preset.description,
-                            checked = checked,
-                            onToggle = {
-                                draftPresets = if (checked) draftPresets - preset.id else draftPresets + preset.id
-                            }
-                        )
-                    }
-
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
-
-                    Text(
-                        text = "Свои домены",
-                        style = MaterialTheme.typography.labelLarge
-                    )
-                    if (draftDomains.isNotEmpty()) {
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            draftDomains.forEach { domain ->
-                                InputChip(
-                                    selected = false,
-                                    onClick = { draftDomains = draftDomains - domain },
-                                    label = { Text(domain, style = MaterialTheme.typography.labelMedium) },
-                                    trailingIcon = {
-                                        Icon(
-                                            imageVector = Icons.Rounded.Close,
-                                            contentDescription = "Удалить",
-                                            modifier = Modifier.size(16.dp)
-                                        )
+            Column {
+                GlwarpSectionHeader(title = "Сервисы и домены")
+                GlwarpGroupedCard {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(GlwarpTokens.CardPadding),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            AI_PROXY_PRESETS.forEach { preset ->
+                                val checked = preset.id in draftPresets
+                                PresetCheckboxRow(
+                                    label = preset.label,
+                                    description = preset.description,
+                                    checked = checked,
+                                    onToggle = {
+                                        draftPresets = if (checked) draftPresets - preset.id else draftPresets + preset.id
                                     }
                                 )
                             }
                         }
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        OutlinedTextField(
-                            value = newDomainInput,
-                            onValueChange = {
-                                newDomainInput = it
-                                domainError = null
-                            },
-                            placeholder = { Text("example.com") },
-                            singleLine = true,
-                            modifier = Modifier.weight(1f)
-                        )
-                        FilledTonalButton(
-                            onClick = {
-                                val cleaned = normalizeCustomDomain(newDomainInput)
-                                when {
-                                    cleaned == null -> domainError = "Некорректный домен"
-                                    cleaned in draftDomains -> newDomainInput = ""
-                                    else -> {
-                                        draftDomains = draftDomains + cleaned
-                                        newDomainInput = ""
-                                    }
-                                }
-                            },
-                            shape = RoundedCornerShape(GlwarpTokens.ButtonRadius)
-                        ) {
-                            Icon(Icons.Rounded.Add, contentDescription = "Добавить", modifier = Modifier.size(18.dp))
-                        }
-                    }
-                    if (!domainError.isNullOrBlank()) {
+
+                        GlwarpInsetDivider(startIndent = 0.dp, endIndent = 0.dp)
+
                         Text(
-                            text = domainError.orEmpty(),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error
+                            text = "Свои домены",
+                            style = MaterialTheme.typography.labelLarge
                         )
+                        if (draftDomains.isNotEmpty()) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                draftDomains.forEach { domain ->
+                                    InputChip(
+                                        selected = false,
+                                        onClick = { draftDomains = draftDomains - domain },
+                                        label = { Text(domain, style = MaterialTheme.typography.labelMedium) },
+                                        trailingIcon = {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Close,
+                                                contentDescription = "Удалить",
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedTextField(
+                                value = newDomainInput,
+                                onValueChange = {
+                                    newDomainInput = it
+                                    domainError = null
+                                },
+                                placeholder = { Text("example.com") },
+                                singleLine = true,
+                                shape = RoundedCornerShape(GlwarpTokens.InnerRadius),
+                                modifier = Modifier.weight(1f)
+                            )
+                            FilledTonalButton(
+                                onClick = {
+                                    val cleaned = normalizeCustomDomain(newDomainInput)
+                                    when {
+                                        cleaned == null -> domainError = "Некорректный домен"
+                                        cleaned in draftDomains -> newDomainInput = ""
+                                        else -> {
+                                            draftDomains = draftDomains + cleaned
+                                            newDomainInput = ""
+                                        }
+                                    }
+                                },
+                                shape = RoundedCornerShape(GlwarpTokens.ButtonRadius)
+                            ) {
+                                Icon(Icons.Rounded.Add, contentDescription = "Добавить", modifier = Modifier.size(18.dp))
+                            }
+                        }
+                        if (!domainError.isNullOrBlank()) {
+                            Text(
+                                text = domainError.orEmpty(),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.danger
+                            )
+                        }
                     }
                 }
             }
@@ -1694,11 +1612,6 @@ private fun CountrySelectorGrouped(
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text(
-            text = "Страна выхода",
-            style = MaterialTheme.typography.labelLarge,
-            color = MaterialTheme.colorScheme.onSurface
-        )
-        Text(
             text = "Европа",
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -1750,20 +1663,12 @@ private fun PresetCheckboxRow(
 ) {
     Surface(
         onClick = onToggle,
-        shape = RoundedCornerShape(12.dp),
+        shape = RoundedCornerShape(GlwarpTokens.InnerRadius),
         color = if (checked) {
-            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.30f)
+            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
         } else {
-            MaterialTheme.colorScheme.surfaceContainerLowest
-        },
-        border = BorderStroke(
-            1.dp,
-            if (checked) {
-                MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
-            } else {
-                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)
-            }
-        )
+            MaterialTheme.colorScheme.surfaceContainer
+        }
     ) {
         Row(
             modifier = Modifier
@@ -1793,21 +1698,21 @@ private fun PresetCheckboxRow(
 @Composable
 private fun AiServiceChip(
     name: String,
-    ok: Boolean,
-    okGreen: Color,
-    warningAmber: Color
+    ok: Boolean
 ) {
-    val color = if (ok) okGreen else warningAmber
+    val colors = GlwarpTheme.colors
+    val fg = if (ok) colors.connected else colors.warning
+    val bg = if (ok) colors.connectedContainer else colors.warningContainer
     val mark = if (ok) "✓" else "✕"
     Surface(
         shape = RoundedCornerShape(GlwarpTokens.ChipRadius),
-        color = color.copy(alpha = 0.14f),
-        border = BorderStroke(0.5.dp, color.copy(alpha = 0.4f))
+        color = bg
     ) {
         Text(
             text = "$name $mark",
             style = MaterialTheme.typography.labelMedium,
-            color = color,
+            fontWeight = FontWeight.Medium,
+            color = fg,
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
         )
     }
@@ -1843,7 +1748,7 @@ private fun PeersTabContent(
 
     LazyColumn(
         modifier = modifier.fillMaxWidth(),
-        contentPadding = PaddingValues(horizontal = GlwarpTokens.ScreenPadding, vertical = 8.dp),
+        contentPadding = PaddingValues(horizontal = GlwarpTokens.ScreenPadding, vertical = 6.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         item(key = "peers_header") {
@@ -1904,6 +1809,7 @@ private fun PeersTabContent(
                         }
                     },
                     singleLine = true,
+                    shape = RoundedCornerShape(GlwarpTokens.InnerRadius),
                     modifier = Modifier.fillMaxWidth()
                 )
             }
@@ -1911,24 +1817,19 @@ private fun PeersTabContent(
 
         if (filteredPeers.isEmpty()) {
             item(key = "peers_empty") {
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(GlwarpTokens.CardRadius),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                ) {
+                GlwarpGroupedCard {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(20.dp),
+                            .padding(24.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Devices,
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(28.dp)
+                            modifier = Modifier.size(30.dp)
                         )
                         Text(
                             text = if (peers.isEmpty()) "Устройства ещё не добавлены" else "Ничего не найдено",
@@ -1964,37 +1865,38 @@ private fun PeerItemCard(
     onRename: () -> Unit,
     onDelete: () -> Unit
 ) {
-    val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
-    val activeGreen = if (isDark) Color(0xFF5CE08E) else Color(0xFF1E7E45)
-    val tealAccent = if (isDark) Color(0xFF5EEAD4) else Color(0xFF0F766E)
+    val colors = GlwarpTheme.colors
     var menuExpanded by remember { mutableStateOf(false) }
 
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(GlwarpTokens.InnerRadius),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        border = BorderStroke(
-            1.dp,
-            if (isCurrentDevice) {
-                tealAccent.copy(alpha = 0.5f)
-            } else {
-                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
-            }
-        )
+    GlwarpGroupedCard(
+        containerColor = if (isCurrentDevice) {
+            colors.tealContainer.copy(alpha = 0.55f)
+        } else {
+            MaterialTheme.colorScheme.surfaceContainerLow
+        }
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(start = 14.dp, top = 12.dp, bottom = 12.dp, end = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            val dotColor = if (peer.active) colors.connected else MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)
             Box(
                 modifier = Modifier
-                    .size(10.dp)
+                    .size(28.dp)
                     .clip(CircleShape)
-                    .background(if (peer.active) activeGreen else MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
-            )
+                    .background(dotColor.copy(alpha = 0.14f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(10.dp)
+                        .clip(CircleShape)
+                        .background(dotColor)
+                )
+            }
             Column(
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(3.dp)
@@ -2014,7 +1916,7 @@ private fun PeerItemCard(
                     if (isCurrentDevice) {
                         Surface(
                             shape = RoundedCornerShape(6.dp),
-                            color = tealAccent.copy(alpha = 0.14f)
+                            color = colors.tealContainer
                         ) {
                             Row(
                                 modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
@@ -2024,13 +1926,13 @@ private fun PeerItemCard(
                                 Icon(
                                     imageVector = Icons.Rounded.Verified,
                                     contentDescription = null,
-                                    tint = tealAccent,
+                                    tint = colors.teal,
                                     modifier = Modifier.size(11.dp)
                                 )
                                 Text(
                                     text = "Это устройство",
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = tealAccent,
+                                    color = colors.teal,
                                     maxLines = 1
                                 )
                             }
@@ -2078,12 +1980,12 @@ private fun PeerItemCard(
                         }
                     )
                     DropdownMenuItem(
-                        text = { Text("Удалить", color = MaterialTheme.colorScheme.error) },
+                        text = { Text("Удалить", color = colors.danger) },
                         leadingIcon = {
                             Icon(
                                 Icons.Rounded.DeleteOutline,
                                 contentDescription = null,
-                                tint = MaterialTheme.colorScheme.error
+                                tint = colors.danger
                             )
                         },
                         onClick = {
@@ -2110,56 +2012,48 @@ private fun ServerSettingsTabContent(
     onCopyText: (label: String, text: String, toastMessage: String) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val colors = GlwarpTheme.colors
     val status = state.status
     var editApiExpanded by remember { mutableStateOf(false) }
     var awgExpanded by remember { mutableStateOf(false) }
-    val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
-    val activeGreen = if (isDark) Color(0xFF5CE08E) else Color(0xFF1E7E45)
-    val warningAmber = if (isDark) Color(0xFFFFB74D) else Color(0xFFEF6C00)
 
     LazyColumn(
         modifier = modifier.fillMaxWidth(),
-        contentPadding = PaddingValues(horizontal = GlwarpTokens.ScreenPadding, vertical = 8.dp),
+        contentPadding = PaddingValues(horizontal = GlwarpTokens.ScreenPadding, vertical = 6.dp),
         verticalArrangement = Arrangement.spacedBy(GlwarpTokens.SectionSpacing)
     ) {
         if (status != null) {
             item(key = "settings_port_card") {
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(GlwarpTokens.CardRadius),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(GlwarpTokens.CardPadding),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Text(
-                            text = "Порт и Port-Hopping",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        KeyValueRow("UDP порт", "${status.server.listenPort}")
-                        KeyValueRow(
-                            "Port-Hopping",
-                            status.server.hoppingRange.ifBlank { "Отключён" }
-                        )
-                        Text(
-                            text = "После смены порта локальный профиль GLWARP обновится автоматически.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        FilledTonalButton(
-                            onClick = onOpenRotatePort,
-                            enabled = !state.isMutating,
-                            shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
-                            modifier = Modifier.fillMaxWidth()
+                Column {
+                    GlwarpSectionHeader(title = "Порт и Port-Hopping")
+                    GlwarpGroupedCard {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(GlwarpTokens.CardPadding),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Icon(Icons.Rounded.SwapHoriz, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text("Сменить порт / диапазон")
+                            KeyValueRow("UDP порт", "${status.server.listenPort}")
+                            GlwarpInsetDivider(startIndent = 0.dp, endIndent = 0.dp)
+                            KeyValueRow(
+                                "Port-Hopping",
+                                status.server.hoppingRange.ifBlank { "Отключён" }
+                            )
+                            Text(
+                                text = "После смены порта локальный профиль GLWARP обновится автоматически.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            FilledTonalButton(
+                                onClick = onOpenRotatePort,
+                                enabled = !state.isMutating,
+                                shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Icon(Icons.Rounded.SwapHoriz, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Сменить порт / диапазон")
+                            }
                         }
                     }
                 }
@@ -2168,125 +2062,118 @@ private fun ServerSettingsTabContent(
 
         item(key = "settings_api_update_card") {
             val hasUpdate = status?.hasApiUpdate == true
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(GlwarpTokens.CardRadius),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(GlwarpTokens.CardPadding),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text(
-                            text = "API сервера и обновления",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        val badgeColor = if (hasUpdate) warningAmber else activeGreen
-                        val badgeText = if (status == null) {
-                            "v$LATEST_SERVER_API_VERSION"
-                        } else if (hasUpdate) {
-                            "v${status.apiVersion} → v$LATEST_SERVER_API_VERSION"
-                        } else {
-                            "v${status.apiVersion} · Актуально"
-                        }
+            val badgeFg = if (hasUpdate) colors.warning else colors.connected
+            val badgeBg = if (hasUpdate) colors.warningContainer else colors.connectedContainer
+            val badgeText = if (status == null) {
+                "v$LATEST_SERVER_API_VERSION"
+            } else if (hasUpdate) {
+                "v${status.apiVersion} → v$LATEST_SERVER_API_VERSION"
+            } else {
+                "v${status.apiVersion} · Актуально"
+            }
+
+            Column {
+                GlwarpSectionHeader(
+                    title = "API сервера и обновления",
+                    trailing = {
                         Surface(
                             shape = RoundedCornerShape(8.dp),
-                            color = badgeColor.copy(alpha = 0.14f)
+                            color = badgeBg
                         ) {
                             Text(
                                 text = badgeText,
                                 style = MaterialTheme.typography.labelSmall,
-                                color = badgeColor,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                fontWeight = FontWeight.Medium,
+                                color = badgeFg,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                             )
                         }
                     }
-                    Text(
-                        text = "Безопасно обновляет glwarp-api и модуль AI-прокси по SSH без сброса туннеля, пиров, токена и TLS-сертификата.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Button(
-                        onClick = onOpenApiUpdate,
-                        shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
-                        modifier = Modifier.fillMaxWidth()
+                )
+                GlwarpGroupedCard {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(GlwarpTokens.CardPadding),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Icon(Icons.Rounded.SystemUpdateAlt, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            if (hasUpdate) "Обновить API до v$LATEST_SERVER_API_VERSION по SSH" else "Переустановить / обновить API по SSH"
+                            text = "Безопасно обновляет glwarp-api и модуль AI-прокси по SSH без сброса туннеля, пиров, токена и TLS-сертификата.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                        Button(
+                            onClick = onOpenApiUpdate,
+                            shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(Icons.Rounded.SystemUpdateAlt, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                if (hasUpdate) "Обновить API до v$LATEST_SERVER_API_VERSION по SSH" else "Переустановить / обновить API по SSH"
+                            )
+                        }
                     }
                 }
             }
         }
 
         item(key = "settings_api_connection") {
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(GlwarpTokens.CardRadius),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(GlwarpTokens.CardPadding),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Text(
-                        text = "Подключение к API",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    KeyValueRow("Адрес", state.apiBaseUrl)
-                    KeyValueRow("Токен", if (state.hasToken) "Сохранён" else "Не задан")
-                    KeyValueRow("TLS Pin", if (state.certSha256Pin.isNotBlank()) state.certSha256Pin.take(16) + "…" else "Не задан")
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+            Column {
+                GlwarpSectionHeader(title = "Подключение к API")
+                GlwarpGroupedCard {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(GlwarpTokens.CardPadding),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        FilledTonalButton(
-                            onClick = { editApiExpanded = !editApiExpanded },
-                            shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Text(if (editApiExpanded) "Скрыть форму" else "Изменить API")
-                        }
-                        OutlinedButton(
-                            onClick = onDisconnectApiClick,
-                            shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
-                            colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error)
-                        ) {
-                            Text("Отключить")
-                        }
-                    }
+                        KeyValueRow("Адрес", state.apiBaseUrl)
+                        GlwarpInsetDivider(startIndent = 0.dp, endIndent = 0.dp)
+                        KeyValueRow("Токен", if (state.hasToken) "Сохранён" else "Не задан")
+                        GlwarpInsetDivider(startIndent = 0.dp, endIndent = 0.dp)
+                        KeyValueRow(
+                            "TLS Pin",
+                            if (state.certSha256Pin.isNotBlank()) state.certSha256Pin.take(16) + "…" else "Не задан"
+                        )
 
-                    AnimatedVisibility(visible = editApiExpanded) {
-                        Column {
-                            HorizontalDivider(
-                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
-                                modifier = Modifier.padding(vertical = 8.dp)
-                            )
-                            ApiCredentialsForm(
-                                state = state,
-                                showCancel = true,
-                                onCancel = { editApiExpanded = false },
-                                onSave = { url, token, pin ->
-                                    onSaveApiConfig(url, token, pin)
-                                    editApiExpanded = false
-                                }
-                            )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            FilledTonalButton(
+                                onClick = { editApiExpanded = !editApiExpanded },
+                                shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text(if (editApiExpanded) "Скрыть форму" else "Изменить API")
+                            }
+                            TextButton(
+                                onClick = onDisconnectApiClick,
+                                shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
+                                colors = ButtonDefaults.textButtonColors(contentColor = colors.danger)
+                            ) {
+                                Text("Отключить")
+                            }
+                        }
+
+                        AnimatedVisibility(visible = editApiExpanded) {
+                            Column {
+                                GlwarpInsetDivider(
+                                    startIndent = 0.dp,
+                                    endIndent = 0.dp,
+                                    modifier = Modifier.padding(vertical = 8.dp)
+                                )
+                                ApiCredentialsForm(
+                                    state = state,
+                                    showCancel = true,
+                                    onCancel = { editApiExpanded = false },
+                                    onSave = { url, token, pin ->
+                                        onSaveApiConfig(url, token, pin)
+                                        editApiExpanded = false
+                                    }
+                                )
+                            }
                         }
                     }
                 }
@@ -2294,74 +2181,50 @@ private fun ServerSettingsTabContent(
         }
 
         item(key = "settings_tools") {
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(GlwarpTokens.CardRadius),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(GlwarpTokens.CardPadding),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text(
-                        text = "Диагностика и развёртывание",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold
+            Column {
+                GlwarpSectionHeader(title = "Инструменты")
+                GlwarpGroupedCard {
+                    GlwarpListRow(
+                        title = "Обновить статус",
+                        subtitle = if (state.isLoading) "Загрузка…" else "Запросить свежие метрики с VPS",
+                        icon = Icons.Rounded.Refresh,
+                        iconTint = MaterialTheme.colorScheme.primary,
+                        enabled = !state.isLoading,
+                        onClick = onRefresh
                     )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        OutlinedButton(
-                            onClick = onRefresh,
-                            enabled = !state.isLoading,
-                            shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Text("Обновить статус")
-                        }
-                        OutlinedButton(
-                            onClick = onOpenDiagnostics,
-                            shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Text("Диагностика")
-                        }
-                    }
-                    OutlinedButton(
-                        onClick = onOpenVpsDeploy,
-                        shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Icon(Icons.Rounded.RocketLaunch, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Развернуть новый VPS")
-                    }
+                    GlwarpInsetDivider()
+                    GlwarpListRow(
+                        title = "Диагностика сервера",
+                        subtitle = "Проверить связь, задержку и доступ к сервисам",
+                        icon = Icons.Rounded.HealthAndSafety,
+                        iconTint = colors.connected,
+                        iconBackground = colors.connectedContainer,
+                        showChevron = true,
+                        onClick = onOpenDiagnostics
+                    )
+                    GlwarpInsetDivider()
+                    GlwarpListRow(
+                        title = "Развернуть новый VPS",
+                        subtitle = "Автоматическая установка AWG 3.1 по SSH",
+                        icon = Icons.Rounded.RocketLaunch,
+                        iconTint = colors.teal,
+                        iconBackground = colors.tealContainer,
+                        showChevron = true,
+                        onClick = onOpenVpsDeploy
+                    )
                 }
             }
         }
 
         if (status != null) {
             item(key = "settings_awg_params") {
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(GlwarpTokens.CardRadius),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(GlwarpTokens.CardPadding),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
+                GlwarpGroupedCard {
+                    Column(modifier = Modifier.fillMaxWidth()) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clickable { awgExpanded = !awgExpanded },
+                                .clickable { awgExpanded = !awgExpanded }
+                                .padding(GlwarpTokens.CardPadding),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
@@ -2378,7 +2241,17 @@ private fun ServerSettingsTabContent(
                         }
                         AnimatedVisibility(visible = awgExpanded) {
                             val awg = status.awg
-                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(
+                                        start = GlwarpTokens.CardPadding,
+                                        end = GlwarpTokens.CardPadding,
+                                        bottom = GlwarpTokens.CardPadding
+                                    ),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                GlwarpInsetDivider(startIndent = 0.dp, endIndent = 0.dp)
                                 KeyValueRow("Jc / Jmin / Jmax", "${awg.jc} / ${awg.jmin} / ${awg.jmax}", mono = true)
                                 KeyValueRow("S1 / S2 / S3 / S4", "${awg.s1} / ${awg.s2} / ${awg.s3} / ${awg.s4}", mono = true)
                                 KeyValueRow("H1", awg.h1.ifBlank { "—" }, mono = true)
@@ -2389,7 +2262,7 @@ private fun ServerSettingsTabContent(
                                 KeyValueRow("Padding", awg.contentPaddingAddition.ifBlank { "—" }, mono = true)
                                 KeyValueRow("MTU", "${awg.mtu}", mono = true)
                                 KeyValueRow("RandomTrailers", if (awg.randomTrailers) "on" else "off", mono = true)
-                                OutlinedButton(
+                                FilledTonalButton(
                                     onClick = {
                                         onCopyText(
                                             "Параметры AWG 3.1",
@@ -2417,47 +2290,84 @@ private fun ServerSettingsTabContent(
 private fun StatusErrorBanner(
     errorMessage: String,
     cachedFetchedAtMillis: Long?,
-    onRetry: () -> Unit
+    onRetry: () -> Unit,
+    onOpenApiSettings: (() -> Unit)? = null
 ) {
-    val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
-    val warningAmber = if (isDark) Color(0xFFFFB74D) else Color(0xFFEF6C00)
+    val colors = GlwarpTheme.colors
     val isStale = cachedFetchedAtMillis != null && cachedFetchedAtMillis > 0L
+    val offerSettings = onOpenApiSettings != null && shouldOfferApiSettings(errorMessage)
+    val bgColor = if (isStale) colors.warningContainer else colors.dangerContainer
+    val iconColor = if (isStale) colors.warning else colors.danger
 
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(GlwarpTokens.InnerRadius),
-        color = if (isStale) warningAmber.copy(alpha = 0.14f) else MaterialTheme.colorScheme.errorContainer,
-        border = if (isStale) BorderStroke(1.dp, warningAmber.copy(alpha = 0.45f)) else null
+        shape = RoundedCornerShape(GlwarpTokens.CardRadius),
+        color = bgColor
     ) {
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Icon(
-                imageVector = if (isStale) Icons.Rounded.WarningAmber else Icons.Rounded.ErrorOutline,
-                contentDescription = null,
-                tint = if (isStale) warningAmber else MaterialTheme.colorScheme.onErrorContainer,
-                modifier = Modifier.size(20.dp)
-            )
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = errorMessage,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (isStale) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onErrorContainer
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Icon(
+                    imageVector = if (isStale) Icons.Rounded.WarningAmber else Icons.Rounded.ErrorOutline,
+                    contentDescription = null,
+                    tint = iconColor,
+                    modifier = Modifier
+                        .padding(top = 1.dp)
+                        .size(20.dp)
                 )
-                if (isStale) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
                     Text(
-                        text = "Показаны данные ${staleAgeMinutes(cachedFetchedAtMillis)} мин. назад",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = warningAmber
+                        text = errorMessage,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface
                     )
+                    if (isStale) {
+                        Text(
+                            text = "Показаны данные ${staleAgeMinutes(cachedFetchedAtMillis)} мин. назад",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.warning
+                        )
+                    }
                 }
             }
-            TextButton(onClick = onRetry) {
-                Text("Повтор")
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (offerSettings && onOpenApiSettings != null) {
+                    TextButton(
+                        onClick = onOpenApiSettings,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                    ) {
+                        Text(
+                            text = "Настройки API",
+                            style = MaterialTheme.typography.labelLarge
+                        )
+                    }
+                }
+                FilledTonalButton(
+                    onClick = onRetry,
+                    shape = RoundedCornerShape(GlwarpTokens.ButtonRadius),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                ) {
+                    Text(
+                        text = "Повтор",
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                }
             }
         }
     }
@@ -2465,18 +2375,27 @@ private fun StatusErrorBanner(
 
 @Composable
 private fun ServiceStatusPill(name: String, status: String) {
-    val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
-    val activeGreen = if (isDark) Color(0xFF5CE08E) else Color(0xFF1E7E45)
-    val warningAmber = if (isDark) Color(0xFFFFB74D) else Color(0xFFEF6C00)
+    val colors = GlwarpTheme.colors
     val normalized = status.lowercase(Locale.US)
-    val color = when (normalized) {
-        "active", "ok", "clean", "running" -> activeGreen
-        "inactive", "dead", "failed", "error" -> MaterialTheme.colorScheme.error
-        else -> warningAmber
+    val fg: Color
+    val bg: Color
+    when (normalized) {
+        "active", "ok", "clean", "running" -> {
+            fg = colors.connected
+            bg = colors.connectedContainer
+        }
+        "inactive", "dead", "failed", "error" -> {
+            fg = colors.danger
+            bg = colors.dangerContainer
+        }
+        else -> {
+            fg = colors.warning
+            bg = colors.warningContainer
+        }
     }
     Surface(
         shape = RoundedCornerShape(GlwarpTokens.ChipRadius),
-        color = color.copy(alpha = 0.14f)
+        color = bg
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
@@ -2487,12 +2406,13 @@ private fun ServiceStatusPill(name: String, status: String) {
                 modifier = Modifier
                     .size(7.dp)
                     .clip(CircleShape)
-                    .background(color)
+                    .background(fg)
             )
             Text(
                 text = name,
                 style = MaterialTheme.typography.labelSmall,
-                color = color,
+                fontWeight = FontWeight.Medium,
+                color = fg,
                 maxLines = 1
             )
         }
