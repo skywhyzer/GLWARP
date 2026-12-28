@@ -7,6 +7,7 @@ GLWARP incorporates or depends on the following open-source software components.
 | AmneziaWG Android Tunnel (`:tunnel`) | `org.amnezia.awg` / `amneziawg-android` | Apache License 2.0 |
 | AmneziaWG Go backend | `amneziawg-go` (native library bundled with tunnel module) | MIT License |
 | WireGuard Go | `wireguard-go` (upstream base of `amneziawg-go`) | MIT License |
+| sing-box | `github.com/sagernet/sing-box` (bundled via `libglbox.so` and `tunnel/tools/libglbox/`) | GNU General Public License v3.0 (GPLv3) |
 | OkHttp | `com.squareup.okhttp3:okhttp` | Apache License 2.0 |
 | Kotlin & kotlinx.coroutines | `org.jetbrains.kotlin`, `org.jetbrains.kotlinx:kotlinx-coroutines-android` | Apache License 2.0 |
 | AndroidX Core / Lifecycle / Activity / Annotation / Collection | `androidx.*` | Apache License 2.0 |

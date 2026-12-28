@@ -142,7 +142,7 @@ curl -fsSL https://raw.githubusercontent.com/skywhyzer/GLWARP/master/scripts/ins
 | Компонент | Технологии |
 | :--- | :--- |
 | **Android-клиент** | Kotlin (JVM 17), Jetpack Compose (BOM `2024.12.01`), Material 3, Coroutines `1.9.0`, AIDL IPC |
-| **VPN-ядро (`:tunnel`)** | Java 17, Go, `amneziawg-go/v3` (`v3.1.20261116`, 4 ABI), `sing-box` (`libglbox.so`, `arm64-v8a` / `armeabi-v7a`, процесс `:glbox`) |
+| **VPN-ядро (`:tunnel`)** | Java 17, Go, `amneziawg-go/v3` (`v3.1.20261116`, 4 ABI), `sing-box` (GPLv3, `libglbox.so`, `arm64-v8a` / `armeabi-v7a`, процесс `:glbox`) |
 | **Сеть и SSH** | `OkHttp 5.3.0` (IPv4-first, TLS Pinning), `JSch` (SSH), `roscomvpn-geoip` |
 | **Серверная часть** | `scripts/install-awg31.sh`, AmneziaWG 3.1, Nginx HTTPS API v3, `glwarp-monitor.py`, Psiphon + `sing-box` |
 | **Платформа** | `minSdk 26` · `targetSdk 35` · `compileSdk 35` |
@@ -227,6 +227,13 @@ adb install -r app\build\outputs\apk\release\app-release.apk
 # (Опционально) Пересборка нативной libwg-go.so под все ABI (нужны Go и Android NDK)
 .\scripts\build-libwg-go.ps1
 ```
+
+---
+
+## 📄 Лицензии
+
+- Встроенное ядро **[`sing-box`](https://github.com/SagerNet/sing-box)** (`libglbox.so`, процесс `:glbox`, исходники моста в `tunnel/tools/libglbox/`) распространяется по лицензии **[GNU General Public License v3.0 (GPLv3)](https://www.gnu.org/licenses/gpl-3.0.html)**.
+- Полный список сторонних компонентов и их лицензий: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ---
 
