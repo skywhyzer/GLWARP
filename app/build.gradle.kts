@@ -39,6 +39,7 @@ val keystoreProperties = Properties().apply {
 }
 val hasReleaseKeystore = keystorePropertiesFile.exists()
 val appVersionName = "0.0.1"
+val buildUniversalApk = providers.gradleProperty("universalApk").orNull.equals("true", ignoreCase = true)
 
 android {
     namespace = "com.glwarp.app"
@@ -50,8 +51,10 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = appVersionName
-        ndk {
-            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+        if (!buildUniversalApk) {
+            ndk {
+                abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+            }
         }
     }
 
@@ -63,6 +66,9 @@ android {
                 keyAlias = keystoreProperties.getProperty("keyAlias")
                 keyPassword = keystoreProperties.getProperty("keyPassword")
             }
+            enableV1Signing = true
+            enableV2Signing = true
+            enableV3Signing = true
         }
     }
 
@@ -130,8 +136,13 @@ tasks.configureEach {
             val outputDir = layout.buildDirectory.dir("outputs/apk/release").get().asFile
             val builtApk = File(outputDir, "app-release.apk")
             if (builtApk.isFile) {
+                val targetName = if (buildUniversalApk) {
+                    "GLWARP-v$appVersionName-universal.apk"
+                } else {
+                    "GLWARP v$appVersionName.apk"
+                }
                 builtApk.copyTo(
-                    File(outputDir, "GLWARP v$appVersionName.apk"),
+                    File(outputDir, targetName),
                     overwrite = true
                 )
             }
