@@ -17,7 +17,7 @@
    `v${appVersionName}` — это проверяет GitHub Actions).
 3. Отправьте тег: `git push origin v0.0.1`.
 4. Workflow `.github/workflows/release.yml` соберёт подписанный **universal APK**
-   (все ABI в одном файле: `arm64-v8a`, `armeabi-v7a`, `x86`, `x86_64`), проверит
+   (ARM ABI в одном файле: `arm64-v8a`, `armeabi-v7a`), проверит
    подпись и создаст GitHub Release с ассетом:
    ```text
    GLWARP v0.0.1.apk

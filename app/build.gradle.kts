@@ -50,6 +50,9 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = appVersionName
+        ndk {
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+        }
     }
 
     signingConfigs {
@@ -88,11 +91,21 @@ android {
         aidl = true
     }
 
+    dependenciesInfo {
+        includeInApk = false
+        includeInBundle = false
+    }
+
     packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
             excludes += "/META-INF/*.kotlin_module"
             excludes += "/META-INF/*.version"
+            excludes += "/META-INF/native-image/**"
+            excludes += "DebugProbesKt.bin"
         }
     }
 }
